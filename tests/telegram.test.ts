@@ -6,7 +6,7 @@ import { createApp } from '../server/app.js';
 import { albumId, decide, defaultSettings } from '../server/policy.js';
 import { Store } from '../server/store.js';
 import { buildAlbumInlineKeyboard, formatTelegramAlbumMessage } from '../server/telegram/formatter.js';
-import { redactBotToken, TelegramService } from '../server/telegram/service.js';
+import { createFetchWithOptionalProxy, redactBotToken, TelegramService } from '../server/telegram/service.js';
 import type { Album } from '../shared/types.js';
 
 function makeAlbum(artist: string, title: string, opts: { coverUrl?: string } = {}): Album {
@@ -336,6 +336,53 @@ describe('Phase 2: Telegram Bot formatter, proxy/redaction, binding & feedback c
       checkStore.close();
     } finally {
       await app.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('bridges non-native AbortSignal instances from grammy so Node 24 native fetch accepts them and forwards aborts', async () => {
+    const receivedSignals: unknown[] = [];
+    const strictFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.signal && !(init.signal instanceof AbortSignal)) {
+        throw new TypeError('RequestInit: Expected signal to be an instance of AbortSignal');
+      }
+      receivedSignals.push(init?.signal);
+      return new Response(
+        JSON.stringify({ ok: true, result: { id: 1001, is_bot: true, first_name: 'LB', username: 'lb_test_bot' } }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    });
+
+    const dir = mkdtempSync(join(tmpdir(), 'lb-tg-signal-'));
+    const store = new Store(dir);
+    try {
+      const svc = new TelegramService({
+        store,
+        fetchImpl: strictFetch as unknown as typeof fetch,
+        enablePolling: false
+      });
+      const check = await svc.checkConnection({ botToken: '123456:fake_token_signal_check' });
+      expect(check).toMatchObject({ ok: true, botUsername: '@lb_test_bot' });
+      expect(receivedSignals[0]).toBeInstanceOf(AbortSignal);
+
+      // Verify abort propagation across a foreign AbortSignal object
+      let listener: (() => void) | undefined;
+      const foreignSignal = {
+        aborted: false,
+        addEventListener: (_type: string, cb: () => void) => {
+          listener = cb;
+        },
+        removeEventListener: vi.fn()
+      };
+      const wrappedFetch = await createFetchWithOptionalProxy('', strictFetch as unknown as typeof fetch);
+      await wrappedFetch('https://api.telegram.org/bot123/getMe', { signal: foreignSignal as unknown as AbortSignal });
+      const bridgedSignal = receivedSignals[1] as AbortSignal;
+      expect(bridgedSignal).toBeInstanceOf(AbortSignal);
+      expect(bridgedSignal.aborted).toBe(false);
+      listener?.();
+      expect(bridgedSignal.aborted).toBe(true);
+    } finally {
+      store.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -102,20 +102,80 @@ export function isWithinQuietHours(now: Date, startHour: number, endHour: number
   return hour >= startHour || hour < endHour;
 }
 
-async function createFetchWithOptionalProxy(
+export function formatTelegramError(err: unknown, token?: string | null, fallback = 'Telegram 请求失败'): string {
+  const parts: string[] = [];
+  const mainMsg = err instanceof Error ? err.message : fallback;
+  if (mainMsg) parts.push(mainMsg);
+  const inner = (err as { error?: unknown } | null | undefined)?.error;
+  if (inner instanceof Error && inner.message && !parts.some((p) => p.includes(inner.message))) {
+    parts.push(inner.message);
+  }
+  const cause =
+    (inner as { cause?: unknown } | null | undefined)?.cause ??
+    (err as { cause?: unknown } | null | undefined)?.cause;
+  if (cause instanceof Error && cause.message && !parts.some((p) => p.includes(cause.message))) {
+    parts.push(cause.message);
+  }
+  return redactBotToken(parts.join(' | ') || fallback, token);
+}
+
+export async function createFetchWithOptionalProxy(
   proxyUrl: string,
   baseFetch: typeof fetch
 ): Promise<typeof fetch> {
   let dispatcher: unknown = undefined;
-  if (proxyUrl && baseFetch === fetch) {
-    const undici = await import('undici');
-    dispatcher = new undici.ProxyAgent(proxyUrl);
+  if (baseFetch === fetch) {
+    const hasEnvProxy = Boolean(
+      process.env.HTTPS_PROXY ||
+        process.env.https_proxy ||
+        process.env.HTTP_PROXY ||
+        process.env.http_proxy ||
+        process.env.ALL_PROXY ||
+        process.env.all_proxy
+    );
+    if (proxyUrl) {
+      const undici = await import('undici');
+      dispatcher = new undici.ProxyAgent(proxyUrl);
+    } else if (hasEnvProxy) {
+      try {
+        const undici = await import('undici');
+        dispatcher = new undici.EnvHttpProxyAgent();
+      } catch {
+        dispatcher = undefined;
+      }
+    }
   }
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
     const cleanInit = init ? ({ ...init } as Record<string, unknown>) : {};
     if ('agent' in cleanInit) delete cleanInit.agent;
     if (dispatcher) cleanInit.dispatcher = dispatcher;
-    return baseFetch(input, cleanInit as RequestInit);
+
+    const foreign = cleanInit.signal as
+      | {
+          aborted?: boolean;
+          addEventListener?: (t: string, cb: () => void, o?: { once?: boolean }) => void;
+          removeEventListener?: (t: string, cb: () => void) => void;
+        }
+      | undefined;
+    let cleanup: (() => void) | undefined;
+    if (foreign && !(foreign instanceof AbortSignal)) {
+      const ac = new AbortController();
+      if (foreign.aborted) {
+        ac.abort();
+      } else if (typeof foreign.addEventListener === 'function') {
+        const onAbort = () => ac.abort();
+        foreign.addEventListener('abort', onAbort, { once: true });
+        cleanup = () => foreign.removeEventListener?.('abort', onAbort);
+      }
+      cleanInit.signal = ac.signal;
+    }
+
+    try {
+      return await baseFetch(input, cleanInit as RequestInit);
+    } catch (err) {
+      cleanup?.();
+      throw err;
+    }
   }) as typeof fetch;
 }
 
@@ -301,7 +361,7 @@ export class TelegramService {
       }
       return { ok: true, message: `连接成功：${botUsername}`, botUsername };
     } catch (e) {
-      const msg = redactBotToken(e instanceof Error ? e.message : 'Telegram 连接失败', token);
+      const msg = formatTelegramError(e, token, 'Telegram 连接失败');
       this.connected = false;
       this.lastError = msg;
       return { ok: false, message: `连接失败：${msg}` };
@@ -619,12 +679,12 @@ export class TelegramService {
         .catch((err) => {
           this.running = false;
           this.connected = false;
-          this.lastError = redactBotToken(err instanceof Error ? err.message : 'Telegram 轮询异常', token);
+          this.lastError = formatTelegramError(err, token, 'Telegram 轮询异常');
         });
     } catch (err) {
       this.running = false;
       this.connected = false;
-      this.lastError = redactBotToken(err instanceof Error ? err.message : 'Telegram 初始化失败', token);
+      this.lastError = formatTelegramError(err, token, 'Telegram 初始化失败');
     }
   }
 
@@ -799,7 +859,7 @@ export class TelegramService {
         this.recordDelivery(entry.album.id, settings.chatId, kind, msgId);
         sentCount++;
       } catch (err) {
-        this.lastError = redactBotToken(err instanceof Error ? err.message : '推送失败', token);
+        this.lastError = formatTelegramError(err, token, '推送失败');
       }
     }
 
@@ -843,7 +903,7 @@ export class TelegramService {
       this.recordDelivery(report.source, settings.chatId, 'challenge_alert', sent.message_id);
       return true;
     } catch (err) {
-      this.lastError = redactBotToken(err instanceof Error ? err.message : '验证告警推送失败', token);
+      this.lastError = formatTelegramError(err, token, '验证告警推送失败');
       return false;
     }
   }
