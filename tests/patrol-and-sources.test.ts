@@ -75,6 +75,19 @@ describe('SSRF guard, multi-site parsers, RSS patrol & extensible sources', () =
     expect(sg.albums[0]!.sources[0]!.score).toBeNull();
     expect(sg.albums[0]!.sources[0]!.editorialPick).toBe(true);
 
+    // Real WordPress Stereogum RSS item where title drops punctuation and <em>...</em> lives in encoded anchor text
+    const stereogumRealRss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0"><channel><item>
+        <title>Album Of The Week: DIIV ZIRP!</title>
+        <link>https://stereogum.com/2026/11/album-of-the-week-diiv-zirp/</link>
+        <pubDate>Tue, 10 Nov 2026 16:00:00 GMT</pubDate>
+        <category><![CDATA[Album Of The Week]]></category>
+        <category><![CDATA[DIIV]]></category>
+        <description><![CDATA[<p>The post <a href="https://stereogum.com/2026/11/album-of-the-week-diiv-zirp/">Album Of The Week: DIIV &lt;em&gt;ZIRP!&lt;/em&gt;</a> appeared first on Stereogum.</p>]]></description>
+      </item></channel></rss>`;
+    const sgReal = parseRssFeed('stereogum', stereogumRealRss, 'https://stereogum.com/category/reviews/album-of-the-week/feed');
+    expect(sgReal.albums[0]).toMatchObject({ artist: 'DIIV', title: 'ZIRP!' });
+
     const quietusRss = `<?xml version="1.0" encoding="UTF-8"?>
       <rss version="2.0"><channel><item>
         <title>Reviews: Richard Dawson — End of the Middle</title>

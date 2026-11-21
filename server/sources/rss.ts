@@ -190,6 +190,52 @@ function extractArtistTitleFromHeadline(sourceId: string, rawHeadline: string): 
   return null;
 }
 
+function extractArtistTitleFromRichFeedItem(
+  contentHtml: string,
+  headline: string,
+  categories: string[]
+): { artist: string; title: string } | null {
+  if (contentHtml) {
+    const $frag = load(contentHtml);
+    // WordPress feeds often HTML-encode <em>Title</em> inside an anchor's text:
+    // e.g. <a href="...">Album Of The Week: DIIV &lt;em&gt;ZIRP!&lt;/em&gt;</a>
+    const candidates = [
+      $frag('a').first().text(),
+      $frag('a').first().html() ?? '',
+      $frag.root().html() ?? '',
+      contentHtml
+    ];
+    for (const rawCandidate of candidates) {
+      if (!rawCandidate || !/<(?:em|i)\b[^>]*>/i.test(rawCandidate)) continue;
+      const $rich = load(`<div>${rawCandidate}</div>`);
+      const italicTitle = clean($rich('em, i').last().text());
+      if (!italicTitle || italicTitle.length > 140) continue;
+      $rich('em, i').last().remove();
+      const before = stripEditorialPrefix(clean($rich.root().text()).replace(/^(?:the post|appeared first on)\s*/i, ''));
+      if (before && before.length <= 120) {
+        return { artist: before, title: italicTitle };
+      }
+    }
+  }
+
+  const strippedHeadline = stripEditorialPrefix(headline);
+  if (strippedHeadline) {
+    const sortedCats = [...categories]
+      .filter((c) => c && c.length >= 2 && !/^(?:album of the (?:day|week)|reviews?|news|features?)$/i.test(c))
+      .sort((a, b) => b.length - a.length);
+    for (const cat of sortedCats) {
+      const escaped = cat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`^(${escaped})\\s+(.{2,140})$`, 'i');
+      const m = re.exec(strippedHeadline);
+      if (m) {
+        return { artist: clean(m[1]!), title: clean(m[2]!) };
+      }
+    }
+  }
+
+  return null;
+}
+
 function stripHtmlSummary(rawHtml: string): string {
   if (!rawHtml) return '';
   const $frag = load(rawHtml);
@@ -257,7 +303,21 @@ export function parseRssFeed(sourceId: string, xml: string, feedUrl: string): Ch
     }
     if (byUrl.has(itemUrl)) continue;
 
-    const parsedIdentity = extractArtistTitleFromHeadline(sourceId, headline);
+    const contentHtml =
+      el.find('content\\:encoded').first().text() ||
+      el.find('content').first().text() ||
+      el.find('description, summary').first().text() ||
+      '';
+
+    const rawCategories = el
+      .find('category')
+      .toArray()
+      .map((cat) => clean($(cat).attr('term') || $(cat).text()))
+      .filter(Boolean);
+
+    const parsedIdentity =
+      extractArtistTitleFromHeadline(sourceId, headline) ??
+      extractArtistTitleFromRichFeedItem(contentHtml, headline, rawCategories);
     if (!parsedIdentity) continue;
     const { artist, title } = parsedIdentity;
 
@@ -268,12 +328,6 @@ export function parseRssFeed(sourceId: string, xml: string, feedUrl: string): Ch
     const releaseDate = Number.isFinite(parsedTimestamp)
       ? new Date(parsedTimestamp).toISOString().slice(0, 10)
       : parseReleaseDate(rawPubDate);
-
-    const contentHtml =
-      el.find('content\\:encoded').first().text() ||
-      el.find('content').first().text() ||
-      el.find('description, summary').first().text() ||
-      '';
 
     const $content = load(contentHtml || '<div></div>');
     const linksFromContent = extractStreamingLinks($content);
@@ -300,10 +354,7 @@ export function parseRssFeed(sourceId: string, xml: string, feedUrl: string): Ch
 
     const genres = [
       ...new Set(
-        el
-          .find('category')
-          .toArray()
-          .map((cat) => clean($(cat).attr('term') || $(cat).text()))
+        rawCategories
           .filter((g) => g && g.length <= 40 && !/^(?:album of the (?:day|week)|reviews?|news|features?)$/i.test(g))
       )
     ].slice(0, 6);
@@ -328,7 +379,7 @@ export function parseRssFeed(sourceId: string, xml: string, feedUrl: string): Ch
       artist,
       title,
       releaseDate,
-      format: /\bEP\b/i.test(title) ? 'EP' : 'LP',
+      format: /\breissue\b/i.test(`${headline} ${title}`) ? 'Reissue' : /\bEP\b/i.test(title) ? 'EP' : 'LP',
       ...(coverUrl ? { coverUrl } : {}),
       genres,
       ...(capturedLinks ? { capturedLinks } : {}),
@@ -401,18 +452,39 @@ export async function fetchAndParseRssFeed(
   options?: FetchRssOptions
 ): Promise<ChartCapture> {
   const fetchFn = options?.fetchImpl ?? fetch;
+  let dispatcher: unknown = undefined;
+  if (fetchFn === fetch) {
+    const hasEnvProxy = Boolean(
+      process.env.HTTPS_PROXY ||
+        process.env.https_proxy ||
+        process.env.HTTP_PROXY ||
+        process.env.http_proxy ||
+        process.env.ALL_PROXY ||
+        process.env.all_proxy
+    );
+    if (hasEnvProxy) {
+      try {
+        const undici = await import('undici');
+        dispatcher = new undici.EnvHttpProxyAgent();
+      } catch {
+        dispatcher = undefined;
+      }
+    }
+  }
   let currentUrl = (await assertSafePublicUrl(target.url, options)).href;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const res = await fetchFn(currentUrl, {
+    const reqInit: RequestInit & { dispatcher?: unknown } = {
       method: 'GET',
       redirect: 'manual',
       signal: AbortSignal.timeout(RSS_TIMEOUT_MS),
       headers: {
         Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
         'User-Agent': 'ListenBetter-RSS-Patrol/0.4 (+https://github.com/darinji/listen-better)'
-      }
-    });
+      },
+      ...(dispatcher ? { dispatcher } : {})
+    };
+    const res = await fetchFn(currentUrl, reqInit);
 
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get('location');

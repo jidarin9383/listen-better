@@ -748,7 +748,7 @@ function AlbumsPage({
   onStatus: (a: Album, s: ListeningStatus, opts?: StatusUpdateOptions) => void;
   onToggleExclude: (a: Album) => void;
 }) {
-  const [filter, setFilter] = useState<'selected' | 'saved_liked' | 'disagreement' | 'hidden'>('selected');
+  const [filter, setFilter] = useState<'selected' | 'pending' | 'saved_liked' | 'disagreement' | 'hidden'>('selected');
   const [sourceFilter, setSourceFilter] = useState('all');
   const [genreFilter, setGenreFilter] = useState('all');
   const [sortBy, setSortBy] = useState<'releaseDate' | 'topScore' | 'sourceCount'>('releaseDate');
@@ -787,7 +787,7 @@ function AlbumsPage({
     return scores.length ? Math.max(...scores) : 0;
   };
 
-  const filtered = albums.filter((a) => {
+  const matchesBaseFilters = (a: Album): boolean => {
     const q = query.trim().toLowerCase();
     if (
       q &&
@@ -803,8 +803,19 @@ function AlbumsPage({
     if (genreFilter !== 'all' && !a.genres.includes(genreFilter)) {
       return false;
     }
+    return true;
+  };
+
+  const pendingMatchingCount = albums.filter(
+    (a) => !isHidden(a) && a.decision?.status === 'pending' && matchesBaseFilters(a)
+  ).length;
+  const totalPendingCount = albums.filter((a) => !isHidden(a) && a.decision?.status === 'pending').length;
+
+  const filtered = albums.filter((a) => {
+    if (!matchesBaseFilters(a)) return false;
     if (filter === 'hidden') return isHidden(a);
     if (isHidden(a)) return false;
+    if (filter === 'pending') return a.decision?.status === 'pending';
     if (filter === 'saved_liked') return a.listeningStatus === 'saved' || a.listeningStatus === 'liked';
     if (filter === 'disagreement') return a.decision?.status === 'disagreement';
     return a.decision?.status === 'selected';
@@ -829,6 +840,7 @@ function AlbumsPage({
 
   const tabs = [
     ['selected', '入选新专'],
+    ['pending', totalPendingCount > 0 ? `发现与待核验 (${totalPendingCount})` : '发现与待核验'],
     ['saved_liked', '想听与喜欢'],
     ['disagreement', '评分分歧'],
     ['hidden', '已隐藏']
@@ -951,28 +963,41 @@ function AlbumsPage({
         </div>
       ) : (
         <Empty
-          title={query || hasExtraFilters ? '没有匹配的专辑' : '当前分类暂无专辑'}
+          title={query || hasExtraFilters ? '当前分类没有匹配的专辑' : '当前分类暂无专辑'}
           action={
-            query || filter !== 'selected' || hasExtraFilters ? (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  setQuery('');
-                  setFilter('selected');
-                  setSourceFilter('all');
-                  setGenreFilter('all');
-                  setSortBy('releaseDate');
-                }}
-              >
-                返回入选新专
-              </button>
-            ) : undefined
+            <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
+              {filter !== 'pending' && pendingMatchingCount > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => setFilter('pending')}
+                >
+                  查看 {pendingMatchingCount} 张发现与待核验专辑
+                </button>
+              )}
+              {(query || filter !== 'selected' || hasExtraFilters) && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setQuery('');
+                    setFilter('selected');
+                    setSourceFilter('all');
+                    setGenreFilter('all');
+                    setSortBy('releaseDate');
+                  }}
+                >
+                  返回入选新专
+                </button>
+              )}
+            </div>
           }
         >
-          {query || hasExtraFilters
-            ? '试试放宽筛选条件或更换关键词。'
-            : '在 Chrome 打开 RYM、AOTY、Pitchfork 等站点页面，或等待每日自动巡检后新专会自动出现在这里。'}
+          {filter === 'selected' && pendingMatchingCount > 0
+            ? '编辑类 RSS 推荐或单站尚未跨站达标的专辑位于「发现与待核验」中；若想让编辑媒体直接参与跨站计票，可在「设置 → 入选门槛 → 扩展来源与策展站点策略」开启计票。'
+            : query || hasExtraFilters
+              ? '试试放宽筛选条件或更换关键词。'
+              : '在 Chrome 打开 RYM、AOTY、Pitchfork 等站点页面，或等待每日自动巡检后新专会自动出现在这里。'}
         </Empty>
       )}
     </>

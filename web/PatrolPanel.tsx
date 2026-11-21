@@ -494,8 +494,8 @@ export function PatrolPanel({ request, onTargetsUpdated }: Props) {
         </form>
       )}
 
-      {renderGroup('NAS 无人值守 RSS 订阅', rssTargets)}
-      {renderGroup('Chrome 扩展巡检页面', extTargets)}
+      {renderGroup('NAS 无人值守 RSS 订阅（每日 08:15 自动巡检，每周项于周一 08:15）', rssTargets)}
+      {renderGroup('Chrome 扩展巡检页面（由浏览器按每日计划自动巡检；新添后可在扩展设置点「立即巡检一次」）', extTargets)}
 
       {error && (
         <p className="inline-note" role="alert" style={{ margin: 0 }}>
