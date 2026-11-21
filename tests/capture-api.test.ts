@@ -167,6 +167,11 @@ it('supports single-page RYM/AOTY/Pitchfork capture via the extension, conflict 
   const statusRes=await app.inject({method:'POST',url:`/api/albums/${id}/status`,headers:{cookie},payload:{listeningStatus:'liked'}});
   expect(statusRes.statusCode).toBe(200);expect(statusRes.json().listeningStatus).toBe('liked');
   expect((await app.inject({url:'/api/albums',headers:{cookie}})).json()[0].listeningStatus).toBe('liked');
+
+  const batchRes=await app.inject({method:'POST',url:'/api/albums/batch-exclude',headers:{cookie},payload:{albumIds:[id],excluded:true}});
+  expect(batchRes.statusCode).toBe(200);
+  expect(batchRes.json().updatedCount).toBe(1);
+  expect(batchRes.json().albums[0]).toMatchObject({id,excluded:true,decision:{status:'excluded'}});
  }finally{
   await app.close();
   rmSync(dir,{recursive:true,force:true});

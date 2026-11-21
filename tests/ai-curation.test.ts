@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { DefaultLlmClient, extractJsonText, GEMINI_DEFAULT_BASE_URL, saveAiSettings, DEFAULT_AI_SETTINGS, type GeminiClientFactory, type LlmClient, type LlmJsonRequest } from '../server/ai/client.js';
 import { curateMonthlyPlaylistAlbums, generateAiPlaylistDescription } from '../server/ai/playlist.js';
+import { readAiReviewsMap, ReviewQueue } from '../server/ai/reviews.js';
 import { createApp } from '../server/app.js';
 import { NeteaseClient, type CommandRunner } from '../server/netease.js';
 import { Runner } from '../server/runner.js';
@@ -1072,6 +1073,83 @@ describe('Ollama / AI configuration, audience+critic reviews, taste curator, and
       expect(parseLongReviewBlocks(cleanedMixed.aiReview!.longReview)).toHaveLength(4);
     } finally {
       await app.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('queues both selected albums and up to 8 recent unrated editorial picks for Chinese AI digests', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relay-review-queue-editorial-'));
+    const store = new Store(dir);
+    try {
+      saveAiSettings(store, {
+        ...DEFAULT_AI_SETTINGS,
+        enabled: true,
+        provider: 'ollama',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        model: 'qwen3.6:35b-a3b-mxfp8',
+        autoReviewSelected: true
+      });
+      const selected = makeAlbum('Core Band', 'Selected Record', ['Post-Rock'], {
+        detailCaptured: true,
+        descriptors: ['dynamic']
+      });
+      const editorialPending: Album[] = Array.from({ length: 10 }, (_, idx) => ({
+        id: albumId(`Editorial Artist ${idx}`, `Editorial Title ${idx}`),
+        artist: `Editorial Artist ${idx}`,
+        title: `Editorial Title ${idx}`,
+        releaseDate: `2026-11-${String(10 + idx).padStart(2, '0')}`,
+        format: 'LP',
+        genres: ['Experimental'],
+        excluded: false,
+        decision: { status: 'pending', qualifyingSources: [], reasons: ['未达入选门槛'] },
+        sources: [
+          {
+            source: 'the_quietus',
+            score: null,
+            scale: 10,
+            votes: null,
+            editorialPick: true,
+            editorialSummary: `Dense tape loops and electroacoustic textures shape album number ${idx}.`,
+            url: `https://thequietus.com/quietus-reviews/ed-${idx}/`,
+            observedAt: new Date().toISOString(),
+            status: 'ok'
+          }
+        ]
+      }));
+      store.saveAlbums([selected, ...editorialPending]);
+
+      let calls = 0;
+      const mockLlm: LlmClient = {
+        completeJson: async <T,>(req: LlmJsonRequest<T>) => {
+          calls++;
+          return req.schema.parse({
+            shortReview: '磁带循环与原声电子交织出克制而富张力的声景。',
+            longReview: '【声音质地】磁带循环与原声电子纹理构建出克制紧凑的声音质感，层次分明、旋律动人且氛围格外凝练。'
+          });
+        },
+        checkConnection: async (): Promise<AiConnectionCheck> => ({ ok: true, message: 'ok', models: [], checkedAt: '' })
+      };
+
+      const queue = new ReviewQueue();
+      const enqueueResult = queue.enqueueSelected(store, mockLlm);
+      expect(enqueueResult).toEqual({
+        queuedCount: 9,
+        totalSelected: 1,
+        eligibleCount: 1,
+        skippedNoEvidenceCount: 0
+      });
+      const deadline = Date.now() + 2000;
+      while (readAiReviewsMap(store).size < 9 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await queue.stop();
+      expect(calls).toBe(9);
+      const saved = readAiReviewsMap(store);
+      expect(saved.size).toBe(9);
+      expect(saved.has(selected.id)).toBe(true);
+      expect(saved.has(editorialPending[9]!.id)).toBe(true);
+    } finally {
+      store.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, ChevronDown, ChevronUp, ExternalLink, RefreshCw, Sparkles } from 'lucide-react';
 import type { PersonalOverview } from '../shared/personal';
 import type { Album, ConnectionStatus, ListeningStatus, Playlist } from '../shared/types';
 import { AlbumCard, type StatusUpdateOptions } from './AlbumCard';
+import { AlbumInspector } from './AlbumInspector';
+import { useAlbumKeyboardNav, useIsWideDesktop } from './useAlbumKeyboardNav';
 
 export type NavPage = 'foryou' | 'albums' | 'playlists' | 'settings';
 export type SettingsTab = 'connect' | 'taste' | 'rules' | 'advanced';
@@ -38,6 +40,8 @@ export function ForYouPage({
 }: Props) {
   const [tasteOpen, setTasteOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [inspectedId, setInspectedId] = useState<string | null>(null);
+  const isWide = useIsWideDesktop(1120);
   const autoGenAttemptedRef = useRef(false);
 
   const selectedAlbums = albums.filter((a) => !a.excluded && a.decision?.status === 'selected');
@@ -77,6 +81,76 @@ export function ForYouPage({
 
   const weeklyIds = new Set(weeklyItems.map((x) => x.album.id));
   const moreAlbums = activeSelected.filter((a) => !weeklyIds.has(a.id)).slice(0, 6);
+
+  const allEntries = useMemo(
+    () => [
+      ...weeklyItems.map((x) => ({
+        album: x.album,
+        slotType: x.slotType,
+        recommendationSetId: latestSet?.id,
+        reason: x.reason
+      })),
+      ...moreAlbums.map((album) => ({
+        album,
+        slotType: undefined,
+        recommendationSetId: undefined,
+        reason: undefined
+      }))
+    ],
+    [weeklyItems, moreAlbums, latestSet?.id]
+  );
+  const entryMap = useMemo(() => new Map(allEntries.map((e) => [e.album.id, e])), [allEntries]);
+  const allAlbumIds = useMemo(() => allEntries.map((e) => e.album.id), [allEntries]);
+
+  const toggleQuickStatus = useCallback(
+    (id: string, target: 'liked' | 'saved' | 'listened' | 'disliked') => {
+      const entry = entryMap.get(id);
+      if (!entry) return;
+      const cur = entry.album.listeningStatus ?? 'unheard';
+      const next: ListeningStatus = cur === target ? 'unheard' : target;
+      onStatus(entry.album, next, {
+        ...(next === 'liked' ? { reaction: 'liked' as const } : next === 'disliked' ? { reaction: 'disliked' as const } : {}),
+        recommendationSetId: entry.recommendationSetId,
+        slotType: entry.slotType
+      });
+    },
+    [entryMap, onStatus]
+  );
+
+  const handleInspectById = useCallback(
+    (id: string) => {
+      if (isWide) {
+        setInspectedId((cur) => (cur === id ? null : id));
+      } else {
+        const card = document.querySelector(`[data-album-id="${id.replace(/"/g, '\\"')}"] .clean-card-footer .btn-ghost`);
+        if (card instanceof HTMLElement) card.click();
+      }
+    },
+    [isWide]
+  );
+
+  const { focusedId, setFocusedId } = useAlbumKeyboardNav({
+    albumIds: allAlbumIds,
+    onLike: (id) => toggleQuickStatus(id, 'liked'),
+    onSave: (id) => toggleQuickStatus(id, 'saved'),
+    onListened: (id) => toggleQuickStatus(id, 'listened'),
+    onDislike: (id) => toggleQuickStatus(id, 'disliked'),
+    onInspect: handleInspectById,
+    onEscape: () => {
+      if (inspectedId) {
+        setInspectedId(null);
+        return true;
+      }
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    if (inspectedId) setFocusedId(inspectedId);
+  }, [inspectedId, setFocusedId]);
+
+  const inspectedIdx = inspectedId ? allEntries.findIndex((e) => e.album.id === inspectedId) : -1;
+  const inspectedEntry = inspectedIdx >= 0 ? allEntries[inspectedIdx] : undefined;
 
   const previewTags = persona?.preferredGenres?.length
     ? persona.preferredGenres.slice(0, 4)
@@ -282,9 +356,16 @@ export function ForYouPage({
       {/* Weekly Picks */}
       <section aria-labelledby="weekly-picks-heading" style={{ marginBottom: 'var(--sp-10)' }}>
         <div className="section-bar">
-          <h2 id="weekly-picks-heading" className="cjk-heading" style={{ fontSize: 'var(--text-h2)' }}>
-            本周精选
-          </h2>
+          <div className="od-cluster" style={{ '--od-gap': '12px' } as React.CSSProperties}>
+            <h2 id="weekly-picks-heading" className="cjk-heading" style={{ fontSize: 'var(--text-h2)' }}>
+              本周精选
+            </h2>
+            {weeklyItems.length > 0 && (
+              <span className="kb-hint-bar" aria-hidden="true">
+                快捷键：J / K 切换 · L 喜欢 · S 想听 · E 已听 · Enter 详情
+              </span>
+            )}
+          </div>
           {activeSelected.length > 0 && (
             <button
               type="button"
@@ -314,6 +395,9 @@ export function ForYouPage({
                 reason={reason}
                 aiEnabled={personal?.aiEnabled}
                 busyKey={busy}
+                isFocused={focusedId === album.id}
+                isInspected={isWide && inspectedId === album.id}
+                onInspect={isWide ? (a) => setInspectedId((cur) => (cur === a.id ? null : a.id)) : undefined}
                 request={request}
                 onAlbumUpdated={onAlbumUpdated}
                 onStatus={onStatus}
@@ -353,6 +437,9 @@ export function ForYouPage({
                 album={album}
                 aiEnabled={personal?.aiEnabled}
                 busyKey={busy}
+                isFocused={focusedId === album.id}
+                isInspected={isWide && inspectedId === album.id}
+                onInspect={isWide ? (a) => setInspectedId((cur) => (cur === a.id ? null : a.id)) : undefined}
                 request={request}
                 onAlbumUpdated={onAlbumUpdated}
                 onStatus={onStatus}
@@ -361,6 +448,26 @@ export function ForYouPage({
             ))}
           </div>
         </section>
+      )}
+
+      {isWide && inspectedEntry && (
+        <AlbumInspector
+          album={inspectedEntry.album}
+          index={inspectedIdx}
+          total={allEntries.length}
+          slotType={inspectedEntry.slotType}
+          recommendationSetId={inspectedEntry.recommendationSetId}
+          reason={inspectedEntry.reason}
+          aiEnabled={personal?.aiEnabled}
+          busyKey={busy}
+          request={request}
+          onAlbumUpdated={onAlbumUpdated}
+          onStatus={onStatus}
+          onToggleExclude={onToggleExclude}
+          onPrev={() => inspectedIdx > 0 && setInspectedId(allEntries[inspectedIdx - 1]!.album.id)}
+          onNext={() => inspectedIdx < allEntries.length - 1 && setInspectedId(allEntries[inspectedIdx + 1]!.album.id)}
+          onClose={() => setInspectedId(null)}
+        />
       )}
     </>
   );

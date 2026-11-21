@@ -36,9 +36,11 @@ import type {
 } from '../shared/types';
 import './style.css';
 import { AlbumCard, type StatusUpdateOptions } from './AlbumCard';
+import { AlbumInspector } from './AlbumInspector';
 import { ForYouPage, type NavPage, type SettingsTab } from './ForYouPage';
 import { SettingsPage } from './SettingsPage';
 import { getWebSourceLabel } from './sourceMeta';
+import { useAlbumKeyboardNav, useIsWideDesktop } from './useAlbumKeyboardNav';
 
 const editionPalettes = [
   'linear-gradient(150deg, #181A20 0%, #2C1917 65%, #8F2515 100%)',
@@ -290,6 +292,18 @@ function App() {
     });
   };
 
+  const handleBatchExclude = async (albumIds: string[]) => {
+    await runAction('batch-exclude', async () => {
+      const res = await api<{ updatedCount: number; albums: Album[] }>('/albums/batch-exclude', {
+        albumIds,
+        excluded: true
+      });
+      setAlbums(res.albums);
+      setNotice(`已隐藏 ${res.updatedCount} 张专辑，可在「已隐藏」列表中随时恢复。`);
+      void loadPersonal();
+    });
+  };
+
   const handleSyncNow = () => {
     void runAction('auto_sync', async () => {
       const run = await api<Run>('/runs', { mode: 'auto_sync' });
@@ -532,6 +546,7 @@ function App() {
                   onAlbumUpdated={updateAlbumInState}
                   onStatus={handleStatus}
                   onToggleExclude={handleToggleExclude}
+                  onBatchExclude={handleBatchExclude}
                 />
               )}
 
@@ -747,7 +762,8 @@ function AlbumsPage({
   request,
   onAlbumUpdated,
   onStatus,
-  onToggleExclude
+  onToggleExclude,
+  onBatchExclude
 }: {
   albums: Album[];
   aiEnabled: boolean;
@@ -756,12 +772,23 @@ function AlbumsPage({
   onAlbumUpdated: (a: Album) => void;
   onStatus: (a: Album, s: ListeningStatus, opts?: StatusUpdateOptions) => void;
   onToggleExclude: (a: Album) => void;
+  onBatchExclude: (ids: string[]) => Promise<void>;
 }) {
+  const PAGE_SIZE = 36;
   const [filter, setFilter] = useState<'selected' | 'pending' | 'saved_liked' | 'disagreement' | 'hidden'>('selected');
   const [sourceFilter, setSourceFilter] = useState('all');
   const [genreFilter, setGenreFilter] = useState('all');
   const [sortBy, setSortBy] = useState<'releaseDate' | 'topScore' | 'sourceCount'>('releaseDate');
   const [query, setQuery] = useState('');
+  const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+  const [batchConfirm, setBatchConfirm] = useState(false);
+  const [inspectedId, setInspectedId] = useState<string | null>(null);
+  const isWide = useIsWideDesktop(1120);
+
+  useEffect(() => {
+    setVisibleLimit(PAGE_SIZE);
+    setBatchConfirm(false);
+  }, [filter, sourceFilter, genreFilter, sortBy, query]);
 
   const availableSources = useMemo(() => {
     const coreRank: Record<string, number> = { aoty: 0, rym: 1, pitchfork: 2 };
@@ -847,6 +874,58 @@ function AlbumsPage({
     });
   }, [filtered, sortBy]);
 
+  const paginated = useMemo(() => visible.slice(0, visibleLimit), [visible, visibleLimit]);
+  const paginatedMap = useMemo(() => new Map(paginated.map((a) => [a.id, a])), [paginated]);
+  const paginatedIds = useMemo(() => paginated.map((a) => a.id), [paginated]);
+
+  const toggleQuickStatus = useCallback(
+    (id: string, target: 'liked' | 'saved' | 'listened' | 'disliked') => {
+      const alb = paginatedMap.get(id);
+      if (!alb) return;
+      const cur = alb.listeningStatus ?? 'unheard';
+      const next: ListeningStatus = cur === target ? 'unheard' : target;
+      onStatus(alb, next, {
+        ...(next === 'liked' ? { reaction: 'liked' as const } : next === 'disliked' ? { reaction: 'disliked' as const } : {})
+      });
+    },
+    [paginatedMap, onStatus]
+  );
+
+  const handleInspectById = useCallback(
+    (id: string) => {
+      if (isWide) {
+        setInspectedId((cur) => (cur === id ? null : id));
+      } else {
+        const card = document.querySelector(`[data-album-id="${id.replace(/"/g, '\\"')}"] .clean-card-footer .btn-ghost`);
+        if (card instanceof HTMLElement) card.click();
+      }
+    },
+    [isWide]
+  );
+
+  const { focusedId, setFocusedId } = useAlbumKeyboardNav({
+    albumIds: paginatedIds,
+    onLike: (id) => toggleQuickStatus(id, 'liked'),
+    onSave: (id) => toggleQuickStatus(id, 'saved'),
+    onListened: (id) => toggleQuickStatus(id, 'listened'),
+    onDislike: (id) => toggleQuickStatus(id, 'disliked'),
+    onInspect: handleInspectById,
+    onEscape: () => {
+      if (inspectedId) {
+        setInspectedId(null);
+        return true;
+      }
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    if (inspectedId) setFocusedId(inspectedId);
+  }, [inspectedId, setFocusedId]);
+
+  const inspectedIdx = inspectedId ? visible.findIndex((a) => a.id === inspectedId) : -1;
+  const inspectedAlbum = inspectedIdx >= 0 ? visible[inspectedIdx] : undefined;
+
   const hiddenCount = albums.filter(isHidden).length;
   const tabs = [
     ['selected', '入选新专'],
@@ -863,6 +942,11 @@ function AlbumsPage({
         <div className="view-title-group">
           <h1 className="view-title">全部新专</h1>
         </div>
+        {paginated.length > 0 && (
+          <span className="kb-hint-bar" aria-hidden="true">
+            快捷键：J / K 切换 · L 喜欢 · S 想听 · E 已听 · Enter 详情
+          </span>
+        )}
       </div>
 
       <div className="filter-toolbar">
@@ -956,33 +1040,90 @@ function AlbumsPage({
             )}
           </div>
 
-          {hiddenCount > 0 && (
-            <button
-              type="button"
-              className={`listen-pill ${filter === 'hidden' ? 'is-active' : ''}`}
-              onClick={() => setFilter(filter === 'hidden' ? 'selected' : 'hidden')}
-            >
-              已隐藏 ({hiddenCount})
-            </button>
-          )}
+          <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
+            {filter === 'pending' && visible.length > 0 && (
+              !batchConfirm ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={busy === 'batch-exclude'}
+                  onClick={() => setBatchConfirm(true)}
+                >
+                  批量隐藏当前 {visible.length} 张
+                </button>
+              ) : (
+                <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={busy === 'batch-exclude'}
+                    onClick={() => {
+                      setBatchConfirm(false);
+                      void onBatchExclude(visible.slice(0, 200).map((a) => a.id));
+                    }}
+                  >
+                    {busy === 'batch-exclude' ? <Spinner size={12} /> : null}
+                    <span>确认隐藏 {Math.min(200, visible.length)} 张</span>
+                  </button>
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => setBatchConfirm(false)}>
+                    取消
+                  </button>
+                </div>
+              )
+            )}
+
+            {hiddenCount > 0 && (
+              <button
+                type="button"
+                className={`listen-pill ${filter === 'hidden' ? 'is-active' : ''}`}
+                onClick={() => setFilter(filter === 'hidden' ? 'selected' : 'hidden')}
+              >
+                已隐藏 ({hiddenCount})
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
-      {visible.length > 0 ? (
-        <div className="clean-card-grid">
-          {visible.map((album) => (
-            <AlbumCard
-              key={album.id}
-              album={album}
-              aiEnabled={aiEnabled}
-              busyKey={busy}
-              request={request}
-              onAlbumUpdated={onAlbumUpdated}
-              onStatus={onStatus}
-              onToggleExclude={onToggleExclude}
-            />
-          ))}
-        </div>
+      {paginated.length > 0 ? (
+        <>
+          <div className="clean-card-grid">
+            {paginated.map((album) => (
+              <AlbumCard
+                key={album.id}
+                album={album}
+                aiEnabled={aiEnabled}
+                busyKey={busy}
+                isFocused={focusedId === album.id}
+                isInspected={isWide && inspectedId === album.id}
+                onInspect={isWide ? (a) => setInspectedId((cur) => (cur === a.id ? null : a.id)) : undefined}
+                request={request}
+                onAlbumUpdated={onAlbumUpdated}
+                onStatus={onStatus}
+                onToggleExclude={onToggleExclude}
+              />
+            ))}
+          </div>
+
+          {visible.length > paginated.length && (
+            <div className="load-more-bar">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setVisibleLimit((n) => n + PAGE_SIZE)}
+              >
+                加载更多（剩余 {visible.length - paginated.length} 张）
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setVisibleLimit(visible.length)}
+              >
+                全部展开（{visible.length}）
+              </button>
+            </div>
+          )}
+        </>
       ) : (
         <Empty
           title={query || hasExtraFilters ? '当前筛选下没有匹配的专辑' : '当前分类暂无专辑'}
@@ -1021,6 +1162,29 @@ function AlbumsPage({
               ? '试试放宽来源、流派筛选或更换搜索词。'
               : '打开 Chrome 浏览音乐榜单或等待每日自动巡检后，专辑会自动出现在这里。'}
         </Empty>
+      )}
+
+      {isWide && inspectedAlbum && (
+        <AlbumInspector
+          album={inspectedAlbum}
+          index={inspectedIdx}
+          total={visible.length}
+          aiEnabled={aiEnabled}
+          busyKey={busy}
+          request={request}
+          onAlbumUpdated={onAlbumUpdated}
+          onStatus={onStatus}
+          onToggleExclude={onToggleExclude}
+          onPrev={() => inspectedIdx > 0 && setInspectedId(visible[inspectedIdx - 1]!.id)}
+          onNext={() => {
+            if (inspectedIdx < visible.length - 1) {
+              const nextIdx = inspectedIdx + 1;
+              if (nextIdx >= visibleLimit) setVisibleLimit((n) => n + PAGE_SIZE);
+              setInspectedId(visible[nextIdx]!.id);
+            }
+          }}
+          onClose={() => setInspectedId(null)}
+        />
       )}
     </>
   );

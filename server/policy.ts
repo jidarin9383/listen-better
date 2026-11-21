@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { formatSourceScore } from '../shared/format.js';
 import type { Album, CoreSourceName, Decision, Observation, Settings, SourceName } from '../shared/types.js';
 import { getSourceDefinition, getSourceLabel } from './sources/registry.js';
 export const SCRAPE_TTL_MS=6*3600000;
@@ -79,11 +80,11 @@ export function decide(album:Album,settings:Settings,today:string):Decision {
     const t=settings.thresholds.pitchfork;
     if(s.score>=t.score||(t.allowBnm&&s.bestNewMusic)){
      passing.add(s.source);
-     highLabels.push(`${label} ${s.score}${s.bestNewMusic?' BNM':''}（≥${t.score}）`);
+     highLabels.push(`${label} ${formatSourceScore(s.score,s.scale)}${s.bestNewMusic?' BNM':''}（≥${t.score}）`);
     }
     if(s.score<t.negative){
      negative.add(s.source);
-     lowLabels.push(`${label} ${s.score}（<${t.negative}）`);
+     lowLabels.push(`${label} ${formatSourceScore(s.score,s.scale)}（<${t.negative}）`);
     }
     if((t.allowBnm&&Boolean(s.bestNewMusic))||(hasDate&&s.score>=Math.max(t.score,8.3))){
      strongSingle.add(s.source);
@@ -94,11 +95,11 @@ export function decide(album:Album,settings:Settings,today:string):Decision {
     if(t.votes===0||v>=t.votes){
      if(s.score>=t.score){
       passing.add(s.source);
-      highLabels.push(`${label} ${s.score}（≥${t.score}）`);
+      highLabels.push(`${label} ${formatSourceScore(s.score,s.scale)}（≥${t.score}）`);
      }
      if(s.score<t.negative){
       negative.add(s.source);
-      lowLabels.push(`${label} ${s.score}（<${t.negative}）`);
+      lowLabels.push(`${label} ${formatSourceScore(s.score,s.scale)}（<${t.negative}）`);
      }
     }
     if(
@@ -124,11 +125,11 @@ export function decide(album:Album,settings:Settings,today:string):Decision {
     const negScore=extraCfg.negativeThreshold??def?.defaultThreshold?.negative??0;
     if(s.score>=minScore){
      passing.add(s.source);
-     highLabels.push(`${label} ${s.score}（≥${minScore}）`);
+     highLabels.push(`${label} ${formatSourceScore(s.score,s.scale)}（≥${minScore}）`);
     }
     if(negScore>0&&s.score<negScore){
      negative.add(s.source);
-     lowLabels.push(`${label} ${s.score}（<${negScore}）`);
+     lowLabels.push(`${label} ${formatSourceScore(s.score,s.scale)}（<${negScore}）`);
     }
    }
   }

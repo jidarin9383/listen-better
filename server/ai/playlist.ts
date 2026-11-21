@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { formatSourceScore } from '../../shared/format.js';
 import { normalizeLongReview } from '../../shared/review-evidence.js';
 import type { AiProviderKind, Album, MonthlyAiDraft, MonthlyAiDraftItem, Playlist, Settings, SourceName } from '../../shared/types.js';
 import type { TastePersona } from '../../shared/personal.js';
@@ -67,7 +68,7 @@ function formatQualifyingBrief(album: Album): string {
     .map((src) => {
       const obs = album.sources.find((s) => s.source === src && s.status === 'ok' && s.score !== null);
       if (!obs) return SOURCE_LABELS[src];
-      return `${SOURCE_LABELS[src]} ${obs.score}${obs.bestNewMusic ? ' BNM' : ''}`;
+      return `${SOURCE_LABELS[src]} ${formatSourceScore(obs.score!, obs.scale)}${obs.bestNewMusic ? ' BNM' : ''}`;
     })
     .filter(Boolean);
   return parts.length ? `口碑达标：${parts.join(' · ')}` : '达到公开口碑精选门槛';

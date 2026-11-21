@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ChevronRight, FlaskConical, LoaderCircle, Plus, Radio, Rss, Trash2 } from 'lucide-react';
+import { ChevronRight, ExternalLink, FlaskConical, LoaderCircle, Plus, Radio, Rss, Trash2 } from 'lucide-react';
 import type { Album, PatrolSelectorConfig, PatrolTarget } from '../shared/types';
 import { getWebSourceLabel } from './sourceMeta';
+
+const resolvePreviewUrl = (raw: string): string => raw.replaceAll('{year}', String(new Date().getFullYear()));
 
 interface PatrolPreset {
   id: string;
@@ -482,6 +484,16 @@ export function PatrolPanel({ request, onTargetsUpdated, notify, reportError }: 
                 </div>
 
                 <div className="od-cluster" style={{ '--od-gap': '6px', flexShrink: 0 } as React.CSSProperties}>
+                  <a
+                    href={resolvePreviewUrl(t.url)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="banner-close"
+                    title="在 Chrome 打开此页测试采集"
+                    aria-label={`在 Chrome 打开 ${t.label}`}
+                  >
+                    <ExternalLink size={12} />
+                  </a>
                   {isCustom && (
                     <button
                       type="button"
@@ -532,14 +544,26 @@ export function PatrolPanel({ request, onTargetsUpdated, notify, reportError }: 
                   )}
                 </div>
 
-                <input
-                  type="checkbox"
-                  className="toggle-input"
-                  checked={enabled}
-                  disabled={!!busy}
-                  aria-label={`启用 ${p.label}`}
-                  onChange={() => void togglePresetOrTarget(p, existing)}
-                />
+                <div className="od-cluster" style={{ '--od-gap': '6px', flexShrink: 0 } as React.CSSProperties}>
+                  <a
+                    href={resolvePreviewUrl(p.target.url)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="banner-close"
+                    title="在 Chrome 打开此页测试采集"
+                    aria-label={`在 Chrome 打开 ${p.label}`}
+                  >
+                    <ExternalLink size={12} />
+                  </a>
+                  <input
+                    type="checkbox"
+                    className="toggle-input"
+                    checked={enabled}
+                    disabled={!!busy}
+                    aria-label={`启用 ${p.label}`}
+                    onChange={() => void togglePresetOrTarget(p, existing)}
+                  />
+                </div>
               </div>
               <span className="field-hint" style={{ fontSize: '11px', lineHeight: 1.45 }} title={existing?.lastMessage || p.description}>
                 {existing?.lastMessage || p.description}

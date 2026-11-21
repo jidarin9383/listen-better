@@ -138,6 +138,37 @@ export function normalizeGenres(rawGenres: string[], artist?: string, title?: st
   return out;
 }
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function cleanEditorialSummary(summary: string, artist: string, title: string): string {
+  let s = cleanText(summary);
+  if (!s) return '';
+  for (const re of EDITORIAL_PREFIX_PATTERNS) {
+    s = s.replace(re, '').trim();
+  }
+  const cleanA = cleanArtistName(artist);
+  const cleanT = cleanAlbumTitle(title);
+  if (cleanA && cleanT) {
+    const aRe = escapeRegex(cleanA);
+    const tRe = escapeRegex(cleanT);
+    const sep = `[\\s,:：\\-–—·/]+`;
+    const candidates = [
+      new RegExp(`^${aRe}${sep}${tRe}(?:${sep}|\\.\\s*)`, 'i'),
+      new RegExp(`^${tRe}${sep}(?:by\\s+)?${aRe}(?:${sep}|\\.\\s*)`, 'i')
+    ];
+    for (const pattern of candidates) {
+      const stripped = s.replace(pattern, '').trim();
+      if (stripped !== s && stripped.length >= 15) {
+        s = stripped;
+        break;
+      }
+    }
+  }
+  return s;
+}
+
 export function cleanCapturedAlbum(album: Album): Album | null {
   const rawTitle = cleanText(album.title);
   const artist = cleanArtistName(album.artist);
@@ -162,6 +193,19 @@ export function cleanCapturedAlbum(album: Album): Album | null {
   }
 
   const genres = normalizeGenres(album.genres ?? [], artist, title);
+  const sources = album.sources.map((s) => {
+    const nextSummary = s.editorialSummary ? cleanEditorialSummary(s.editorialSummary, artist, title) : undefined;
+    const nextSnippets = s.reviewSnippets?.map((sn, idx) =>
+      idx === 0 && sn.kind === 'critic'
+        ? { ...sn, text: cleanEditorialSummary(sn.text, artist, title) || sn.text }
+        : sn
+    );
+    return {
+      ...s,
+      ...(nextSummary ? { editorialSummary: nextSummary } : {}),
+      ...(nextSnippets ? { reviewSnippets: nextSnippets } : {})
+    };
+  });
 
   return {
     ...album,
@@ -169,6 +213,7 @@ export function cleanCapturedAlbum(album: Album): Album | null {
     artist,
     title,
     format,
-    genres
+    genres,
+    sources
   };
 }

@@ -308,12 +308,21 @@ export async function autoCorroborateAlbums(
     }
   }
 
-  // Wikidata direct RYM (P8392) / AOTY (P7067) release URL lookup for remaining 1-source pending candidates
+  // Wikidata direct RYM (P8392) / AOTY (P7067) release URL lookup for 1-source pending & editorial discovery picks
   const urlTargets = albums
     .filter((a) => {
       if (a.excluded) return false;
       const d = decide(a, settings, today);
-      return d.status === 'pending' && d.qualifyingSources.length >= 1 && !isCachedFresh(`ext_urls:${a.id}`);
+      return (
+        d.status === 'pending' &&
+        (d.qualifyingSources.length >= 1 || a.sources.some((s) => s.editorialPick)) &&
+        !isCachedFresh(`ext_urls:${a.id}`)
+      );
+    })
+    .sort((a, b) => {
+      const da = decide(a, settings, today);
+      const dbDec = decide(b, settings, today);
+      return dbDec.qualifyingSources.length - da.qualifyingSources.length;
     })
     .slice(0, maxWikidataUrls);
 

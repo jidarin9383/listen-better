@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronUp, EyeOff, FastForward, RotateCcw, Sparkles, X } from 'lucide-react';
+import { formatSourceScore } from '../shared/format';
 import type { FeedbackReaction, FeedbackReasonTag } from '../shared/personal';
 import { sanitizeReviewSnippets } from '../shared/review-evidence';
 import type { Album, ListeningStatus } from '../shared/types';
@@ -19,6 +20,9 @@ interface Props {
   reason?: string;
   aiEnabled?: boolean;
   busyKey?: string | null;
+  isFocused?: boolean;
+  isInspected?: boolean;
+  onInspect?: (album: Album) => void;
   request: <T>(path: string, body?: unknown, method?: string) => Promise<T>;
   onAlbumUpdated: (album: Album) => void;
   onStatus: (album: Album, status: ListeningStatus, opts?: StatusUpdateOptions) => void;
@@ -71,6 +75,9 @@ export function AlbumCard({
   reason,
   aiEnabled = false,
   busyKey,
+  isFocused = false,
+  isInspected = false,
+  onInspect,
   request,
   onAlbumUpdated,
   onStatus,
@@ -82,14 +89,18 @@ export function AlbumCard({
 
   const currentStatus = album.listeningStatus ?? 'unheard';
   const isHidden = album.excluded || currentStatus === 'disliked' || currentStatus === 'skipped';
-  const snippets = album.sources.flatMap((s) =>
-    sanitizeReviewSnippets(s.reviewSnippets, s.source).map((r) => ({ source: s.source, ...r }))
-  );
   const hasAiShort = Boolean(album.aiReview?.evidenceLevel === 'full' && album.aiReview?.shortReview);
   const editorialSummary = !hasAiShort
     ? album.sources.find((s) => s.editorialSummary)?.editorialSummary
     : undefined;
   const quoteText = reason || editorialSummary;
+  const rawSnippets = album.sources.flatMap((s) =>
+    sanitizeReviewSnippets(s.reviewSnippets, s.source).map((r) => ({ source: s.source, ...r }))
+  );
+  const snippets =
+    !hasAiShort && quoteText
+      ? rawSnippets.filter((r) => r.text.trim() !== quoteText.trim())
+      : rawSnippets;
 
   const handleFeedbackClick = (fb: (typeof FEEDBACK_BUTTONS)[number]) => {
     const active = currentStatus === fb.id;
@@ -127,7 +138,10 @@ export function AlbumCard({
   };
 
   return (
-    <article className={`clean-album-card ${isHidden ? 'is-muted-card' : ''}`}>
+    <article
+      data-album-id={album.id}
+      className={`clean-album-card ${isHidden ? 'is-muted-card' : ''} ${isFocused ? 'is-kb-focused' : ''} ${isInspected ? 'is-inspected' : ''}`.trim()}
+    >
       <div className="clean-card-head">
         <AlbumCover album={album} />
         <div className="clean-card-meta">
@@ -170,10 +184,10 @@ export function AlbumCard({
               <span>{reason}</span>
             </div>
           )}
-          <AlbumAiReviewBlock album={album} aiEnabled={aiEnabled} mode="short" compact />
+          <AlbumAiReviewBlock album={album} aiEnabled={aiEnabled} mode="short" compact={!expanded} />
         </>
       ) : (
-        quoteText && <p className="clean-ai-quote od-clamp-2">{quoteText}</p>
+        quoteText && <p className={expanded ? 'clean-ai-quote' : 'clean-ai-quote od-clamp-2'}>{quoteText}</p>
       )}
 
       <div className="clean-card-links-row">
@@ -283,15 +297,18 @@ export function AlbumCard({
         <button
           type="button"
           className="btn btn-ghost btn-sm"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={onInspect ? isInspected : expanded}
+          onClick={() => {
+            if (onInspect) onInspect(album);
+            else setExpanded((v) => !v);
+          }}
         >
-          <span>{expanded ? '收起' : '乐评详情'}</span>
-          {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          <span>{onInspect ? (isInspected ? '关闭详情' : '乐评详情') : expanded ? '收起' : '乐评详情'}</span>
+          {expanded && !onInspect ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
         </button>
       </div>
 
-      {expanded && (
+      {!onInspect && expanded && (
         <div className="clean-card-drawer">
           <CrossSourceSpec album={album} />
 
@@ -316,7 +333,11 @@ export function AlbumCard({
                       <span className="badge badge-excluded">
                         {sn.source.toUpperCase()} · {sn.kind === 'critic' ? sn.publication || '媒体' : sn.author || '听众'}
                       </span>
-                      {sn.score != null && <span className="mono-num field-hint">评分 {sn.score}</span>}
+                      {sn.score != null && (
+                        <span className="mono-num field-hint">
+                          评分 {formatSourceScore(sn.score, sn.score > 10 ? 100 : 10)}
+                        </span>
+                      )}
                     </div>
                     <p style={{ fontSize: 'var(--text-xs)', color: 'var(--ink-primary)', lineHeight: 1.62 }}>{sn.text}</p>
                   </div>

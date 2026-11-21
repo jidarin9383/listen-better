@@ -354,8 +354,21 @@ export class ReviewQueue {
   enqueueSelected(store: Store, client: LlmClient): ReviewEnqueueResult {
     if (this.closed) return { queuedCount: 0, totalSelected: 0, eligibleCount: 0, skippedNoEvidenceCount: 0 };
     const existingReviews = readAiReviewsMap(store);
-    const selected = store.albums().filter((a) => !a.excluded && a.decision?.status === 'selected');
-    const eligible = selected.filter(hasAlbumReviewEvidence);
+    const allAlbums = store.albums();
+    const selected = allAlbums.filter((a) => !a.excluded && a.decision?.status === 'selected');
+    const eligibleSelected = selected.filter(hasAlbumReviewEvidence);
+    const eligibleEditorialPending = allAlbums
+      .filter(
+        (a) =>
+          !a.excluded &&
+          a.decision?.status === 'pending' &&
+          a.sources.some((s) => s.editorialPick) &&
+          hasAlbumReviewEvidence(a)
+      )
+      .sort((a, b) => (b.releaseDate || '').localeCompare(a.releaseDate || ''))
+      .slice(0, 8);
+
+    const eligible = [...eligibleSelected, ...eligibleEditorialPending];
     let queuedCount = 0;
     for (const album of eligible) {
       const cached = existingReviews.get(album.id);
@@ -370,8 +383,8 @@ export class ReviewQueue {
     return {
       queuedCount,
       totalSelected: selected.length,
-      eligibleCount: eligible.length,
-      skippedNoEvidenceCount: selected.length - eligible.length
+      eligibleCount: eligibleSelected.length,
+      skippedNoEvidenceCount: selected.length - eligibleSelected.length
     };
   }
 

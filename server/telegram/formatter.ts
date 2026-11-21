@@ -1,4 +1,5 @@
 import { InlineKeyboard } from 'grammy';
+import { formatSourceScore } from '../../shared/format.js';
 import { parseLongReviewBlocks } from '../../shared/review-evidence.js';
 import type { Album, ExtensionReport } from '../../shared/types.js';
 import { buildListenLinks, isCanonicalSourceDetailUrl } from '../links.js';
@@ -31,7 +32,7 @@ export function formatAlbumScoresLine(album: Album): string {
     if (s.score !== null) {
       const votes = s.votesDisplay ? ` (${s.votesDisplay})` : s.votes ? ` (${s.votes})` : '';
       const bnm = s.bestNewMusic ? ' BNM' : '';
-      parts.push(`${label} ${s.score}${votes}${bnm}`);
+      parts.push(`${label} ${formatSourceScore(s.score, s.scale)}${votes}${bnm}`);
     } else if (s.editorialPick) {
       parts.push(`${label} 编辑推荐`);
     }

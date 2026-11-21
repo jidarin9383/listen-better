@@ -249,15 +249,24 @@ export function ExtensionPanel({ request, onChanged, notify, reportError }: Prop
           </div>
 
           <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', '--od-gap': '12px' } as React.CSSProperties}>
-            <label className="toggle-wrap">
-              <input
-                type="checkbox"
-                className="toggle-input"
-                checked={draft.detailBackfill}
-                onChange={(e) => setDraft({ ...draft, detailBackfill: e.target.checked })}
-              />
-              <span>自动补抓详情页乐评、完整评分与封面</span>
-            </label>
+            <div className="od-cluster" style={{ '--od-gap': '10px' } as React.CSSProperties}>
+              <label className="toggle-wrap">
+                <input
+                  type="checkbox"
+                  className="toggle-input"
+                  checked={draft.detailBackfill}
+                  onChange={(e) => setDraft({ ...draft, detailBackfill: e.target.checked })}
+                />
+                <span>自动补抓详情页乐评、完整评分与封面</span>
+              </label>
+
+              {state?.paired && (state.pendingDetailCount ?? 0) > 0 && (
+                <span className="badge badge-neutral mono-num">
+                  待补抓 {state.pendingDetailCount} 张 · 约{' '}
+                  {Math.ceil(state.pendingDetailCount! / Math.max(1, draft.detailBatchSize))} 轮
+                </span>
+              )}
+            </div>
 
             <button type="submit" className="btn btn-primary btn-sm" disabled={!!busy}>
               {busy === 'refresh' ? <LoaderCircle size={14} className="spin" /> : <Puzzle size={14} />}

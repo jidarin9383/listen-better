@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { formatSourceScore } from '../../shared/format.js';
 import type { RecommendationItem, RecommendationSet } from '../../shared/personal.js';
 import type { Album, SourceName } from '../../shared/types.js';
 import type { Store } from '../store.js';
@@ -24,7 +25,7 @@ export function formatQualifyingSources(album: Album, sources: SourceName[]): st
       const label = sourceLabels[name] ?? name.toUpperCase();
       const o = album.sources.find((s) => s.source === name && s.status === 'ok');
       if (!o || o.score === null) return o?.editorialPick ? `${label} 推荐` : label;
-      return `${label} ${o.score}${o.bestNewMusic ? ' BNM' : ''}`;
+      return `${label} ${formatSourceScore(o.score, o.scale)}${o.bestNewMusic ? ' BNM' : ''}`;
     })
     .join(' · ');
 }

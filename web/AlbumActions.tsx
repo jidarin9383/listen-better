@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { ExternalLink, LoaderCircle, MessageSquareQuote, Sparkles } from 'lucide-react';
+import { formatSourceScore } from '../shared/format';
 import { hasAlbumReviewEvidence, normalizeAiInlineText, parseLongReviewBlocks } from '../shared/review-evidence';
 import type { Album, AlbumAiReview, ListenLinks, PlatformLink, SourceName } from '../shared/types';
 
@@ -121,13 +122,13 @@ export function SourceReviewLinks({
             onClick={(e) => e.stopPropagation()}
             title={`打开 ${label} 推荐原页`}
           >
-            <span>{label} 编辑推荐{stanceMark}</span>
+            <span>{label} 精选{stanceMark}</span>
             <ExternalLink size={10} />
           </a>
         );
       }
       if (obs && obs.score !== null && hasCanonical) {
-        const criticPart = !compact && source === 'aoty' && obs.criticScore != null ? ` · 媒 ${obs.criticScore}` : '';
+        const criticPart = !compact && source === 'aoty' && obs.criticScore != null ? ` · 媒 ${formatSourceScore(obs.criticScore, obs.scale)}` : '';
         const bnmPart = obs.bestNewMusic ? ' BNM' : '';
         return (
           <a
@@ -140,7 +141,7 @@ export function SourceReviewLinks({
             title={`打开 ${label} 乐评原页`}
           >
             <span>
-              {label} {obs.score}
+              {label} {formatSourceScore(obs.score, obs.scale)}
               {criticPart}
               {bnmPart}
               {stanceMark}
@@ -161,7 +162,7 @@ export function SourceReviewLinks({
             title={`在 ${label} 查看《${album.title}》`}
           >
             <span>
-              {label} {obs.score}
+              {label} {formatSourceScore(obs.score, obs.scale)}
               {obs.bestNewMusic ? ' BNM' : ''}
               {stanceMark}
             </span>
@@ -203,6 +204,9 @@ export function CrossSourceSpec({ album }: { album: Album }) {
     .filter((s) => s.status === 'ok')
     .sort((a, b) => (coreOrder[a.source] ?? 9) - (coreOrder[b.source] ?? 9) || a.source.localeCompare(b.source));
 
+  const scoredSources = okSources.filter((s) => s.score !== null && s.scale > 0);
+  const editorialSources = okSources.filter((s) => s.score === null && s.editorialPick);
+
   const highSet = new Set(album.decision?.status === 'disagreement' ? album.decision.qualifyingSources ?? [] : []);
   const lowSet = new Set(album.decision?.status === 'disagreement' ? album.decision.negativeSources ?? [] : []);
   const presentSet = new Set(okSources.map((s) => s.source));
@@ -210,73 +214,99 @@ export function CrossSourceSpec({ album }: { album: Album }) {
 
   return (
     <div className="od-field" style={{ '--od-gap': '8px' } as React.CSSProperties}>
-      <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
-        <span className="field-hint">跨站口碑规格（统一换算为 0–100 分位直观对比）</span>
-        <span className="mono-num field-hint">
-          {album.format !== 'Unknown' ? album.format : '专辑'} · 已收录 {okSources.length} 站
-        </span>
-      </div>
+      {scoredSources.length > 0 && (
+        <>
+          <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+            <span className="field-hint">跨站口碑对比</span>
+            <span className="mono-num field-hint">
+              {album.format !== 'Unknown' ? album.format : '专辑'} · 已收录 {okSources.length} 站
+            </span>
+          </div>
 
-      {okSources.length > 0 && (
-        <div className="cross-source-list">
-          {okSources.map((obs) => {
-            const label = getWebSourceLabel(obs.source);
-            const pct =
-              obs.score !== null && obs.scale > 0
-                ? Math.max(0, Math.min(100, Math.round((obs.score / obs.scale) * 100)))
-                : null;
-            const tone = lowSet.has(obs.source) ? 'is-low' : highSet.has(obs.source) ? 'is-high' : '';
-            const href =
-              isCanonicalDetailUrl(obs.source, obs.url) || obs.editorialPick
+          <div className="cross-source-list">
+            {scoredSources.map((obs) => {
+              const label = getWebSourceLabel(obs.source);
+              const pct = Math.max(0, Math.min(100, Math.round((obs.score! / obs.scale) * 100)));
+              const tone = lowSet.has(obs.source) ? 'is-low' : highSet.has(obs.source) ? 'is-high' : '';
+              const href = isCanonicalDetailUrl(obs.source, obs.url)
                 ? obs.url
                 : buildClientSearchUrl(obs.source, album.artist, album.title);
-            const votesLabel =
-              obs.votesDisplay ||
-              (obs.votes !== null ? `${obs.votes} 评分` : obs.criticVotes ? `${obs.criticVotes} 乐评` : '编辑精选');
+              const votesLabel =
+                obs.votesDisplay ||
+                (obs.votes !== null ? `${obs.votes} 评分` : obs.criticVotes ? `${obs.criticVotes} 乐评` : '已评分');
 
-            return (
-              <div className="cross-source-row" key={obs.source}>
-                <strong style={{ whiteSpace: 'nowrap' }}>{label}</strong>
-                {pct !== null ? (
+              return (
+                <div className="cross-source-row" key={obs.source}>
+                  <strong style={{ whiteSpace: 'nowrap' }}>{label}</strong>
                   <div className="cross-source-bar" title={`换算 ${pct}/100`}>
                     <div className={`cross-source-fill ${tone}`} style={{ width: `${pct}%` }} />
                   </div>
-                ) : (
-                  <span className="badge badge-neutral" style={{ justifySelf: 'start', fontSize: '10px' }}>
-                    编辑精选
+                  <span className="mono-num" style={{ whiteSpace: 'nowrap' }}>
+                    <strong>{formatSourceScore(obs.score!, obs.scale)}</strong>/{obs.scale}
+                    {obs.bestNewMusic ? ' · BNM' : ''}
+                    <span className="field-hint"> · {votesLabel}</span>
                   </span>
-                )}
-                <span className="mono-num" style={{ whiteSpace: 'nowrap' }}>
-                  {obs.score !== null ? (
-                    <>
-                      <strong>{obs.score}</strong>/{obs.scale}
-                      {obs.bestNewMusic ? ' · BNM' : ''}
-                      <span className="field-hint"> · {votesLabel}</span>
-                    </>
-                  ) : (
-                    <span className="field-hint">{votesLabel}</span>
-                  )}
-                </span>
+                  <a
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="banner-close"
+                    title={`前往 ${label}`}
+                    aria-label={`前往 ${label}`}
+                  >
+                    <ExternalLink size={13} />
+                  </a>
+                </div>
+              );
+            })}
+          </div>
+
+          {editorialSources.length > 0 && (
+            <div className="editorial-sources-inline">
+              <span className="field-hint" style={{ fontSize: '11px' }}>
+                编辑推荐：
+              </span>
+              {editorialSources.map((obs) => (
                 <a
-                  href={href}
+                  key={obs.source}
+                  className="source-review-pill is-direct"
+                  href={obs.url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="banner-close"
-                  title={`前往 ${label}`}
-                  aria-label={`前往 ${label}`}
                 >
-                  <ExternalLink size={13} />
+                  <span>{getWebSourceLabel(obs.source)}</span>
+                  <ExternalLink size={10} />
                 </a>
-              </div>
-            );
-          })}
+              ))}
+            </div>
+          )}
+        </>
+      )}
+
+      {scoredSources.length === 0 && editorialSources.length > 1 && (
+        <div className="editorial-sources-inline">
+          <span className="field-hint" style={{ fontSize: '11px' }}>
+            编辑推荐收录：
+          </span>
+          {editorialSources.map((obs) => (
+            <a
+              key={obs.source}
+              className="source-review-pill is-direct"
+              href={obs.url}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <span>{getWebSourceLabel(obs.source)}</span>
+              <ExternalLink size={10} />
+            </a>
+          ))}
         </div>
       )}
 
       {missingCore.length > 0 && (
         <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
           <span className="field-hint" style={{ fontSize: '11px' }}>
-            补充核验：
+            {scoredSources.length === 0 ? '暂未收录量化评分 · 补充核验：' : '补充核验：'}
           </span>
           {missingCore.map((src) => (
             <a
@@ -469,14 +499,13 @@ export function AlbumAiReviewBlock({
       {!review ? (
         <p className="field-hint" style={{ fontSize: 'var(--text-xs)' }}>
           {!hasEvidence
-            ? '待补抓原页乐评：为避免模型编造，需等 Chrome 扩展补抓该专辑的 RYM / AOTY / Pitchfork 详情页后自动提炼。'
+            ? '待补抓原页乐评：需等 Chrome 扩展补抓详情页后基于真实原页内容自动提炼。'
             : aiEnabled
-              ? '已采集原页乐评素材，点击「生成乐评」基于原页内容提炼唱片档案卡。'
-              : '在「设置 → AI 与高级」启用模型后，可基于原页乐评素材生成中文档案卡。'}
+              ? '已采集原页乐评素材，点击「生成乐评」基于原页内容提炼档案笔记。'
+              : '在「设置 → AI 与高级」启用模型后，可基于原页乐评素材生成中文档案笔记。'}
         </p>
       ) : (
         <>
-          <div className="ai-thesis-box">{shortText}</div>
           {(audienceSummary || criticSummary) && (
             <div className="dual-perspective-grid">
               {audienceSummary && (

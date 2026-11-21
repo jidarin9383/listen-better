@@ -5,12 +5,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../server/app.js';
 import { ExtensionService } from '../server/extension.js';
 import { decide, defaultSettings } from '../server/policy.js';
+import { formatSourceScore } from '../shared/format.js';
 import { parseChart, parseCapturedPage } from '../server/sources/charts.js';
 import { parseCustomCapturedPage } from '../server/sources/custom-parser.js';
 import {
   canonicalMatchTitle,
   cleanAlbumTitle,
   cleanArtistName,
+  cleanEditorialSummary,
   isLikelyNonAlbumArticle,
   normalizeGenres
 } from '../server/sources/normalize.js';
@@ -403,6 +405,21 @@ describe('SSRF guard, multi-site parsers, RSS patrol & extensible sources', () =
     expect(cleanArtistName('by “Danz CM”:')).toBe('Danz CM');
     expect(cleanAlbumTitle('Album of the Day: “MO LÉAN” (Review)')).toBe('MO LÉAN');
     expect(canonicalMatchTitle('Choke Enough (Deluxe Edition)')).toBe('chokeenough');
+    expect(formatSourceScore(9, 10)).toBe('9.0');
+    expect(formatSourceScore(8.4, 10)).toBe('8.4');
+    expect(formatSourceScore(3.72, 5)).toBe('3.7');
+    expect(formatSourceScore(4, 5)).toBe('4.0');
+    expect(formatSourceScore(81, 100)).toBe('81');
+    expect(
+      cleanEditorialSummary(
+        'Lottie Brazier On Course But No-One There To Salute You Partly recorded at the studios of 4AD.',
+        'Lottie Brazier',
+        'On Course But No-One There To Salute You'
+      )
+    ).toBe('Partly recorded at the studios of 4AD.');
+    expect(cleanEditorialSummary('Partly recorded at the studios of 4AD.', 'Lottie Brazier', 'On Course')).toBe(
+      'Partly recorded at the studios of 4AD.'
+    );
     expect(normalizeGenres(['Album Of The Week', 'Danz CM', 'Synth-Pop', 'synth-pop', '2026', 'Art Pop'], 'Danz CM', 'The Interdimensional Music')).toEqual([
       'Synth-Pop',
       'Art Pop'

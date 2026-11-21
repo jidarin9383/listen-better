@@ -17,7 +17,7 @@ import { Scheduler } from './scheduler.js';
 import { decide, todayInTimezone } from './policy.js';
 import { saveCapture, mergeCaptureConflict, dedupeCollaborativeAlbums } from './capture.js';
 import { CaptureError } from './sources/charts.js';
-import { cleanAlbumTitle, cleanArtistName, isLikelyNonAlbumArticle, normalizeGenres } from './sources/normalize.js';
+import { cleanAlbumTitle, cleanArtistName, cleanEditorialSummary, isLikelyNonAlbumArticle, normalizeGenres } from './sources/normalize.js';
 import { parseCustomCapturedPage } from './sources/custom-parser.js';
 import { getSourceDefinition } from './sources/registry.js';
 import { PatrolService } from './patrol.js';
@@ -174,6 +174,30 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
    store.setValue('albums-normalized-clean-v1','true');
   });
  }
+ if(store.getValue('editorial-summary-clean-v1')!=='true'){
+  store.transaction(()=>{
+   const existing=store.albums();
+   let mutated=false;
+   for(const a of existing){
+    for(const obs of a.sources){
+     if(obs.editorialSummary){
+      const next=cleanEditorialSummary(obs.editorialSummary,a.artist,a.title);
+      if(next&&next!==obs.editorialSummary){obs.editorialSummary=next;mutated=true;}
+     }
+     if(obs.reviewSnippets?.length){
+      obs.reviewSnippets=obs.reviewSnippets.map((sn,idx)=>{
+       if(idx!==0||sn.kind!=='critic')return sn;
+       const nextText=cleanEditorialSummary(sn.text,a.artist,a.title);
+       if(nextText&&nextText!==sn.text){mutated=true;return {...sn,text:nextText};}
+       return sn;
+      });
+     }
+    }
+   }
+   if(mutated)store.saveAlbums(existing);
+   store.setValue('editorial-summary-clean-v1','true');
+  });
+ }
  telegram.setAutomation(automation);
  const scheduler=automation?new Scheduler(store,()=>automation.triggerNow()):null;
  automation?.bootstrapIfNeeded();
@@ -293,6 +317,29 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   try{return fn();}finally{store.releaseLock(owner);}
  };
  app.post<{Params:{id:string}}>('/api/albums/:id/exclude',async(req,reply)=>{const parsed=z.object({excluded:z.boolean()}).safeParse(req.body);if(!parsed.success)return reply.code(400).send({error:'参数无效'});return withAlbumLock(reply,()=>{const albums=store.albums(),album=albums.find(a=>a.id===req.params.id);if(!album)return reply.code(404).send({error:'专辑不存在'});const settings=store.settings();album.excluded=parsed.data.excluded;album.decision=decide(album,settings,todayInTimezone(settings.schedule.timezone));store.saveAlbums(albums);automation?.scheduleAfterTasteChange(false);return presentAlbum(album,store.covers(),readListenLinksCacheMap(store),readAiReviewsMap(store));});});
+ app.post('/api/albums/batch-exclude',async(req,reply)=>{
+  const parsed=z.object({albumIds:z.array(z.string().min(1).max(100)).min(1).max(200),excluded:z.boolean()}).safeParse(req.body);
+  if(!parsed.success)return reply.code(400).send({error:'批量隐藏参数无效'});
+  return withAlbumLock(reply,()=>{
+   const idSet=new Set(parsed.data.albumIds);
+   const settings=store.settings();
+   const today=todayInTimezone(settings.schedule.timezone);
+   const albums=store.albums();
+   let updatedCount=0;
+   for(const a of albums){
+    if(!idSet.has(a.id))continue;
+    a.excluded=parsed.data.excluded;
+    a.decision=decide(a,settings,today);
+    updatedCount++;
+   }
+   if(updatedCount>0){
+    store.saveAlbums(albums);
+    store.setValue('latest-preview','');
+    automation?.scheduleAfterTasteChange(false);
+   }
+   return {updatedCount,albums:presentAlbums()};
+  });
+ });
  app.post<{Params:{id:string}}>('/api/albums/:id/status',async(req,reply)=>{
   const parsed=z.object({
    listeningStatus:z.enum(['unheard','saved','listened','liked','disliked','skipped']),
