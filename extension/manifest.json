@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
   "name": "Listen Better Capture",
-  "version": "0.3.4",
-  "description": "Sends RYM, AOTY and Pitchfork album pages you open in Chrome to your own Listen Better library.",
+  "version": "0.4.0",
+  "description": "Sends music ratings, reviews, and registered patrol album pages you open in Chrome to your own Listen Better library.",
   "minimum_chrome_version": "116",
-  "permissions": ["storage", "alarms"],
+  "permissions": ["storage", "alarms", "scripting"],
   "optional_host_permissions": ["http://*/*", "https://*/*"],
   "background": { "service_worker": "background.js" },
   "content_scripts": [
@@ -13,8 +13,21 @@
         "https://rateyourmusic.com/charts/*",
         "https://rateyourmusic.com/release/*",
         "https://www.albumoftheyear.org/ratings/*",
+        "https://www.albumoftheyear.org/must-hear*",
+        "https://www.albumoftheyear.org/genre/*",
         "https://www.albumoftheyear.org/album/*",
-        "https://pitchfork.com/reviews/*"
+        "https://pitchfork.com/reviews/*",
+        "https://www.sputnikmusic.com/best/*",
+        "https://www.sputnikmusic.com/reviews.php*",
+        "https://www.sputnikmusic.com/album-reviews.php*",
+        "https://www.sputnikmusic.com/review/*",
+        "https://www.sputnikmusic.com/album/*",
+        "https://anydecentmusic.com/*",
+        "https://www.anydecentmusic.com/*",
+        "https://music.douban.com/chart*",
+        "https://music.douban.com/tag/*",
+        "https://music.douban.com/top250*",
+        "https://music.douban.com/subject/*"
       ],
       "js": ["content.js"],
       "run_at": "document_idle"

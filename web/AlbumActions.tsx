@@ -3,30 +3,42 @@ import { ExternalLink, LoaderCircle, MessageSquareQuote, Sparkles } from 'lucide
 import { hasAlbumReviewEvidence, normalizeAiInlineText, parseLongReviewBlocks } from '../shared/review-evidence';
 import type { Album, AlbumAiReview, ListenLinks, PlatformLink, SourceName } from '../shared/types';
 
-const SOURCE_ORIGINS: Record<SourceName, string> = {
+import { getWebSourceLabel } from './sourceMeta';
+
+const SOURCE_ORIGINS: Record<string, string> = {
   aoty: 'https://www.albumoftheyear.org',
   rym: 'https://rateyourmusic.com',
-  pitchfork: 'https://pitchfork.com'
+  pitchfork: 'https://pitchfork.com',
+  sputnikmusic: 'https://www.sputnikmusic.com',
+  anydecentmusic: 'https://anydecentmusic.com',
+  douban: 'https://music.douban.com'
 };
 
-const SOURCE_LABELS: Record<SourceName, string> = {
-  aoty: 'AOTY',
-  rym: 'RYM',
-  pitchfork: 'P4K'
-};
-
-const SOURCE_DETAIL_PATTERNS: Record<SourceName, RegExp> = {
+const SOURCE_DETAIL_PATTERNS: Record<string, RegExp> = {
   rym: /^\/release\/(?:album|ep|comp|single|mixtape|unauth|video|djmix|additional)\/[^/]+\/[^/]+\/?$/,
   aoty: /^\/album\/\d+[^/]*\.php$/,
-  pitchfork: /^\/reviews\/albums\/[^/]+\/?$/
+  pitchfork: /^\/reviews\/albums\/[^/]+\/?$/,
+  sputnikmusic: /^\/(?:review|album)\/\d+\//i,
+  anydecentmusic: /^\/album\/[^/]+/i,
+  douban: /^\/subject\/\d+\/?$/
 };
 
 export function isCanonicalDetailUrl(source: SourceName, url?: string | null): boolean {
   if (!url) return false;
   try {
     const parsed = new URL(url);
-    if (parsed.username || parsed.password || parsed.origin !== SOURCE_ORIGINS[source]) return false;
-    return SOURCE_DETAIL_PATTERNS[source].test(parsed.pathname);
+    if (parsed.username || parsed.password) return false;
+    const expectedOrigin = SOURCE_ORIGINS[source];
+    if (expectedOrigin) {
+      const actualHost = parsed.hostname.toLowerCase();
+      const expectedHost = new URL(expectedOrigin).hostname.toLowerCase();
+      const admMatch =
+        source === 'anydecentmusic' && (actualHost === 'anydecentmusic.com' || actualHost === 'www.anydecentmusic.com');
+      if (!admMatch && actualHost !== expectedHost) return false;
+      const pattern = SOURCE_DETAIL_PATTERNS[source];
+      return pattern ? pattern.test(parsed.pathname) : false;
+    }
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
   } catch {
     return false;
   }
@@ -38,7 +50,11 @@ export function buildClientSearchUrl(source: SourceName, artist: string, title: 
     return `https://www.google.com/search?q=${encodeURIComponent(`site:rateyourmusic.com/release/album "${artist}" "${title}"`)}`;
   }
   if (source === 'aoty') return `${SOURCE_ORIGINS.aoty}/search/?q=${q}`;
-  return `${SOURCE_ORIGINS.pitchfork}/search/?q=${q}`;
+  if (source === 'pitchfork') return `${SOURCE_ORIGINS.pitchfork}/search/?q=${q}`;
+  if (source === 'sputnikmusic') return `${SOURCE_ORIGINS.sputnikmusic}/search_results.php?search_in=Bands&search_text=${q}`;
+  if (source === 'anydecentmusic') return `${SOURCE_ORIGINS.anydecentmusic}/search-results.aspx?find=${q}`;
+  if (source === 'douban') return `${SOURCE_ORIGINS.douban}/subject_search?search_text=${q}`;
+  return `https://www.google.com/search?q=${encodeURIComponent(`${artist} ${title}`)}`;
 }
 
 export function buildFallbackListenLinks(album: Album): ListenLinks {
@@ -65,17 +81,40 @@ export function SourceReviewLinks({
   compact?: boolean;
   showSearchFallback?: boolean;
 }) {
-  const sources: SourceName[] = ['aoty', 'rym', 'pitchfork'];
+  const sources: SourceName[] = [
+    'aoty',
+    'rym',
+    'pitchfork',
+    ...album.sources.map((s) => s.source).filter((s) => s !== 'aoty' && s !== 'rym' && s !== 'pitchfork')
+  ];
+  const uniqueSources = [...new Set(sources)];
   const isDisagreement = album.decision?.status === 'disagreement';
   const highSet = new Set(isDisagreement ? album.decision?.qualifyingSources ?? [] : []);
   const lowSet = new Set(isDisagreement ? album.decision?.negativeSources ?? [] : []);
 
-  const items = sources
+  const items = uniqueSources
     .map((source) => {
       const obs = album.sources.find((s) => s.source === source);
+      const label = getWebSourceLabel(source);
       const hasCanonical = Boolean(obs && isCanonicalDetailUrl(source, obs.url));
       const stanceClass = lowSet.has(source) ? 'is-low' : highSet.has(source) ? 'is-high' : '';
       const stanceMark = lowSet.has(source) ? ' ↓' : highSet.has(source) ? ' ↑' : '';
+      if (obs && obs.score === null && obs.editorialPick && obs.url) {
+        return (
+          <a
+            key={source}
+            className={`source-review-pill is-direct ${obs.status === 'error' ? 'is-stale' : ''} ${stanceClass}`.trim()}
+            href={obs.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => e.stopPropagation()}
+            title={`打开 ${label} 推荐原页`}
+          >
+            <span>{label} 编辑推荐{stanceMark}</span>
+            <ExternalLink size={10} />
+          </a>
+        );
+      }
       if (obs && obs.score !== null && hasCanonical) {
         const criticPart = !compact && source === 'aoty' && obs.criticScore != null ? ` · 媒 ${obs.criticScore}` : '';
         const bnmPart = obs.bestNewMusic ? ' BNM' : '';
@@ -87,10 +126,10 @@ export function SourceReviewLinks({
             target="_blank"
             rel="noopener noreferrer"
             onClick={(e) => e.stopPropagation()}
-            title={`打开 ${SOURCE_LABELS[source]} 乐评原页`}
+            title={`打开 ${label} 乐评原页`}
           >
             <span>
-              {SOURCE_LABELS[source]} {obs.score}
+              {label} {obs.score}
               {criticPart}
               {bnmPart}
               {stanceMark}
@@ -108,10 +147,10 @@ export function SourceReviewLinks({
             target="_blank"
             rel="noopener noreferrer"
             onClick={(e) => e.stopPropagation()}
-            title={`在 ${SOURCE_LABELS[source]} 查看《${album.title}》`}
+            title={`在 ${label} 查看《${album.title}》`}
           >
             <span>
-              {SOURCE_LABELS[source]} {obs.score}
+              {label} {obs.score}
               {obs.bestNewMusic ? ' BNM' : ''}
               {stanceMark}
             </span>
@@ -119,7 +158,7 @@ export function SourceReviewLinks({
           </a>
         );
       }
-      if (!compact && showSearchFallback) {
+      if (!compact && showSearchFallback && (source === 'aoty' || source === 'rym' || source === 'pitchfork')) {
         return (
           <a
             key={source}
@@ -128,9 +167,9 @@ export function SourceReviewLinks({
             target="_blank"
             rel="noopener noreferrer"
             onClick={(e) => e.stopPropagation()}
-            title={`在 ${SOURCE_LABELS[source]} 搜索《${album.title}》`}
+            title={`在 ${label} 搜索《${album.title}》`}
           >
-            <span>搜 {SOURCE_LABELS[source]}</span>
+            <span>搜 {label}</span>
             <ExternalLink size={10} />
           </a>
         );

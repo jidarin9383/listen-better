@@ -301,4 +301,101 @@ export function runMigrations(db: DatabaseSync, dataDir: string, legacyAlbums: A
       throw e;
     }
   }
+
+  if (!hasMigration('005_feedback_learning')) {
+    const existingConfig = db.prepare('SELECT COUNT(*) AS count FROM config').get() as { count: number } | undefined;
+    if ((existingConfig?.count ?? 0) > 0) {
+      backupDatabase(db, join(dataDir, 'backups', 'pre-005_feedback_learning.sqlite'));
+    }
+
+    const now = new Date().toISOString();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const cols = new Set(
+        (db.prepare('PRAGMA table_info(preference_signals)').all() as { name: string }[]).map((c) => c.name)
+      );
+      if (!cols.has('reason_tags_json')) {
+        db.exec("ALTER TABLE preference_signals ADD COLUMN reason_tags_json TEXT NOT NULL DEFAULT '[]';");
+      }
+      if (!cols.has('descriptors_json')) {
+        db.exec("ALTER TABLE preference_signals ADD COLUMN descriptors_json TEXT NOT NULL DEFAULT '[]';");
+      }
+      if (!cols.has('recommendation_set_id')) {
+        db.exec('ALTER TABLE preference_signals ADD COLUMN recommendation_set_id TEXT;');
+      }
+      if (!cols.has('slot_type')) {
+        db.exec('ALTER TABLE preference_signals ADD COLUMN slot_type TEXT;');
+      }
+      if (!cols.has('source_tags_json')) {
+        db.exec("ALTER TABLE preference_signals ADD COLUMN source_tags_json TEXT NOT NULL DEFAULT '[]';");
+      }
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS recommendation_impressions (
+          id TEXT PRIMARY KEY,
+          recommendation_set_id TEXT NOT NULL,
+          album_id TEXT NOT NULL,
+          slot_type TEXT NOT NULL,
+          rank INTEGER NOT NULL,
+          artist_score REAL NOT NULL DEFAULT 0,
+          genre_score REAL NOT NULL DEFAULT 0,
+          descriptor_score REAL NOT NULL DEFAULT 0,
+          quality_score REAL NOT NULL DEFAULT 0,
+          negative_penalty REAL NOT NULL DEFAULT 0,
+          sources_json TEXT NOT NULL DEFAULT '[]',
+          shown_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_rec_impressions_album ON recommendation_impressions(album_id, shown_at);
+        CREATE INDEX IF NOT EXISTS idx_rec_impressions_set ON recommendation_impressions(recommendation_set_id);
+
+        CREATE TABLE IF NOT EXISTS taste_model_state (
+          id INTEGER PRIMARY KEY CHECK(id=1),
+          payload_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS taste_avoidance_overrides (
+          kind TEXT NOT NULL,
+          norm_key TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (kind, norm_key)
+        );
+      `);
+
+      db.prepare('INSERT INTO schema_migrations(id, applied_at) VALUES (?, ?)').run('005_feedback_learning', now);
+      db.exec('COMMIT');
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  if (!hasMigration('006_telegram_bot')) {
+    const existingConfig = db.prepare('SELECT COUNT(*) AS count FROM config').get() as { count: number } | undefined;
+    if ((existingConfig?.count ?? 0) > 0) {
+      backupDatabase(db, join(dataDir, 'backups', 'pre-006_telegram_bot.sqlite'));
+    }
+
+    const now = new Date().toISOString();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS telegram_deliveries (
+          id TEXT PRIMARY KEY,
+          album_id TEXT NOT NULL,
+          chat_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          message_id INTEGER,
+          delivered_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_tg_deliveries_lookup ON telegram_deliveries(chat_id, kind, album_id);
+        CREATE INDEX IF NOT EXISTS idx_tg_deliveries_time ON telegram_deliveries(delivered_at);
+      `);
+      db.prepare('INSERT INTO schema_migrations(id, applied_at) VALUES (?, ?)').run('006_telegram_bot', now);
+      db.exec('COMMIT');
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
+  }
 }

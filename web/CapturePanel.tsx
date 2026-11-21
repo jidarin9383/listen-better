@@ -1,29 +1,37 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ExternalLink, Search } from 'lucide-react';
 import type { CaptureReceipt, SourceName } from '../shared/types';
+import { getWebSourceLabel, getWebSourceName } from './sourceMeta';
 
 interface Props {
   request<T>(path: string, body?: unknown, method?: string): Promise<T>;
   onCaptured(): Promise<void>;
 }
 
-const sourceList = ['rym', 'aoty', 'pitchfork'] as const;
-const label = (source: string) => (source === 'rym' ? 'RYM' : source === 'aoty' ? 'AOTY' : 'Pitchfork');
-const names: Record<SourceName, string> = { rym: 'Rate Your Music', aoty: 'Album of the Year', pitchfork: 'Pitchfork' };
+const sourceList = ['rym', 'aoty', 'pitchfork', 'sputnikmusic', 'anydecentmusic', 'douban'] as const;
+const label = (source: string) => getWebSourceLabel(source);
+const name = (source: string) => getWebSourceName(source);
 const time = (at: string) => new Date(at).toLocaleString('zh-CN');
 const chartUrl = (source: SourceName, year = new Date().getFullYear()) =>
   source === 'rym'
     ? `https://rateyourmusic.com/charts/top/album/${year}/1/`
     : source === 'aoty'
       ? `https://www.albumoftheyear.org/ratings/user-highest-rated/lp/${year}/`
-      : 'https://pitchfork.com/reviews/albums/';
+      : source === 'pitchfork'
+        ? 'https://pitchfork.com/reviews/albums/'
+        : source === 'sputnikmusic'
+          ? `https://www.sputnikmusic.com/best/albums/${year}/`
+          : source === 'anydecentmusic'
+            ? 'https://anydecentmusic.com/home.aspx'
+            : 'https://music.douban.com/chart';
 const searchUrl = (source: SourceName, query: string) => {
   const q = encodeURIComponent(query);
-  return source === 'aoty'
-    ? `https://www.albumoftheyear.org/search/?q=${q}`
-    : source === 'rym'
-      ? `https://www.google.com/search?q=${encodeURIComponent(`site:rateyourmusic.com/release/album ${query}`)}`
-      : `https://pitchfork.com/search/?q=${q}`;
+  if (source === 'aoty') return `https://www.albumoftheyear.org/search/?q=${q}`;
+  if (source === 'rym') return `https://www.google.com/search?q=${encodeURIComponent(`site:rateyourmusic.com/release/album ${query}`)}`;
+  if (source === 'pitchfork') return `https://pitchfork.com/search/?q=${q}`;
+  if (source === 'sputnikmusic') return `https://www.sputnikmusic.com/search_results.php?search_in=Bands&search_text=${q}`;
+  if (source === 'anydecentmusic') return `https://anydecentmusic.com/search-results.aspx?find=${q}`;
+  return `https://music.douban.com/subject_search?search_text=${q}`;
 };
 
 export function CapturePanel({ request, onCaptured }: Props) {
@@ -96,7 +104,7 @@ export function CapturePanel({ request, onCaptured }: Props) {
       <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
         {sourceList.map((source) => (
           <a key={source} className="btn btn-secondary btn-sm" href={chartUrl(source)} target="_blank" rel="noreferrer">
-            <span>打开 {names[source]} 榜单</span>
+            <span>打开 {name(source)}</span>
             <ExternalLink size={12} />
           </a>
         ))}

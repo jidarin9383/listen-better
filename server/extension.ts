@@ -2,16 +2,24 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { hasAlbumReviewEvidence } from '../shared/review-evidence.js';
 import type { Album, ExtensionRefresh, ExtensionReport, ExtensionState, SourceName } from '../shared/types.js';
 import type { Store } from './store.js';
+import { customSourceIdForUrl, getSourceDefinition, matchBuiltInSourceByUrl } from './sources/registry.js';
 import { origins } from './sources/parsers.js';
 import { isCanonicalSourceDetailUrl } from './links.js';
 
-const SOURCE_BACKFILL_PRIORITY: Record<SourceName, number> = { pitchfork: 0, aoty: 1, rym: 2 };
+const SOURCE_BACKFILL_PRIORITY: Record<string, number> = {
+ pitchfork: 0,
+ aoty: 1,
+ rym: 2,
+ sputnikmusic: 3,
+ anydecentmusic: 4,
+ douban: 5
+};
 
 const TOKEN_KEY='extension-token';
 const REFRESH_KEY='extension-refresh';
 const STATE_KEY='extension-state';
 export const EXTENSION_PREFIX='/api/ext/';
-export const MAX_REFRESH_TARGETS=6;
+export const MAX_REFRESH_TARGETS=24;
 /** Same page should not be re-imported more often than this when the user simply revisits it. */
 export const RECAPTURE_INTERVAL_MS=30*60*1000;
 
@@ -32,17 +40,15 @@ export const DEFAULT_REFRESH:ExtensionRefresh={
 
 const digest=(token:string)=>createHash('sha256').update(token).digest();
 
-/** Pages the extension may submit. Mirrors the routes accepted by parseCapturedPage. */
-const capturable:Record<SourceName,RegExp[]>={
- rym:[/^\/charts\/(top|popular|esoteric)\/album\//,/^\/release\/(?:album|ep|comp|single|mixtape|unauth|video|djmix|additional)\/[^/]+\/[^/]+\/?$/],
- aoty:[/^\/ratings\/user-highest-rated\//,/^\/album\/\d+[^/]*\.php$/],
- pitchfork:[/^\/reviews\/(?:best\/)?albums\/?$/,/^\/reviews\/albums\/[^/]+\/?$/]
-};
-export function capturableSource(value:string):SourceName|null{
+export function capturableSource(value:string, customOrigins?: Set<string>):SourceName|null{
  let url:URL;try{url=new URL(value);}catch{return null;}
  if(url.username||url.password)return null;
- for(const [source,patterns] of Object.entries(capturable) as [SourceName,RegExp[]][]){
-  if(url.origin===origins[source]&&patterns.some(p=>p.test(url.pathname)))return source;
+ const builtIn=matchBuiltInSourceByUrl(url.href);
+ if(builtIn && getSourceDefinition(builtIn.sourceId)?.transport==='extension'){
+  return builtIn.sourceId;
+ }
+ if(customOrigins?.has(url.origin) && (url.protocol==='https:'||url.protocol==='http:')){
+  return customSourceIdForUrl(url.href);
  }
  return null;
 }
@@ -51,14 +57,16 @@ export const resolveTarget=(template:string,now=new Date())=>template.replaceAll
 export function selectDetailBackfillTargets(
  albums: Album[],
  batchSize: number,
- isRecent: (url: string) => boolean
+ isRecent: (url: string) => boolean,
+ priorityAlbumIds?: Set<string>
 ): { targets: string[]; pendingCount: number } {
  const cappedBatch = Math.max(1, Math.min(6, batchSize));
  const active = albums.filter((a) => !a.excluded);
  const priorityRank = (a: Album): number => {
-  if (a.decision?.status === 'selected' && !a.admittedMonth) return 0;
-  if (a.decision?.status === 'selected') return 1;
-  if (a.decision?.status === 'pending' && (a.decision.qualifyingSources?.length ?? 0) >= 1) return 2;
+  if (priorityAlbumIds?.has(a.id)) return 0;
+  if (a.decision?.status === 'selected' && !a.admittedMonth) return 1;
+  if (a.decision?.status === 'selected') return 2;
+  if (a.decision?.status === 'pending' && (a.decision.qualifyingSources?.length ?? 0) >= 1) return 3;
   return 99;
  };
  const prioritized = active
@@ -77,7 +85,7 @@ export function selectDetailBackfillTargets(
  for (const album of prioritized) {
   const isSelected = album.decision?.status === 'selected';
   const sortedSources = [...album.sources].sort(
-   (a, b) => SOURCE_BACKFILL_PRIORITY[a.source] - SOURCE_BACKFILL_PRIORITY[b.source]
+   (a, b) => (SOURCE_BACKFILL_PRIORITY[a.source] ?? 9) - (SOURCE_BACKFILL_PRIORITY[b.source] ?? 9)
   );
   const urls: string[] = [];
   for (const obs of sortedSources) {
@@ -153,13 +161,13 @@ export class ExtensionService {
   }catch{return structuredClone(DEFAULT_REFRESH);}
  }
  saveRefresh(value:ExtensionRefresh):void{this.store.setValue(REFRESH_KEY,JSON.stringify(value));}
- state(albums?:Album[]):ExtensionState{
+ state(albums?:Album[], priorityAlbumIds?: Set<string>):ExtensionState{
   let saved:Partial<ExtensionState>={};
   try{saved=JSON.parse(this.store.getValue(STATE_KEY)??'{}') as Partial<ExtensionState>;}catch{}
   const refresh=this.refresh();
   const base:ExtensionState={paired:this.paired(),lastSeen:saved.lastSeen,version:saved.version,reports:saved.reports??[],refresh};
   if(albums){
-   base.pendingDetailCount=selectDetailBackfillTargets(albums,refresh.detailBatchSize??4,u=>this.recentlyCaptured(u)).pendingCount;
+   base.pendingDetailCount=selectDetailBackfillTargets(albums,refresh.detailBatchSize??4,u=>this.recentlyCaptured(u),priorityAlbumIds).pendingCount;
   }
   return base;
  }
@@ -169,25 +177,30 @@ export class ExtensionService {
  }
  seen(version?:string):void{this.update(s=>{s.lastSeen=new Date().toISOString();if(version&&/^[\w.-]{1,20}$/.test(version))s.version=version;});}
  report(report:ExtensionReport):void{
-  this.update(s=>{s.lastSeen=report.at;s.reports=[report,...s.reports.filter(r=>r.source!==report.source)].slice(0,3);});
+  this.update(s=>{s.lastSeen=report.at;s.reports=[report,...s.reports.filter(r=>r.source!==report.source)].slice(0,20);});
  }
  /** Resolved targets handed to the extension; the server is the single source of truth. */
- config(albums?:Album[]){
+ config(albums?:Album[], options?: { customOrigins?: Set<string>; priorityAlbumIds?: Set<string> }){
   const refresh=this.refresh();
+  const customOrigins=options?.customOrigins;
   const resolved={
    refresh:{
     enabled:refresh.enabled,
     hour:refresh.hour,
-    targets:refresh.targets.map(t=>resolveTarget(t)).filter(t=>capturableSource(t)!==null)
+    targets:refresh.targets.map(t=>resolveTarget(t)).filter(t=>capturableSource(t,customOrigins)!==null)
    }
   } as {
    refresh:{enabled:boolean;hour:number;targets:string[]};
    detailBackfill?:{enabled:boolean;batchSize:number;targets:string[];pendingCount:number};
+   customOrigins?:string[];
   };
   if(refresh.detailBackfill===true){
    const batchSize=Math.max(1,Math.min(6,refresh.detailBatchSize??4));
-   const selected=selectDetailBackfillTargets(albums??[],batchSize,u=>this.recentlyCaptured(u));
+   const selected=selectDetailBackfillTargets(albums??[],batchSize,u=>this.recentlyCaptured(u),options?.priorityAlbumIds);
    resolved.detailBackfill={enabled:true,batchSize,targets:selected.targets,pendingCount:selected.pendingCount};
+  }
+  if(customOrigins?.size){
+   resolved.customOrigins=[...customOrigins];
   }
   return resolved;
  }

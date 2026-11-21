@@ -127,13 +127,13 @@ describe('Ollama / AI configuration, audience+critic reviews, taste curator, and
   it('discovers Ollama /api/tags models, strips <think> blocks, and masks API keys in /api/ai', async () => {
     const mockFetch = vi.fn(async (url: RequestInfo | URL) => {
       const s = String(url);
-      if (s === 'http://192.0.2.10:11434/api/tags') {
+      if (s === 'http://198.51.100.10:11434/api/tags') {
         return new Response(
           JSON.stringify({ models: [{ name: 'qwen2.5:14b' }, { name: 'deepseek-r1:8b' }] }),
           { status: 200 }
         );
       }
-      if (s === 'http://192.0.2.10:11434/v1/chat/completions') {
+      if (s === 'http://198.51.100.10:11434/v1/chat/completions') {
         return new Response(
           JSON.stringify({
             choices: [
@@ -165,7 +165,7 @@ describe('Ollama / AI configuration, audience+critic reviews, taste curator, and
         payload: {
           enabled: true,
           provider: 'ollama',
-          baseUrl: 'http://192.0.2.10:11434',
+          baseUrl: 'http://198.51.100.10:11434',
           model: 'qwen2.5:14b',
           apiKey: 'secret-token-should-not-echo',
           autoReviewSelected: false,
@@ -176,7 +176,7 @@ describe('Ollama / AI configuration, audience+critic reviews, taste curator, and
       expect(saveRes.json().settings).toMatchObject({
         enabled: true,
         provider: 'ollama',
-        baseUrl: 'http://192.0.2.10:11434/v1',
+        baseUrl: 'http://198.51.100.10:11434/v1',
         model: 'qwen2.5:14b',
         hasApiKey: true
       });
@@ -186,7 +186,7 @@ describe('Ollama / AI configuration, audience+critic reviews, taste curator, and
         method: 'POST',
         url: '/api/ai/check',
         headers: { cookie },
-        payload: { provider: 'ollama', baseUrl: 'http://192.0.2.10:11434', model: 'qwen2.5:14b' }
+        payload: { provider: 'ollama', baseUrl: 'http://198.51.100.10:11434', model: 'qwen2.5:14b' }
       });
       expect(checkRes.statusCode).toBe(200);
       expect(checkRes.json()).toMatchObject({
@@ -204,7 +204,7 @@ describe('Ollama / AI configuration, audience+critic reviews, taste curator, and
         payload: {
           enabled: true,
           provider: 'ollama',
-          baseUrl: 'http://192.0.2.10:11434/v1',
+          baseUrl: 'http://198.51.100.10:11434/v1',
           model: 'qwen2.5:14b',
           clearApiKey: true
         }

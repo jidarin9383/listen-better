@@ -1,4 +1,5 @@
-export type SourceName = 'aoty' | 'rym' | 'pitchfork';
+export type CoreSourceName = 'aoty' | 'rym' | 'pitchfork';
+export type SourceName = string;
 export type SourceState = 'unknown' | 'ok' | 'missing' | 'blocked' | 'error' | 'running';
 export interface ReviewSnippet {
   author?: string;
@@ -11,11 +12,12 @@ export interface Observation {
   source: SourceName; score: number | null; scale: number; votes: number | null;
   votesDisplay?: string; bestNewMusic?: boolean; url: string; observedAt: string;
   status: SourceState; notes?: string;
-  votesApproximate?: boolean; collectionMethod?: 'browser-capture'; sourcePageUrl?: string;
+  votesApproximate?: boolean; collectionMethod?: 'browser-capture' | 'rss-feed'; sourcePageUrl?: string;
   criticScore?: number | null;
   criticVotes?: number | null;
   descriptors?: string[];
   editorialSummary?: string;
+  editorialPick?: boolean;
   reviewSnippets?: ReviewSnippet[];
   detailCaptured?: boolean;
 }
@@ -81,13 +83,20 @@ export interface Album {
   listenLinks?: ListenLinks;
   aiReview?: AlbumAiReview | null;
 }
+export interface ExtraSourceConfig {
+  enabled: boolean;
+  countTowardSelection?: boolean;
+  scoreThreshold?: number;
+  negativeThreshold?: number;
+}
 export interface Settings {
   allowApproximateVotes?: boolean;
   allowSingleSourceAcclaim?: boolean;
   autoSyncPlaylist?: boolean;
   lookbackDays: number; minimumAgeDays: number; minSources: number;
   thresholds: { aoty: { score: number; votes: number; negative: number }; rym: { score: number; votes: number; negative: number }; pitchfork: { score: number; negative: number; allowBnm: boolean } };
-  sources: Record<SourceName, boolean>;
+  sources: Record<CoreSourceName, boolean>;
+  extraSources?: Record<string, ExtraSourceConfig>;
   schedule: { enabled: boolean; weekday: number; hour: number; minute: number; timezone: string };
   playlist: {
     namePattern: string;
@@ -146,3 +155,62 @@ export interface ExtensionState {
   pendingDetailCount?: number;
 }
 export type ExtensionCaptureResult = { status: 'captured'; receipt: CaptureReceipt } | { status: 'skipped'; reason: 'recent' };
+
+export interface PatrolSelectorConfig {
+  itemSelector: string;
+  titleSelector: string;
+  artistSelector?: string;
+  scoreSelector?: string;
+  linkSelector?: string;
+  summarySelector?: string;
+}
+
+export interface PatrolTarget {
+  id: string;
+  label: string;
+  url: string;
+  sourceId: string;
+  transport: 'extension' | 'rss';
+  enabled: boolean;
+  cadence: 'daily' | 'weekly';
+  parserMode: 'builtin' | 'rss' | 'selector' | 'ai_extract';
+  selectorConfig?: PatrolSelectorConfig;
+  lastCapturedAt?: string;
+  lastState?: 'ok' | 'challenge' | 'error';
+  lastMessage?: string;
+}
+
+export interface TelegramSettings {
+  enabled: boolean;
+  hasBotToken?: boolean;
+  botUsername?: string;
+  chatId: string;
+  apiBaseUrl: string;
+  proxyUrl: string;
+  scheduledPush: {
+    enabled: boolean;
+    hour: number;
+    minute: number;
+    daysOfWeek: number[];
+    maxAlbums: number;
+    waitForAiReview: boolean;
+  };
+  instantPush: {
+    enabled: boolean;
+    quietStartHour: number;
+    quietEndHour: number;
+  };
+  challengeAlerts: boolean;
+}
+
+export interface TelegramStatus {
+  configured: boolean;
+  running: boolean;
+  connected: boolean;
+  botUsername?: string;
+  boundChatId?: string;
+  lastPushAt?: string;
+  lastError?: string;
+  pendingBindCode?: string;
+  pendingBindExpiresAt?: string;
+}

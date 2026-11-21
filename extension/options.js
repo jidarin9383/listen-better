@@ -43,6 +43,36 @@ async function render() {
     const dd = document.createElement('dd'); dd.textContent = v; dd.style.whiteSpace = 'pre-wrap'; dd.style.margin = '0';
     return [dt, dd];
   }));
+  const customOrigins = Array.isArray(s.config?.customOrigins) ? s.config.customOrigins : [];
+  const customBox = $('custom-origins-box');
+  if (customBox) {
+    customBox.hidden = customOrigins.length === 0;
+    if (customOrigins.length) {
+      const nodes = await Promise.all(customOrigins.map(async (origin) => {
+        const row = document.createElement('div');
+        row.style.display = 'flex';
+        row.style.alignItems = 'center';
+        row.style.justifyContent = 'space-between';
+        row.style.gap = '8px';
+        row.style.margin = '4px 0';
+        const label = document.createElement('span');
+        label.textContent = origin;
+        const ok = await chrome.permissions.contains({ origins: [`${origin}/*`] }).catch(() => false);
+        const btn = document.createElement('button');
+        btn.className = ok ? 'secondary' : '';
+        btn.style.marginTop = '0';
+        btn.textContent = ok ? '已授权 ✓' : '一键授权读取';
+        btn.disabled = ok;
+        btn.addEventListener('click', async () => {
+          const granted = await chrome.permissions.request({ origins: [`${origin}/*`] }).catch(() => false);
+          if (granted) await render();
+        });
+        row.append(label, btn);
+        return row;
+      }));
+      $('custom-origins').replaceChildren(...nodes);
+    }
+  }
   const recent = s.recent || [];
   if (recent.length) {
     $('recent').replaceChildren(...recent.map((r) => {

@@ -1,0 +1,381 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { createApp } from '../server/app.js';
+import { ExtensionService } from '../server/extension.js';
+import { decide, defaultSettings } from '../server/policy.js';
+import { parseChart, parseCapturedPage } from '../server/sources/charts.js';
+import { parseCustomCapturedPage } from '../server/sources/custom-parser.js';
+import { assertSafePublicUrl, parseRssFeed } from '../server/sources/rss.js';
+import { Store } from '../server/store.js';
+
+describe('SSRF guard, multi-site parsers, RSS patrol & extensible sources', () => {
+  it('blocks private, loopback, CGNAT, link-local, metadata, IPv6 private & local hostnames in SSRF guard', async () => {
+    const blockedUrls = [
+      'http://127.0.0.1:3210/feed',
+      'http://192.168.1.1/rss.xml',
+      'http://10.0.0.5/feed',
+      'https://100.64.0.1/feed',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://[::1]:8080/feed',
+      'http://[fd00::1]/feed',
+      'http://localhost/feed',
+      'https://nas.local/feed',
+      'https://user:pass@example.com/feed'
+    ];
+    for (const url of blockedUrls) {
+      await expect(assertSafePublicUrl(url, { skipDns: true })).rejects.toThrow();
+    }
+    const safe = await assertSafePublicUrl('https://daily.bandcamp.com/feed', { skipDns: true });
+    expect(safe.hostname).toBe('daily.bandcamp.com');
+  });
+
+  it('parses Bandcamp Daily, Stereogum, The Quietus and generic Atom feeds with zero score fabrication', () => {
+    const bandcampRss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Bandcamp Daily</title>
+          <item>
+            <title>Album of the Day: Miso Extra, “Earcandy”</title>
+            <link>https://daily.bandcamp.com/album-of-the-day/miso-extra-earcandy-review</link>
+            <pubDate>Fri, 14 Feb 2025 10:00:00 GMT</pubDate>
+            <category>Electronic</category>
+            <description><![CDATA[<p>Sharply produced hyper-pop meets neon synth hooks on <a href="https://misoextra.bandcamp.com/album/earcandy">Earcandy</a>.</p>]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const bc = parseRssFeed('bandcamp_daily', bandcampRss, 'https://daily.bandcamp.com/feed');
+    expect(bc.albums).toHaveLength(1);
+    expect(bc.albums[0]).toMatchObject({
+      artist: 'Miso Extra',
+      title: 'Earcandy',
+      releaseDate: '2025-02-14',
+      genres: ['Electronic'],
+      capturedLinks: { bandcamp: 'https://misoextra.bandcamp.com/album/earcandy' }
+    });
+    expect(bc.albums[0]!.sources[0]).toMatchObject({
+      source: 'bandcamp_daily',
+      score: null,
+      editorialPick: true,
+      collectionMethod: 'rss-feed'
+    });
+    expect(bc.albums[0]!.sources[0]!.editorialSummary).toContain('hyper-pop');
+    expect(bc.albums[0]!.sources[0]!.reviewSnippets?.[0]?.publication).toBe('Bandcamp Daily');
+
+    const stereogumRss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0"><channel><item>
+        <title>Album Of The Week: Horsegirl ‘Phonetics On and On’</title>
+        <link>https://stereogum.com/2025/02/horsegirl-phonetics-on-and-on</link>
+        <pubDate>Tue, 11 Feb 2025 09:00:00 GMT</pubDate>
+        <description><![CDATA[Crisp post-punk minimalism pared back to essential guitar chimes.]]></description>
+      </item></channel></rss>`;
+    const sg = parseRssFeed('stereogum', stereogumRss, 'https://stereogum.com/category/reviews/album-of-the-week/feed');
+    expect(sg.albums[0]).toMatchObject({ artist: 'Horsegirl', title: 'Phonetics On and On' });
+    expect(sg.albums[0]!.sources[0]!.score).toBeNull();
+    expect(sg.albums[0]!.sources[0]!.editorialPick).toBe(true);
+
+    const quietusRss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0"><channel><item>
+        <title>Reviews: Richard Dawson — End of the Middle</title>
+        <link>https://thequietus.com/quietus-reviews/richard-dawson-end-of-the-middle/</link>
+        <pubDate>Mon, 10 Feb 2025 08:00:00 GMT</pubDate>
+        <description><![CDATA[Sparse domestic folk narratives recorded with startling intimacy.]]></description>
+      </item></channel></rss>`;
+    const tq = parseRssFeed('the_quietus', quietusRss, 'https://thequietus.com/feed');
+    expect(tq.albums[0]).toMatchObject({ artist: 'Richard Dawson', title: 'End of the Middle' });
+    expect(tq.albums[0]!.sources[0]!.score).toBeNull();
+
+    const genericAtom = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Indie Blog</title>
+        <entry>
+          <title>Sprints - Letter To Self</title>
+          <link rel="alternate" href="https://indieblog.example/sprints-letter-to-self" />
+          <published>2025-01-20T12:00:00Z</published>
+          <summary>Relentless Dublin post-punk energy.</summary>
+        </entry>
+      </feed>`;
+    const ga = parseRssFeed('custom:indieblog.example', genericAtom, 'https://indieblog.example/atom.xml');
+    expect(ga.albums[0]).toMatchObject({ artist: 'Sprints', title: 'Letter To Self', releaseDate: '2025-01-20' });
+    expect(ga.albums[0]!.sources[0]).toMatchObject({ score: null, editorialPick: true, collectionMethod: 'rss-feed' });
+  });
+
+  it('parses Sputnikmusic, AnyDecentMusic?, Douban Music & AOTY critic-score charts', () => {
+    const sputnikHtml = `
+      <table class="best">
+        <tr class="alt1">
+          <td><b>Deafheaven</b></td>
+          <td><a href="/review/91234/Deafheaven-Lonely-People-With-Power/">Lonely People With Power</a></td>
+          <td><span class="score">4.3</span><span class="votes">620 ratings</span></td>
+        </tr>
+      </table>`;
+    const sp = parseCapturedPage('sputnikmusic', sputnikHtml, 'https://www.sputnikmusic.com/best/albums/2025/');
+    expect(sp.albums[0]).toMatchObject({
+      artist: 'Deafheaven',
+      title: 'Lonely People With Power',
+      sources: [expect.objectContaining({ source: 'sputnikmusic', score: 4.3, scale: 5, votes: 620 })]
+    });
+
+    const sputnikDetailHtml = `
+      <html><head><title>Deafheaven - Lonely People With Power | Sputnikmusic</title></head>
+      <body>
+        <span class="rating">4.4</span>
+        <div class="reviewbody"><p>An explosive return to blackgaze ferocity anchored by razor-sharp drumming and soaring tremolo climaxes.</p></div>
+      </body></html>`;
+    const spDet = parseCapturedPage(
+      'sputnikmusic',
+      sputnikDetailHtml,
+      'https://www.sputnikmusic.com/review/91234/Deafheaven-Lonely-People-With-Power/'
+    );
+    expect(spDet.albums[0]!.sources[0]).toMatchObject({ source: 'sputnikmusic', score: 4.4, detailCaptured: true });
+    expect(spDet.albums[0]!.sources[0]!.reviewSnippets?.length).toBe(1);
+
+    const admHtml = `
+      <ol class="album_list">
+        <li>
+          <h2>Japanese Breakfast</h2>
+          <h3>For Melancholy Brunettes (&amp; sad women)</h3>
+          <a href="/album/55432-japanese-breakfast-for-melancholy-brunettes.aspx">View</a>
+          <p class="score">8.2</p>
+          <span>18 reviews</span>
+        </li>
+      </ol>`;
+    const adm = parseCapturedPage('anydecentmusic', admHtml, 'https://anydecentmusic.com/home.aspx');
+    expect(adm.albums[0]).toMatchObject({
+      artist: 'Japanese Breakfast',
+      title: 'For Melancholy Brunettes (& sad women)',
+      sources: [expect.objectContaining({ source: 'anydecentmusic', score: 8.2, scale: 10, criticVotes: 18 })]
+    });
+
+    const doubanHtml = `
+      <table>
+        <tr class="item">
+          <td>
+            <div class="pl2">
+              <a href="https://music.douban.com/subject/37100123/">
+                世界倒转时<span>(CD)</span>
+              </a>
+            </div>
+            <p class="pl">声音玩具 / 2025-03-10 / 专辑 / 摇滚</p>
+            <div class="star"><span class="rating_nums">8.6</span><span class="pl">(1820人评价)</span></div>
+          </td>
+        </tr>
+      </table>`;
+    const dbRes = parseCapturedPage('douban', doubanHtml, 'https://music.douban.com/chart');
+    expect(dbRes.albums[0]).toMatchObject({
+      artist: '声音玩具',
+      title: '世界倒转时',
+      releaseDate: '2025-03-10',
+      genres: ['摇滚'],
+      sources: [expect.objectContaining({ source: 'douban', score: 8.6, scale: 10, votes: 1820 })]
+    });
+
+    const aotyCriticHtml = `
+      <div class="albumListRow">
+        <div class="albumListTitle"><a href="/album/900111-perfume-genius-glory.php">Perfume Genius - Glory</a></div>
+        <div class="albumListDate">March 28, 2025</div>
+        <div class="albumListScoreContainer">
+          <div class="scoreHeader">CRITIC SCORE</div>
+          <div class="scoreValue">85</div>
+          <div class="scoreText">24 reviews</div>
+        </div>
+      </div>`;
+    const aotyCritic = parseChart('aoty', aotyCriticHtml, 'https://www.albumoftheyear.org/ratings/6-highest-rated/2025/1');
+    expect(aotyCritic.albums[0]!.sources[0]).toMatchObject({
+      source: 'aoty',
+      score: 85,
+      criticScore: 85,
+      votes: 24
+    });
+  });
+
+  it('parses custom pages via CSS selectors and Schema.org JSON-LD', async () => {
+    const ldHtml = `
+      <html><head>
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "Review",
+            "itemReviewed": {
+              "@type": "MusicAlbum",
+              "name": "Choke Enough",
+              "byArtist": { "@type": "MusicGroup", "name": "Oklou" },
+              "datePublished": "2025-02-07",
+              "genre": ["Ambient Pop", "Art Pop"]
+            },
+            "reviewBody": "Weightless vocal melodies layered over intimate bedroom electronics.",
+            "url": "/reviews/oklou-choke-enough"
+          }
+        </script>
+      </head><body></body></html>`;
+    const ldCapture = await parseCustomCapturedPage(ldHtml, 'https://musicmag.example/reviews/oklou-choke-enough');
+    expect(ldCapture.source).toBe('custom:musicmag.example');
+    expect(ldCapture.albums[0]).toMatchObject({
+      artist: 'Oklou',
+      title: 'Choke Enough',
+      releaseDate: '2025-02-07',
+      genres: ['Ambient Pop', 'Art Pop']
+    });
+    expect(ldCapture.albums[0]!.sources[0]!.score).toBeNull();
+    expect(ldCapture.albums[0]!.sources[0]!.editorialPick).toBe(true);
+
+    const cssHtml = `
+      <div class="cards">
+        <article class="rec">
+          <a href="/albums/1" class="rec-link"><span class="art">FKA twigs</span> - <span class="ttl">EUSEXUA</span></a>
+          <div class="sc">9.1 / 10</div>
+          <p class="blurb">Taut club euphoria driven by kinetic percussion.</p>
+        </article>
+      </div>`;
+    const cssCapture = await parseCustomCapturedPage(cssHtml, 'https://customzine.example/picks', {
+      parserMode: 'selector',
+      selectorConfig: {
+        itemSelector: 'article.rec',
+        titleSelector: '.ttl',
+        artistSelector: '.art',
+        scoreSelector: '.sc',
+        linkSelector: 'a.rec-link',
+        summarySelector: '.blurb'
+      }
+    });
+    expect(cssCapture.albums[0]).toMatchObject({
+      artist: 'FKA twigs',
+      title: 'EUSEXUA',
+      sources: [expect.objectContaining({ source: 'custom:customzine.example', score: 9.1, scale: 10 })]
+    });
+  });
+
+  it('requires explicit countTowardSelection for editorial sources in decide()', () => {
+    const today = '2025-04-01';
+    const album = {
+      id: 'alb-ed-1',
+      artist: 'Nala Sinephro',
+      title: 'Endlessness',
+      releaseDate: '2025-03-01',
+      format: 'LP' as const,
+      genres: ['Jazz'],
+      excluded: false,
+      sources: [
+        {
+          source: 'aoty',
+          score: 83,
+          scale: 100,
+          votes: 120,
+          url: 'https://www.albumoftheyear.org/album/123.php',
+          observedAt: '2025-03-20T00:00:00Z',
+          status: 'ok' as const
+        },
+        {
+          source: 'bandcamp_daily',
+          score: null,
+          scale: 10,
+          votes: null,
+          editorialPick: true,
+          url: 'https://daily.bandcamp.com/album-of-the-day/nala',
+          observedAt: '2025-03-21T00:00:00Z',
+          status: 'ok' as const,
+          collectionMethod: 'rss-feed' as const
+        }
+      ]
+    };
+
+    const settingsNoCount = {
+      ...defaultSettings,
+      minSources: 2,
+      allowSingleSourceAcclaim: false,
+      extraSources: {
+        bandcamp_daily: { enabled: true, countTowardSelection: false }
+      }
+    };
+    expect(decide(album, settingsNoCount, today).status).toBe('pending');
+
+    const settingsWithCount = {
+      ...settingsNoCount,
+      extraSources: {
+        bandcamp_daily: { enabled: true, countTowardSelection: true }
+      }
+    };
+    const res = decide(album, settingsWithCount, today);
+    expect(res.status).toBe('selected');
+    expect(res.qualifyingSources).toContain('bandcamp_daily');
+  });
+
+  it('supports >6 patrol targets, unauthenticated /api/health, offline RSS patrol & >3 unique source reports', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lb-patrol-'));
+    const bandcampRss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0"><channel><item>
+        <title>Album of the Day: Maruja, “Pain to Power”</title>
+        <link>https://daily.bandcamp.com/album-of-the-day/maruja-pain-to-power</link>
+        <pubDate>Wed, 19 Mar 2025 10:00:00 GMT</pubDate>
+        <description><![CDATA[Furious sax-driven post-rock crescendo.]]></description>
+      </item></channel></rss>`;
+    const patrolFetch = vi.fn(async () => new Response(bandcampRss, { status: 200, headers: { 'content-type': 'application/xml' } }));
+
+    const app = await createApp({
+      dataDir: dir,
+      scheduler: false,
+      patrolFetch: patrolFetch as unknown as typeof fetch,
+      skipPatrolDns: true
+    });
+
+    try {
+      const healthRes = await app.inject({ method: 'GET', url: '/api/health' });
+      expect(healthRes.statusCode).toBe(200);
+      expect(healthRes.json()).toMatchObject({ status: 'ok', db: true });
+
+      const setupRes = await app.inject({ method: 'POST', url: '/api/setup', payload: { password: 'patrol-test-password-1234' } });
+      const cookie = setupRes.headers['set-cookie'] as string;
+
+      // Default seeds 6 targets; add 2 more (1 RSS + 1 Sputnikmusic) -> 8 total (> 6)
+      const rssRes = await app.inject({
+        method: 'POST',
+        url: '/api/patrol/targets',
+        headers: { cookie },
+        payload: {
+          label: 'Bandcamp Daily RSS',
+          url: 'https://daily.bandcamp.com/feed',
+          transport: 'rss',
+          cadence: 'daily',
+          parserMode: 'rss'
+        }
+      });
+      expect(rssRes.statusCode).toBe(200);
+
+      const spRes = await app.inject({
+        method: 'POST',
+        url: '/api/patrol/targets',
+        headers: { cookie },
+        payload: {
+          label: 'Sputnikmusic Best',
+          url: 'https://www.sputnikmusic.com/best/albums/{year}/',
+          transport: 'extension',
+          cadence: 'daily',
+          parserMode: 'builtin'
+        }
+      });
+      expect(spRes.statusCode).toBe(200);
+      expect(spRes.json().targets.length).toBe(8);
+      expect(spRes.json().extension.refresh.targets.length).toBe(7);
+
+      const runRes = await app.inject({ method: 'POST', url: '/api/patrol/rss/run', headers: { cookie }, payload: {} });
+      expect(runRes.statusCode).toBe(200);
+      expect(runRes.json()).toMatchObject({ targetsChecked: 1, targetsSucceeded: 1, added: 1 });
+
+      // Check ExtensionService retains >3 unique source reports
+      const store = new Store(dir);
+      try {
+        const ext = new ExtensionService(store);
+        for (const s of ['rym', 'aoty', 'pitchfork', 'sputnikmusic', 'douban', 'bandcamp_daily']) {
+          ext.report({ source: s, state: 'ok', message: 'ok', url: `https://example.com/${s}`, at: new Date().toISOString() });
+        }
+        expect(ext.state().reports.length).toBe(6);
+      } finally {
+        store.close();
+      }
+    } finally {
+      await app.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

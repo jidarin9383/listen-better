@@ -68,7 +68,7 @@ it.each([false, true])('checks origin against the effective host only when proxy
  const app = await createApp({ dataDir: dir, scheduler: false });
  try {
   const lan = await app.inject({ url: '/api/session', headers: {
-   host: '192.0.2.20:3210', origin: 'http://192.0.2.20:3210'
+   host: '192.0.2.10:3210', origin: 'http://192.0.2.10:3210'
   } });
   expect(lan.statusCode).toBe(200);
   const headers = { host: '127.0.0.1:3210', 'x-forwarded-host': 'relay.example.test', 'x-forwarded-proto': 'https' };

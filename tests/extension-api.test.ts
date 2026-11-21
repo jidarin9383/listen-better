@@ -117,7 +117,7 @@ it('validates scheduled refresh targets on the server',async()=>{
   expect(res.statusCode).toBe(400);
   res=await t.app.inject({method:'PUT',url:'/api/extension/refresh',headers:{cookie:t.cookie},payload:{enabled:true,hour:24,targets:[]}});
   expect(res.statusCode).toBe(400);
-  res=await t.app.inject({method:'PUT',url:'/api/extension/refresh',headers:{cookie:t.cookie},payload:{enabled:true,hour:9,targets:Array(7).fill('https://rateyourmusic.com/charts/top/album/{year}/1/')}});
+  res=await t.app.inject({method:'PUT',url:'/api/extension/refresh',headers:{cookie:t.cookie},payload:{enabled:true,hour:9,targets:Array(25).fill('https://rateyourmusic.com/charts/top/album/{year}/1/')}});
   expect(res.statusCode).toBe(400);
   res=await t.app.inject({method:'PUT',url:'/api/extension/refresh',headers:{cookie:t.cookie},payload:{enabled:true,hour:9,targets:['https://rateyourmusic.com/charts/top/album/{year}/2/','https://pitchfork.com/reviews/best/albums/']}});
   expect(res.statusCode).toBe(200);

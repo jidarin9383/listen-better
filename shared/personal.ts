@@ -4,6 +4,30 @@ export type ImportSource = 'netease' | 'spotify' | 'youtube_music' | 'rym_export
 export type ImportRowOutcome = 'accepted' | 'duplicate' | 'unsupported' | 'rejected';
 export type FeedbackQueueState = 'unheard' | 'saved' | 'listened' | 'skipped';
 export type FeedbackReaction = 'liked' | 'neutral' | 'disliked';
+export type FeedbackReasonTag = 'wrong_genre' | 'too_harsh' | 'too_bland' | 'dislike_artist';
+export type AvoidanceKind = 'genre' | 'descriptor' | 'artist';
+
+export interface TasteModelWeights {
+  wArtist: number;
+  wGenre: number;
+  wDescriptor: number;
+  wQuality: number;
+  wNegativePenalty: number;
+  sourceTrust: Record<string, number>;
+  explorationRatio: number;
+}
+
+export interface TasteLearningSummary {
+  sampleCount: number;
+  likedSamples: number;
+  dislikedSamples: number;
+  skippedSamples: number;
+  activeAdaptiveWeights: boolean;
+  weights: TasteModelWeights;
+  backtestHitRate: number | null;
+  updatedAt: string;
+  manualOverrideCount: number;
+}
 
 export interface ImportBatchSummary {
   id: string;
@@ -92,20 +116,31 @@ export interface TasteProfile {
   topArtistsLongTerm: AffinityEntry[];
   topArtistsRecent: AffinityEntry[];
   topGenres: AffinityEntry[];
+  topDescriptors?: AffinityEntry[];
+  avoidedGenres?: AffinityEntry[];
+  avoidedDescriptors?: AffinityEntry[];
+  avoidedArtists?: AffinityEntry[];
   likedCount: number;
   dislikedCount: number;
   savedCount: number;
   coverage: MetadataCoverage;
+  learning?: TasteLearningSummary;
 }
 
 export interface RecommendationBreakdown {
   artistAffinity: number;
   genreOverlap: number;
+  descriptorAffinity?: number;
   referenceBoost: number;
   explorationBonus: number;
+  negativePenalty?: number;
+  exposurePenalty?: number;
+  sourceTrustMultiplier?: number;
   totalScore: number;
   matchedArtists: string[];
   matchedGenres: string[];
+  matchedDescriptors?: string[];
+  penalizedFeatures?: string[];
 }
 
 export interface RecommendationItem {

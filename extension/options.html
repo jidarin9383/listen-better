@@ -21,7 +21,7 @@
 </head>
 <body>
   <h1>听点好的扩展 · Listen Better Capture</h1>
-  <p class="lead">在日常 Chrome 中打开 RYM、AOTY 或 Pitchfork 页面即可自动送入「听点好的」资料库；遇站点验证由你手动完成，扩展绝不代点。</p>
+  <p class="lead">在日常 Chrome 中打开 RYM、AOTY、Pitchfork、Sputnikmusic、AnyDecentMusic?、豆瓣音乐及已注册的自定义页面即可自动送入「听点好的」资料库；遇站点验证由你手动完成，扩展绝不代点。</p>
 
   <h2>连接设置</h2>
   <label for="server">服务端地址</label>
@@ -34,6 +34,11 @@
   <h2>每日巡检</h2>
   <p class="muted">开关、时间与巡检页面在「听点好的」的「设置 → 连接与同步」中配置，需保持 Chrome 开启。</p>
   <dl id="refresh"></dl>
+  <div id="custom-origins-box" hidden style="margin-top: 12px;">
+    <strong style="display:block; margin-bottom:4px;">自定义巡检域名授权</strong>
+    <p class="muted" style="margin:0 0 8px;">对于您在服务端自定义新增的网页来源，请点击下方一键授权读取权限：</p>
+    <div id="custom-origins"></div>
+  </div>
   <button id="run" class="secondary">立即巡检一次</button>
   <button id="backfill" class="secondary">立即补抓详情页</button>
 

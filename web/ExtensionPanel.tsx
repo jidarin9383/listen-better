@@ -1,13 +1,14 @@
 import { Fragment, useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, Check, Copy, KeyRound, LoaderCircle, Puzzle, Unplug } from 'lucide-react';
-import type { ExtensionState, SourceName } from '../shared/types';
+import type { ExtensionState } from '../shared/types';
+import { PatrolPanel } from './PatrolPanel';
+import { getWebSourceLabel } from './sourceMeta';
 
 interface Props {
   request<T>(path: string, body?: unknown, method?: string): Promise<T>;
   onChanged(): Promise<void>;
 }
 
-const label: Record<SourceName, string> = { rym: 'RYM', aoty: 'AOTY', pitchfork: 'Pitchfork' };
 const stateLabel = { ok: '正常', challenge: '需要验证', error: '失败' } as const;
 const time = (at?: string) =>
   at ? new Date(at).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '从未';
@@ -141,7 +142,7 @@ export function ExtensionPanel({ request, onChanged }: Props) {
             <AlertTriangle size={18} style={{ color: 'var(--warn-ink)', flexShrink: 0, marginTop: '2px' }} />
             <div className="od-field" style={{ '--od-gap': '2px' } as React.CSSProperties}>
               <strong style={{ fontSize: 'var(--text-sm)', color: 'var(--warn-ink)' }}>
-                {label[r.source]} 需要完成一次验证
+                {getWebSourceLabel(r.source)} 需要完成一次验证
               </strong>
               <span className="field-hint" style={{ color: 'var(--ink-secondary)' }}>
                 请在 Chrome 打开{' '}
@@ -166,7 +167,7 @@ export function ExtensionPanel({ request, onChanged }: Props) {
           {state.reports.map((r) => (
             <Fragment key={r.source}>
               <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', borderTop: '1px solid var(--line-subtle)', paddingTop: '8px' }}>
-                <span style={{ fontSize: 'var(--text-xs)', fontWeight: 600 }}>{label[r.source]}</span>
+                <span style={{ fontSize: 'var(--text-xs)', fontWeight: 600 }}>{getWebSourceLabel(r.source)}</span>
                 <span style={{ fontSize: 'var(--text-xs)', color: 'var(--ink-secondary)' }}>
                   {stateLabel[r.state]} · <span className="mono-num">{time(r.at)}</span>
                 </span>
@@ -272,7 +273,7 @@ export function ExtensionPanel({ request, onChanged }: Props) {
             </summary>
             <div className="od-stack" style={{ '--od-gap': '10px', marginTop: 'var(--sp-3)' } as React.CSSProperties}>
               <label className="form-field">
-                <span className="field-label">巡检页面（每行一个，最多 6 个）</span>
+                <span className="field-label">扩展抓取页面（每行一个，最多 24 个）</span>
                 <textarea
                   rows={4}
                   className="textarea-control mono-num"
@@ -303,6 +304,16 @@ export function ExtensionPanel({ request, onChanged }: Props) {
           </div>
         </form>
       )}
+
+      <PatrolPanel
+        request={request}
+        onTargetsUpdated={async () => {
+          const s = await request<ExtensionState>('/extension');
+          setState(s);
+          setDraft((prev) => (prev ? { ...prev, targets: s.refresh.targets.join('\n') } : prev));
+          await onChanged();
+        }}
+      />
 
       {error && (
         <p className="inline-note" role="alert">

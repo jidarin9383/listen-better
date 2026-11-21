@@ -1,10 +1,14 @@
-// Runs on supported RYM / AOTY / Pitchfork pages after they load in the user's own Chrome.
+// Runs on supported music rating/review pages after they load in the user's own Chrome.
 // It never clicks, fills or solves anything: it only hands the rendered page to the extension worker.
 (() => {
   const PAGES = {
     'https://rateyourmusic.com': [/^\/charts\/(top|popular|esoteric)\/album\//, /^\/release\/(?:album|ep|comp|single|mixtape|unauth|video|djmix|additional)\/[^/]+\/[^/]+\/?$/],
-    'https://www.albumoftheyear.org': [/^\/ratings\/user-highest-rated\//, /^\/album\/\d+[^/]*\.php$/],
-    'https://pitchfork.com': [/^\/reviews\/(?:best\/)?albums\/?$/, /^\/reviews\/albums\/[^/]+\/?$/]
+    'https://www.albumoftheyear.org': [/^\/ratings\/(?:user-highest-rated|6-highest-rated)\//, /^\/must-hear\/?/, /^\/genre\/[^/]+\/?/, /^\/album\/\d+[^/]*\.php$/],
+    'https://pitchfork.com': [/^\/reviews\/(?:best\/)?albums\/?$/, /^\/reviews\/albums\/[^/]+\/?$/],
+    'https://www.sputnikmusic.com': [/^\/best\/albums\//, /^\/reviews\.php/, /^\/album-reviews\.php/, /^\/(?:review|album)\/\d+\//],
+    'https://anydecentmusic.com': [/^\/(?:home\.aspx|chart\.aspx|recent\.aspx)?$/i, /^\/charts\//i, /^\/album\/[^/]+/i],
+    'https://www.anydecentmusic.com': [/^\/(?:home\.aspx|chart\.aspx|recent\.aspx)?$/i, /^\/charts\//i, /^\/album\/[^/]+/i],
+    'https://music.douban.com': [/^\/chart\/?$/, /^\/tag\//, /^\/top250\/?$/, /^\/subject\/\d+\/?$/]
   };
   if (!(PAGES[location.origin] || []).some((p) => p.test(location.pathname))) return;
 
@@ -13,7 +17,7 @@
   const INTERSTITIAL_SELECTOR =
     '#challenge-form, #challenge-running, #cf-challenge-running, #challenge-stage, .cf-browser-verification, #challenge-error-text, #challenge-body-text, #cf-wrapper';
   const SITE_CONTENT_SELECTOR =
-    '.page_charts_section_charts_item, .albumListRow, .album_title, h1.release_title, table.album_info, .albumTitle, .albumUserScore, [data-testid="ReviewPage"], main a[href^="/reviews/albums/"], article';
+    '.page_charts_section_charts_item, .albumListRow, .albumBlock, .album_title, h1.release_title, table.album_info, .albumTitle, .albumUserScore, [data-testid="ReviewPage"], main a[href^="/reviews/albums/"], .review-row, table.best, .album_block, ol.album_list, .subject-item, tr.item, #mainpic, article';
   const TURNSTILE_SELECTOR =
     '#turnstile-wrapper, .cf-turnstile, iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"]';
   const CHALLENGE_TITLE_RE =

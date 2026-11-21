@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { Album, AlbumAiReview, ConnectionStatus, ExtensionCaptureResult, Overview, RunMode, Settings, SourceName, SourceStatus } from '../shared/types.js';
+import type { Album, AlbumAiReview, ConnectionStatus, CoreSourceName, ExtensionCaptureResult, Overview, RunMode, Settings, SourceName, SourceStatus } from '../shared/types.js';
 import type { CorroborationRunResult, PersonalOverview, RecommendationSet } from '../shared/personal.js';
 import { AuthService, AUTH_COOKIE_NAME, AUTH_COOKIE_OPTIONS } from './auth.js';
 import { AutomationCoordinator } from './automation.js';
@@ -16,7 +16,10 @@ import { Runner } from './runner.js';
 import { Scheduler } from './scheduler.js';
 import { decide, todayInTimezone } from './policy.js';
 import { saveCapture, mergeCaptureConflict } from './capture.js';
-import { CaptureError, parseCapturedPage } from './sources/charts.js';
+import { CaptureError } from './sources/charts.js';
+import { parseCustomCapturedPage } from './sources/custom-parser.js';
+import { getSourceDefinition } from './sources/registry.js';
+import { PatrolService } from './patrol.js';
 import { SERVER_FETCH_SOURCES, EXTENSION_ONLY_MESSAGE } from './sources/index.js';
 import { ExtensionService, EXTENSION_PREFIX, MAX_REFRESH_TARGETS, capturableSource, resolveTarget } from './extension.js';
 import { isDirectlyLoadableCover, resolvePublicCover } from './covers.js';
@@ -28,20 +31,28 @@ import { generateAlbumAiReview, purgeSpeculativeAiReviews, readAiReviewsMap, Rev
 import { generateRecommendationsSmart, readLatestPersona } from './ai/curator.js';
 import { importPersonalData, listImportBatches } from './personal/imports.js';
 import { addManualFavorite, recordAlbumFeedback } from './personal/feedback.js';
+import { addAvoidanceOverride, resetTasteLearning } from './personal/learning.js';
 import { buildCorroborationQueue, buildTasteProfile } from './personal/profile.js';
 import { enrichArtistGenres, listArtistMetadataSummary, saveManualArtistGenres } from './personal/enrichment.js';
 import { autoCorroborateAlbums } from './personal/corroborate.js';
 import { listRecommendationSets } from './recommendations/ranker.js';
+import { TelegramService } from './telegram/service.js';
 
 const EXTENSION_BODY_LIMIT=8*1024*1024;
 const IMPORT_BODY_LIMIT=50*1024*1024;
 
-const names:SourceName[]=['aoty','rym','pitchfork'];
+const names:CoreSourceName[]=['aoty','rym','pitchfork'];
 const number=(min:number,max:number)=>z.number().finite().min(min).max(max);
 const integer=(min:number,max:number)=>number(min,max).int();
-const settingsSchema=z.object({allowApproximateVotes:z.boolean().optional().default(true),allowSingleSourceAcclaim:z.boolean().optional().default(true),autoSyncPlaylist:z.boolean().optional().default(true),lookbackDays:integer(1,365),minimumAgeDays:integer(0,365),minSources:integer(1,3),thresholds:z.object({aoty:z.object({score:number(0,100),votes:integer(0,100000000),negative:number(0,100)}),rym:z.object({score:number(0,5),votes:integer(0,100000000),negative:number(0,5)}),pitchfork:z.object({score:number(0,10),negative:number(0,10),allowBnm:z.boolean()})}),sources:z.object({aoty:z.boolean(),rym:z.boolean(),pitchfork:z.boolean()}),schedule:z.object({enabled:z.boolean(),weekday:integer(0,6),hour:integer(0,23),minute:integer(0,59),timezone:z.string().min(1).max(100).refine(v=>{try{new Intl.DateTimeFormat('en',{timeZone:v});return true}catch{return false}})}),playlist:z.object({namePattern:z.string().min(1).max(100).refine(v=>v.includes('YYYY-MM')),descriptionMaxChars:integer(1,1000),aiCurated:z.boolean().optional().default(true),aiDescription:z.boolean().optional().default(true),maxAlbumsPerMonth:integer(1,50).optional().default(12)}),requestDelayMs:integer(6000,3600000)});
-const source=(value:string):SourceName|null=>names.includes(value as SourceName)?value as SourceName:null;
-export async function createApp(options:{dataDir:string;scheduler?:boolean;sources?:SourceService;netease?:NeteaseClient;ai?:LlmClient}) {
+const extraSourceSchema=z.object({
+ enabled:z.boolean(),
+ countTowardSelection:z.boolean().optional(),
+ scoreThreshold:number(0,100).optional(),
+ negativeThreshold:number(0,100).optional()
+});
+const settingsSchema=z.object({allowApproximateVotes:z.boolean().optional().default(true),allowSingleSourceAcclaim:z.boolean().optional().default(true),autoSyncPlaylist:z.boolean().optional().default(true),lookbackDays:integer(1,365),minimumAgeDays:integer(0,365),minSources:integer(1,3),thresholds:z.object({aoty:z.object({score:number(0,100),votes:integer(0,100000000),negative:number(0,100)}),rym:z.object({score:number(0,5),votes:integer(0,100000000),negative:number(0,5)}),pitchfork:z.object({score:number(0,10),negative:number(0,10),allowBnm:z.boolean()})}),sources:z.object({aoty:z.boolean(),rym:z.boolean(),pitchfork:z.boolean()}),extraSources:z.record(z.string().min(1).max(80),extraSourceSchema).optional(),schedule:z.object({enabled:z.boolean(),weekday:integer(0,6),hour:integer(0,23),minute:integer(0,59),timezone:z.string().min(1).max(100).refine(v=>{try{new Intl.DateTimeFormat('en',{timeZone:v});return true}catch{return false}})}),playlist:z.object({namePattern:z.string().min(1).max(100).refine(v=>v.includes('YYYY-MM')),descriptionMaxChars:integer(1,1000),aiCurated:z.boolean().optional().default(true),aiDescription:z.boolean().optional().default(true),maxAlbumsPerMonth:integer(1,50).optional().default(12)}),requestDelayMs:integer(6000,3600000)});
+const source=(value:string):SourceName|null=>names.includes(value as CoreSourceName)||Boolean(getSourceDefinition(value))||/^custom:[a-z0-9.-]+$/i.test(value)?value:null;
+export async function createApp(options:{dataDir:string;scheduler?:boolean;sources?:SourceService;netease?:NeteaseClient;ai?:LlmClient;telegramFetch?:typeof fetch;patrolFetch?:typeof fetch;skipPatrolDns?:boolean}) {
  const app=Fastify({logger:false,bodyLimit:32768,trustProxy:process.env.TRUST_PROXY==='true'});
  await app.register(cookie);
  const store=new Store(options.dataDir),auth=new AuthService(store),extension=new ExtensionService(store),sources=options.sources??new SourceService(options.dataDir);
@@ -118,9 +129,13 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
    store.setValue('reviews-format-and-snippets-v1','true');
   });
  }
- const automation=options.scheduler===false?null:new AutomationCoordinator({store,aiClient,reviewQueue,runner,netease});
+ const telegram=new TelegramService({store,runner,getExtensionState:()=>extension.state(store.albums()),fetchImpl:options.telegramFetch,enablePolling:options.scheduler!==false});
+ const automation=options.scheduler===false?null:new AutomationCoordinator({store,aiClient,reviewQueue,runner,netease,telegram});
+ const patrol=new PatrolService(store,extension,{fetchImpl:options.patrolFetch,skipDns:options.skipPatrolDns,llm:aiClient,automation:automation??undefined});
+ telegram.setAutomation(automation);
  const scheduler=automation?new Scheduler(store,()=>automation.triggerNow()):null;
  automation?.bootstrapIfNeeded();
+ if(options.scheduler!==false){telegram.start();patrol.start();}
  let connection:ConnectionStatus={configured:store.getValue('netease-configured')==='true',loggedIn:false,message:'尚未检查网易云连接',loginState:'idle'};
  let checkPromise:Promise<ConnectionStatus>|undefined;
  const loginAttempts=new Map<string,{count:number;expires:number}>();
@@ -146,14 +161,19 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   return store.albums().map(a=>presentAlbum(a,covers,linksMap,reviewsMap));
  };
  // RYM/AOTY status comes from the extension's latest report; the server never fetches them.
- const statuses=():SourceStatus[]=>names.map(s=>{
-  if(!SERVER_FETCH_SOURCES.includes(s)){
-   const r=extension.state().reports.find(x=>x.source===s);
-   if(!r)return {source:s,status:'unknown',message:EXTENSION_ONLY_MESSAGE};
-   return {source:s,status:r.state==='ok'?'ok':r.state==='challenge'?'blocked':'error',checkedAt:r.at,message:r.state==='challenge'?`需要验证：请在 Chrome 中打开 ${r.url} 手动完成一次`:`浏览器扩展：${r.message}`};
-  }
-  return store.sourceStatuses().find(x=>x.source===s)??{source:s,status:'unknown',message:'尚未检查'};
- });
+ const statuses=():SourceStatus[]=>{
+  const seen=new Set<string>(names);
+  for(const t of patrol.listTargets())seen.add(t.sourceId);
+  for(const k of Object.keys(store.settings().extraSources??{}))seen.add(k);
+  return [...seen].map(s=>{
+   if(!(SERVER_FETCH_SOURCES as string[]).includes(s)){
+    const r=extension.state().reports.find(x=>x.source===s);
+    if(!r)return {source:s,status:'unknown',message:getSourceDefinition(s)?.transport==='rss'?'RSS 无人值守巡检（尚未执行）':EXTENSION_ONLY_MESSAGE};
+    return {source:s,status:r.state==='ok'?'ok':r.state==='challenge'?'blocked':'error',checkedAt:r.at,message:r.state==='challenge'?`需要验证：请在 Chrome 中打开 ${r.url} 手动完成一次`:`巡检收录：${r.message}`};
+   }
+   return store.sourceStatuses().find(x=>x.source===s)??{source:s,status:'unknown',message:'尚未检查'};
+  });
+ };
  const sourceAction=async<T>(reply:FastifyReply,action:()=>Promise<T>)=>{
   const owner=`http-action:${randomUUID()}`;if(!store.acquireLock(owner))return reply.code(409).send({error:'任务或来源操作正在运行，请等待完成后重试'});
   try{return await action();}finally{store.releaseLock(owner);}
@@ -170,10 +190,18 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
    const expected=`${req.protocol}://${req.host}`;
    if(req.headers.origin!==expected)return reply.code(403).send({error:'请求来源不受信任'});
   }
-  if(['/api/session','/api/setup','/api/login'].includes(pathname))return;
+  if(['/api/health','/api/session','/api/setup','/api/login'].includes(pathname))return;
   if(!auth.authenticate(req.cookies[AUTH_COOKIE_NAME]))return reply.code(401).send({error:'请先登录'});
  });
  app.setErrorHandler((error,_req,reply)=>{const e=error as {statusCode?:number;message?:string};const status=e.statusCode&&e.statusCode>=400&&e.statusCode<500?e.statusCode:500;reply.code(status).send({error:status===500?'操作失败，请检查配置和运行记录':e.message??'请求无效'});});
+ app.get('/api/health',async(_req,reply)=>{
+  try{
+   store.database.prepare('SELECT 1').get();
+   return {status:'ok',db:true,uptimeSec:Math.round(process.uptime()),version:'0.1.0'};
+  }catch{
+   return reply.code(503).send({status:'error',db:false});
+  }
+ });
  app.get('/api/session',async(req)=>({authenticated:auth.authenticate(req.cookies[AUTH_COOKIE_NAME]),setupRequired:auth.setupRequired()}));
  const password=z.object({password:z.string().min(12).max(1024)});
  app.post('/api/setup',async(req,reply)=>{const parsed=password.safeParse(req.body);if(!parsed.success)return reply.code(400).send({error:'密码须为 12 至 1024 个字符'});try{const token=auth.setup(parsed.data.password);reply.setCookie(AUTH_COOKIE_NAME,token,{...AUTH_COOKIE_OPTIONS,secure:req.protocol==='https'});return {authenticated:true,setupRequired:false};}catch{return reply.code(409).send({error:'管理员已设置或密码无效'});}});
@@ -224,7 +252,13 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  };
  app.post<{Params:{id:string}}>('/api/albums/:id/exclude',async(req,reply)=>{const parsed=z.object({excluded:z.boolean()}).safeParse(req.body);if(!parsed.success)return reply.code(400).send({error:'参数无效'});return withAlbumLock(reply,()=>{const albums=store.albums(),album=albums.find(a=>a.id===req.params.id);if(!album)return reply.code(404).send({error:'专辑不存在'});const settings=store.settings();album.excluded=parsed.data.excluded;album.decision=decide(album,settings,todayInTimezone(settings.schedule.timezone));store.saveAlbums(albums);automation?.scheduleAfterTasteChange(false);return presentAlbum(album,store.covers(),readListenLinksCacheMap(store),readAiReviewsMap(store));});});
  app.post<{Params:{id:string}}>('/api/albums/:id/status',async(req,reply)=>{
-  const parsed=z.object({listeningStatus:z.enum(['unheard','saved','listened','liked','disliked','skipped']),reaction:z.enum(['liked','neutral','disliked']).optional()}).safeParse(req.body);
+  const parsed=z.object({
+   listeningStatus:z.enum(['unheard','saved','listened','liked','disliked','skipped']),
+   reaction:z.enum(['liked','neutral','disliked']).optional(),
+   reasonTags:z.array(z.enum(['wrong_genre','too_harsh','too_bland','dislike_artist'])).max(4).optional(),
+   recommendationSetId:z.string().max(100).optional(),
+   slotType:z.enum(['preference','exploration']).optional()
+  }).safeParse(req.body);
   if(!parsed.success)return reply.code(400).send({error:'听歌状态无效'});
   return withAlbumLock(reply,()=>{
    const albums=store.albums(),album=albums.find(a=>a.id===req.params.id);
@@ -232,7 +266,18 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
    album.listeningStatus=parsed.data.listeningStatus;
    store.transaction(()=>{
     store.saveAlbums(albums);
-    recordAlbumFeedback(store,album,parsed.data.listeningStatus,parsed.data.reaction);
+    recordAlbumFeedback(
+     store,
+     album,
+     parsed.data.listeningStatus,
+     parsed.data.reaction,
+     'library-ui',
+     {
+      reasonTags:parsed.data.reasonTags,
+      recommendationSetId:parsed.data.recommendationSetId,
+      slotType:parsed.data.slotType
+     }
+    );
     if(parsed.data.listeningStatus==='disliked'||parsed.data.listeningStatus==='skipped'||parsed.data.reaction==='disliked'){
      store.setValue('latest-preview','');
     }
@@ -337,6 +382,23 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
    return {profile:buildTasteProfile(store)};
   });
  });
+ app.post('/api/personal/learning/reset',async(_req,reply)=>{
+  return withAlbumLock(reply,()=>{
+   resetTasteLearning(store);
+   automation?.scheduleAfterTasteChange(false);
+   return {profile:buildTasteProfile(store)};
+  });
+ });
+ app.delete<{Params:{kind:string;normKey:string}}>('/api/personal/avoidances/:kind/:normKey',async(req,reply)=>{
+  const kindParsed=z.enum(['genre','descriptor','artist']).safeParse(req.params.kind);
+  const normKey=req.params.normKey?.trim();
+  if(!kindParsed.success||!normKey)return reply.code(400).send({error:'避雷标签参数无效'});
+  return withAlbumLock(reply,()=>{
+   addAvoidanceOverride(store,kindParsed.data,normKey);
+   automation?.scheduleAfterTasteChange(false);
+   return {profile:buildTasteProfile(store)};
+  });
+ });
  app.get('/api/recommendations',async()=>listRecommendationSets(store).map(presentRecommendationSet));
  app.post('/api/recommendations/generate',async(req,reply)=>{
   const parsed=z.object({preferenceSlots:integer(1,20).optional(),explorationSlots:integer(0,10).optional()}).safeParse(req.body??{});
@@ -436,33 +498,47 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  app.post<{Params:{id:string}}>('/api/albums/:id/format',async(req,reply)=>{const parsed=z.object({format:z.enum(['LP','EP','Reissue','Unknown'])}).safeParse(req.body);if(!parsed.success)return reply.code(400).send({error:'专辑格式无效'});return withAlbumLock(reply,()=>{const albums=store.albums(),album=albums.find(a=>a.id===req.params.id);if(!album)return reply.code(404).send({error:'专辑不存在'});const settings=store.settings();album.format=parsed.data.format;album.decision=decide(album,settings,todayInTimezone(settings.schedule.timezone));store.saveAlbums(albums);store.setValue('latest-preview','');automation?.scheduleAfterCapture(2000);return presentAlbum(album,store.covers(),readListenLinksCacheMap(store),readAiReviewsMap(store));});});
  app.get('/api/runs',async()=>store.runs());
  // Administrator side of the Chrome extension: pairing and scheduled refresh settings.
- app.get('/api/extension',async()=>extension.state(store.albums()));
+ const priorityAlbumIds=():Set<string>=>new Set((listRecommendationSets(store,1)[0]?.items??[]).map(item=>item.album.id));
+ app.get('/api/extension',async()=>extension.state(store.albums(),priorityAlbumIds()));
  app.post('/api/extension/token',async()=>({token:extension.issueToken()}));
- app.delete('/api/extension/token',async()=>{extension.revoke();return extension.state(store.albums());});
+ app.delete('/api/extension/token',async()=>{extension.revoke();return extension.state(store.albums(),priorityAlbumIds());});
  const refreshSchema=z.object({enabled:z.boolean(),hour:integer(0,23),targets:z.array(z.string().trim().min(1).max(300)).max(MAX_REFRESH_TARGETS),detailBackfill:z.boolean().optional(),detailBatchSize:integer(1,6).optional()});
  app.put('/api/extension/refresh',async(req,reply)=>{
   const parsed=refreshSchema.safeParse(req.body);
   if(!parsed.success)return reply.code(400).send({error:`定时刷新设置无效：时间为 0–23 点，最多 ${MAX_REFRESH_TARGETS} 个页面`});
-  const invalid=parsed.data.targets.find(t=>capturableSource(resolveTarget(t))===null);
-  if(invalid)return reply.code(400).send({error:`不支持的页面：${invalid}。仅支持 RYM/AOTY 榜单与专辑页，以及 Pitchfork 乐评列表或单篇乐评`});
-  extension.saveRefresh(parsed.data);return extension.state(store.albums());
+  const customOrigins=patrol.getCustomExtensionOrigins();
+  const invalid=parsed.data.targets.find(t=>capturableSource(resolveTarget(t),customOrigins)===null);
+  if(invalid)return reply.code(400).send({error:`不支持的页面：${invalid}。请先在「巡检页面配置」注册自定义域名或使用受支持的内置音乐站点`});
+  extension.saveRefresh(parsed.data);
+  patrol.syncFromExtensionTargets(parsed.data.targets);
+  return extension.state(store.albums(),priorityAlbumIds());
  });
  // Extension side (bearer token, see onRequest hook).
- app.get('/api/ext/config',async(req)=>{const version=req.headers['x-listen-better-extension']??req.headers['x-album-relay-extension'];extension.seen(typeof version==='string'?version:undefined);return extension.config(store.albums());});
+ app.get('/api/ext/config',async(req)=>{
+  const version=req.headers['x-listen-better-extension']??req.headers['x-album-relay-extension'];
+  extension.seen(typeof version==='string'?version:undefined);
+  return extension.config(store.albums(),{customOrigins:patrol.getCustomExtensionOrigins(),priorityAlbumIds:priorityAlbumIds()});
+ });
  const extensionPage=z.object({url:z.string().url().max(2000),html:z.string().min(1).max(EXTENSION_BODY_LIMIT)});
  app.post('/api/ext/capture',{bodyLimit:EXTENSION_BODY_LIMIT},async(req,reply)=>{
   const parsed=extensionPage.safeParse(req.body);
   if(!parsed.success)return reply.code(400).send({error:'页面内容无效'});
-  const {url,html}=parsed.data,name=capturableSource(url);
-  if(!name)return reply.code(400).send({error:'页面不属于受支持的榜单、专辑页或乐评页'});
+  const {url,html}=parsed.data;
+  const customOrigins=patrol.getCustomExtensionOrigins();
+  const matchedTarget=patrol.findTargetForUrl(url);
+  const name=capturableSource(url,customOrigins);
+  if(!name)return reply.code(400).send({error:'页面不属于受支持的榜单、专辑页或已注册巡检页'});
   const key=url.split('#')[0]!;
   if(extension.recentlyCaptured(key))return {status:'skipped',reason:'recent'} satisfies ExtensionCaptureResult;
   const at=new Date().toISOString();
   return sourceAction(reply,async()=>{
    try{
-    const receipt=saveCapture(store,parseCapturedPage(name,html,url));
+    const capture=await parseCustomCapturedPage(html,url,{sourceId:name,parserMode:matchedTarget?.parserMode,selectorConfig:matchedTarget?.selectorConfig,store,llm:aiClient});
+    const receipt=saveCapture(store,capture);
     extension.markCaptured(key);
-    extension.report({source:name,state:'ok',message:`收录 ${receipt.albums.length} 条评分证据，新增 ${receipt.added}、更新 ${receipt.updated}`,url:receipt.pageUrl,at});
+    const msg=`收录 ${receipt.albums.length} 条评分证据，新增 ${receipt.added}、更新 ${receipt.updated}`;
+    extension.report({source:name,state:'ok',message:msg,url:receipt.pageUrl,at});
+    patrol.recordCaptureResult(url,'ok',msg);
     if(automation){
      automation.scheduleAfterCapture();
     }else{
@@ -472,16 +548,88 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
     return {status:'captured',receipt} satisfies ExtensionCaptureResult;
    }catch(e){
     const message=e instanceof CaptureError?e.message:'页面解析失败';
-    extension.report({source:name,state:/验证/.test(message)?'challenge':'error',message,url:key,at});
+    const rep={source:name,state:/验证/.test(message)?'challenge' as const:'error' as const,message,url:key,at};
+    extension.report(rep);
+    patrol.recordCaptureResult(key,rep.state,message);
+    if(rep.state==='challenge')void telegram.notifyChallenge(rep);
     return reply.code(422).send({error:message});
    }
   });
  });
- const reportSchema=z.object({source:z.enum(['aoty','rym','pitchfork']),state:z.enum(['challenge','error']),message:z.string().trim().min(1).max(300),url:z.string().url().max(2000)});
+ const reportSchema=z.object({source:z.string().trim().min(1).max(80),state:z.enum(['challenge','error']),message:z.string().trim().min(1).max(300),url:z.string().url().max(2000)});
  app.post('/api/ext/report',async(req,reply)=>{
   const parsed=reportSchema.safeParse(req.body);
   if(!parsed.success)return reply.code(400).send({error:'报告无效'});
-  extension.report({...parsed.data,at:new Date().toISOString()});return {ok:true};
+  const rep={...parsed.data,at:new Date().toISOString()};
+  extension.report(rep);
+  patrol.recordCaptureResult(rep.url,rep.state,rep.message);
+  if(rep.state==='challenge')void telegram.notifyChallenge(rep);
+  return {ok:true};
+ });
+ const selectorSchema=z.object({
+  itemSelector:z.string().trim().min(1).max(200),
+  titleSelector:z.string().trim().min(1).max(200),
+  artistSelector:z.string().trim().max(200).optional(),
+  scoreSelector:z.string().trim().max(200).optional(),
+  linkSelector:z.string().trim().max(200).optional(),
+  summarySelector:z.string().trim().max(200).optional()
+ });
+ const patrolTargetSchema=z.object({
+  id:z.string().trim().max(80).optional(),
+  label:z.string().trim().min(1).max(120),
+  url:z.string().trim().min(1).max(500),
+  sourceId:z.string().trim().max(80).optional(),
+  transport:z.enum(['extension','rss']),
+  enabled:z.boolean().optional().default(true),
+  cadence:z.enum(['daily','weekly']).optional().default('daily'),
+  parserMode:z.enum(['builtin','rss','selector','ai_extract']).optional(),
+  selectorConfig:selectorSchema.optional()
+ });
+ app.get('/api/patrol/targets',async()=>({targets:patrol.listTargets(),presets:patrol.getPresets()}));
+ app.post('/api/patrol/targets',async(req,reply)=>{
+  const parsed=patrolTargetSchema.safeParse(req.body);
+  if(!parsed.success)return reply.code(400).send({error:'巡检页面参数无效'});
+  try{
+   const target=await patrol.upsertTarget(parsed.data);
+   return {target,targets:patrol.listTargets(),extension:extension.state(store.albums(),priorityAlbumIds())};
+  }catch(e){
+   return reply.code(400).send({error:e instanceof Error?e.message:'添加巡检页面失败'});
+  }
+ });
+ app.put<{Params:{id:string}}>('/api/patrol/targets/:id',async(req,reply)=>{
+  const parsed=patrolTargetSchema.safeParse({...((req.body as Record<string,unknown>)??{}),id:req.params.id});
+  if(!parsed.success)return reply.code(400).send({error:'巡检页面更新参数无效'});
+  try{
+   const target=await patrol.upsertTarget(parsed.data);
+   return {target,targets:patrol.listTargets(),extension:extension.state(store.albums(),priorityAlbumIds())};
+  }catch(e){
+   return reply.code(400).send({error:e instanceof Error?e.message:'更新巡检页面失败'});
+  }
+ });
+ app.delete<{Params:{id:string}}>('/api/patrol/targets/:id',async(req)=>({
+  targets:patrol.deleteTarget(req.params.id),
+  extension:extension.state(store.albums(),priorityAlbumIds())
+ }));
+ app.post('/api/patrol/rss/run',async(req,reply)=>{
+  const parsed=z.object({targetId:z.string().trim().max(80).optional()}).safeParse(req.body??{});
+  if(!parsed.success)return reply.code(400).send({error:'RSS 巡检参数无效'});
+  return sourceAction(reply,async()=>patrol.runRssPatrol({targetId:parsed.data.targetId}));
+ });
+ app.post('/api/patrol/test',{bodyLimit:EXTENSION_BODY_LIMIT},async(req,reply)=>{
+  const parsed=z.object({
+   url:z.string().trim().min(1).max(500),
+   transport:z.enum(['rss','extension']),
+   sourceId:z.string().trim().max(80).optional(),
+   parserMode:z.enum(['builtin','rss','selector','ai_extract']).optional(),
+   selectorConfig:selectorSchema.optional(),
+   html:z.string().max(EXTENSION_BODY_LIMIT).optional()
+  }).safeParse(req.body);
+  if(!parsed.success)return reply.code(400).send({error:'试抓预览参数无效'});
+  try{
+   return await patrol.testParseTarget(parsed.data);
+  }catch(e){
+   return reply.code(400).send({error:e instanceof Error?e.message:'试抓预览失败'});
+  }
  });
  app.get<{Params:{id:string}}>('/api/runs/:id',async(req,reply)=>store.runs().find(r=>r.id===req.params.id)??reply.code(404).send({error:'运行记录不存在'}));
  app.post('/api/runs',async(req,reply)=>{
@@ -502,9 +650,57 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  app.post('/api/connection/login',async()=>{connection=await netease.login();return connection;});
  app.post('/api/connection/check',async()=>{checkPromise??=netease.status().then(c=>{if(c.configured)store.setValue('netease-configured','true');connection={...c,configured:c.configured||store.getValue('netease-configured')==='true'};return connection;}).finally(()=>{checkPromise=undefined;});return checkPromise;});
  app.post('/api/connection/cancel',async()=>{connection=await netease.cancelLogin();return connection;});
+ const telegramSchema=z.object({
+  enabled:z.boolean(),
+  botToken:z.string().max(256).optional(),
+  clearBotToken:z.boolean().optional(),
+  chatId:z.string().max(64).optional().default(''),
+  apiBaseUrl:z.string().max(300).optional().default('https://api.telegram.org'),
+  proxyUrl:z.string().max(300).optional().default(''),
+  scheduledPush:z.object({
+   enabled:z.boolean(),
+   hour:integer(0,23),
+   minute:integer(0,59),
+   daysOfWeek:z.array(integer(0,6)).min(1).max(7),
+   maxAlbums:integer(1,10),
+   waitForAiReview:z.boolean()
+  }),
+  instantPush:z.object({
+   enabled:z.boolean(),
+   quietStartHour:integer(0,23),
+   quietEndHour:integer(0,23)
+  }),
+  challengeAlerts:z.boolean()
+ });
+ app.get('/api/telegram',async()=>({settings:telegram.getSettings(),status:telegram.getStatus()}));
+ app.put('/api/telegram',async(req,reply)=>{
+  const parsed=telegramSchema.safeParse(req.body);
+  if(!parsed.success)return reply.code(400).send({error:'Telegram 推送配置无效'});
+  try{
+   const settings=await telegram.saveSettings(parsed.data);
+   return {settings,status:telegram.getStatus()};
+  }catch(e){
+   return reply.code(400).send({error:e instanceof Error?e.message:'Telegram 配置保存失败'});
+  }
+ });
+ app.post('/api/telegram/check',async(req,reply)=>{
+  const parsed=z.object({
+   botToken:z.string().max(256).optional(),
+   clearBotToken:z.boolean().optional(),
+   apiBaseUrl:z.string().max(300).optional(),
+   proxyUrl:z.string().max(300).optional()
+  }).safeParse(req.body??{});
+  if(!parsed.success)return reply.code(400).send({error:'测试参数无效'});
+  return telegram.checkConnection(parsed.data);
+ });
+ app.post('/api/telegram/bind-code',async()=>telegram.issueBindCode());
+ app.post('/api/telegram/push-now',async()=>{
+  const res=await telegram.pushPicks('manual_pick');
+  return {...res,status:telegram.getStatus()};
+ });
  app.get('/api/sources',async()=>statuses());
  app.post<{Params:{source:string}}>('/api/sources/:source/check',async(req,reply)=>{const name=source(req.params.source);if(!name)return reply.code(400).send({error:'来源无效'});return sourceAction(reply,async()=>{const result=await sources.check(name,store.settings());store.saveSourceStatuses(statuses().map(s=>s.source===name?result:s));return result;});});
  const webDir=resolve('dist/web');if(existsSync(resolve(webDir,'index.html')))await app.register(staticFiles,{root:webDir,prefix:'/'});
- app.addHook('onClose',async()=>{scheduler?.stop();await automation?.stop();await reviewQueue.stop();await runner.wait();await sources.close();await netease.close();store.close();});
+ app.addHook('onClose',async()=>{scheduler?.stop();patrol.stop();await telegram.stop();await automation?.stop();await reviewQueue.stop();await runner.wait();await sources.close();await netease.close();store.close();});
  return app;
 }

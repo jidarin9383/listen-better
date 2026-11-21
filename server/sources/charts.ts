@@ -1,9 +1,10 @@
 import { load } from 'cheerio';
 import type { Album, CapturedStreamingLinks, ChartCapture, SourceName } from '../../shared/types.js';
 import { albumId } from '../policy.js';
-import { origins, parseReleaseDate, parseVotes, isChallenge, parseAoty, parseRym, parsePitchfork, parsePitchforkIndex, cleanImageUrl, extractStreamingLinks } from './parsers.js';
+import { CaptureError, origins, parseReleaseDate, parseVotes, isChallenge, parseAoty, parseRym, parsePitchfork, parsePitchforkIndex, cleanImageUrl, extractStreamingLinks } from './parsers.js';
+import { parseAdmChart, parseAdmDetail, parseDoubanChart, parseDoubanDetail, parseSputnikChart, parseSputnikDetail } from './site-parsers.js';
 
-export class CaptureError extends Error {}
+export { CaptureError };
 function canonical(value:string, origin:string, pattern:RegExp, pageParam?:string):string {
  const url=new URL(value,origin);
  if(url.origin!==origin||url.username||url.password||!pattern.test(url.pathname))throw new CaptureError('页面或专辑链接不属于受支持的来源');
@@ -24,20 +25,23 @@ function assertNotChallenge($: ReturnType<typeof load>): void {
 function hasTurnstileWidget($: ReturnType<typeof load>): boolean {
  return $(TURNSTILE_SELECTOR).length > 0;
 }
+const AOTY_CHART_RE = /^\/(?:ratings\/(?:user-highest-rated|6-highest-rated)\/|must-hear\/?|genre\/[^/]+\/?)/;
+
 /** Parse only the current public chart document, never fetch linked pages. */
 export function parseChart(source:'rym'|'aoty',html:string,pageUrl:string):ChartCapture {
- const origin=origins[source];
- const page=canonical(pageUrl,origin,source==='rym'?/^\/charts\/(top|popular|esoteric)\/album\//:/^\/ratings\/user-highest-rated\//,source==='aoty'?'p':undefined);
+ const origin=origins[source]!;
+ const page=canonical(pageUrl,origin,source==='rym'?/^\/charts\/(top|popular|esoteric)\/album\//:AOTY_CHART_RE,source==='aoty'?'p':undefined);
  const $=load(html);$('script,style,noscript').remove();
  assertNotChallenge($);
  const localeText=(node:ReturnType<typeof $>)=>clean(node.find('.ui_name_locale_original').first().text()||node.find('.ui_name_locale').first().text()||node.text());
  const observedAt=new Date().toISOString(),warnings:string[]=[],records=new Map<string,Album>();
- const rows=$(source==='rym'?'.page_charts_section_charts_item.object_release':'.albumListRow').toArray();
+ const rows=$(source==='rym'?'.page_charts_section_charts_item.object_release':'.albumListRow, .albumBlock').toArray();
  if(rows.length>60)warnings.push('本次只收录当前页面的前 60 个条目');
  for(const el of rows.slice(0,60)){
   const row=$(el);
   try{
    let artist='',title='',href='',released='',scoreText='',votesDisplay='',format:Album['format']='Unknown',coverUrl:string|undefined,genres:string[]=[],descriptors:string[]=[],capturedLinks:CapturedStreamingLinks|undefined;
+   let isCriticFallback=false;
    if(source==='rym'){
     const link=row.find('.page_charts_section_charts_item_title a, .page_charts_section_charts_item_link').first();
     title=localeText(link);
@@ -54,13 +58,40 @@ export function parseChart(source:'rym'|'aoty',html:string,pageUrl:string):Chart
     capturedLinks=extractStreamingLinks($,row);
     format='LP';
    }else{
-    const link=row.find('.albumListTitle a').first();const identity=clean(link.text());
-    const parts=identity.split(' - ');if(parts.length!==2)throw new Error('歌手与专辑名称存在歧义');
-    [artist,title]=parts as [string,string];href=link.attr('href')??'';
-    released=clean(row.find('.albumListDate').text());
+    const listLink=row.find('.albumListTitle a').first();
+    if(listLink.length){
+     const identity=clean(listLink.text());
+     const parts=identity.split(/\s+[-–]\s+/);if(parts.length!==2)throw new Error('歌手与专辑名称存在歧义');
+     [artist,title]=parts as [string,string];href=listLink.attr('href')??'';
+    }else{
+     artist=clean(row.find('.artistTitle').first().text());
+     const titleLink=row.find('.albumTitle a').first().length?row.find('.albumTitle a').first():row.find('a[href*="/album/"]').first();
+     title=clean(row.find('.albumTitle').first().text()||titleLink.text());
+     href=titleLink.attr('href')??'';
+    }
+    released=clean(row.find('.albumListDate, .date').first().text());
+    const allowCriticFallback=!/^\/ratings\/user-highest-rated\//.test(new URL(page).pathname);
     const user=row.find('.albumListScoreContainer').filter((_,n)=>clean($(n).find('.scoreHeader').text()).toUpperCase()==='USER SCORE').first();
-    scoreText=user.find('.scoreValue').text().trim();votesDisplay=clean(user.find('.scoreText').text()).replace(/\s+ratings?$/i,'');
-    const coverEl=row.find('.albumListCover img, img').first();
+    const critic=row.find('.albumListScoreContainer').filter((_,n)=>clean($(n).find('.scoreHeader').text()).toUpperCase()==='CRITIC SCORE').first();
+    const userScoreVal=user.length?clean(user.find('.scoreValue').text()):'';
+    if(/^\d+(?:\.\d+)?$/.test(userScoreVal)){
+     scoreText=userScoreVal;votesDisplay=clean(user.find('.scoreText').text()).replace(/\s+ratings?$/i,'');
+    }else if(allowCriticFallback&&critic.length){
+     isCriticFallback=true;
+     scoreText=clean(critic.find('.scoreValue').text());votesDisplay=clean(critic.find('.scoreText').text()).replace(/\s+reviews?$/i,'');
+    }else if(allowCriticFallback||row.hasClass('albumBlock')){
+     const userRow=row.find('.ratingRow').filter((_,n)=>/user score/i.test($(n).text())).first();
+     const criticRow=row.find('.ratingRow').filter((_,n)=>/critic score/i.test($(n).text())).first();
+     const userRowScore=clean(userRow.find('.rating').first().text());
+     const useCritic=allowCriticFallback&&!(/^\d+(?:\.\d+)?$/.test(userRowScore))&&Boolean(criticRow.length);
+     const targetRow=useCritic?criticRow:userRow;
+     isCriticFallback=useCritic;
+     scoreText=clean(targetRow.find('.rating').first().text()||row.find('.rating').first().text());
+     votesDisplay=clean(targetRow.find('.ratingCount, .scoreText').text()).replace(/[^\d]/g,'');
+    }else{
+     scoreText=clean(user.find('.scoreValue').text());votesDisplay=clean(user.find('.scoreText').text()).replace(/\s+ratings?$/i,'');
+    }
+    const coverEl=row.find('.albumListCover img, .image img, img').first();
     coverUrl=cleanImageUrl(coverEl.attr('data-src')||coverEl.attr('src')||coverEl.attr('srcset'));
     capturedLinks=extractStreamingLinks($,row);
     format=new URL(page).pathname.includes('/lp/')?'LP':'Unknown';
@@ -70,19 +101,47 @@ export function parseChart(source:'rym'|'aoty',html:string,pageUrl:string):Chart
    if(!Number.isFinite(score)||score<0||score>scale)throw new Error('评分范围无效');
    const url=canonical(href,origin,source==='rym'?/^\/release\/album\/[^/]+\/[^/]+\/?$/:/^\/album\/\d+[^/]*\.php$/);
    const votes=parseVotes(votesDisplay),votesApproximate=/\d\s*[km]\b/i.test(votesDisplay);
-   records.set(url,{id:albumId(artist,title),artist,title,releaseDate:parseReleaseDate(released),format,...(coverUrl?{coverUrl}:{}),genres,...(descriptors.length?{descriptors}:{}),...(capturedLinks?{capturedLinks}:{}),excluded:false,sources:[{source,url,score,scale,votes,votesDisplay,votesApproximate,observedAt,status:'ok',collectionMethod:'browser-capture',sourcePageUrl:page,...(descriptors.length?{descriptors}:{})}]});
+   records.set(url,{id:albumId(artist,title),artist,title,releaseDate:parseReleaseDate(released),format,...(coverUrl?{coverUrl}:{}),genres,...(descriptors.length?{descriptors}:{}),...(capturedLinks?{capturedLinks}:{}),excluded:false,sources:[{source,url,score,scale,votes,votesDisplay,votesApproximate,...(isCriticFallback?{criticScore:score,...(votes!==null?{criticVotes:votes}:{})}:{}),observedAt,status:'ok',collectionMethod:'browser-capture',sourcePageUrl:page,...(descriptors.length?{descriptors}:{})}]});
   }catch{warnings.push('一个条目无法可靠识别，已跳过；可打开专辑页核对身份与格式');}
  }
  if(!records.size){
   if(hasTurnstileWidget($))throw new CaptureError(CHALLENGE_ERROR);
-  throw new CaptureError('未找到可收录的用户评分榜单。请打开 RYM 专辑榜或 AOTY 用户评分榜后重试');
+  throw new CaptureError('未找到可收录的用户评分榜单。请打开 RYM 专辑榜或 AOTY 评分榜后重试');
  }
  return {source,pageUrl:page,observedAt,albums:[...records.values()],warnings};
 }
 
 /** Parse either a supported public chart page or a single release/review detail page. */
 export function parseCapturedPage(source:SourceName,html:string,pageUrl:string):ChartCapture {
+ if(source==='sputnikmusic'){
+  let u:URL;
+  try{u=new URL(pageUrl,origins.sputnikmusic);}catch{throw new CaptureError('页面或专辑链接不属于受支持的来源');}
+  if(u.hostname.toLowerCase()!=='www.sputnikmusic.com'&&u.hostname.toLowerCase()!=='sputnikmusic.com'){
+   throw new CaptureError('页面或专辑链接不属于受支持的来源');
+  }
+  if(/^\/(?:review|album)\/\d+\//i.test(u.pathname))return parseSputnikDetail(html,pageUrl);
+  return parseSputnikChart(html,pageUrl);
+ }
+ if(source==='anydecentmusic'){
+  let u:URL;
+  try{u=new URL(pageUrl,origins.anydecentmusic);}catch{throw new CaptureError('页面或专辑链接不属于受支持的来源');}
+  if(!['anydecentmusic.com','www.anydecentmusic.com'].includes(u.hostname.toLowerCase())){
+   throw new CaptureError('页面或专辑链接不属于受支持的来源');
+  }
+  if(/^\/album\/[^/]+/i.test(u.pathname))return parseAdmDetail(html,pageUrl);
+  return parseAdmChart(html,pageUrl);
+ }
+ if(source==='douban'){
+  let u:URL;
+  try{u=new URL(pageUrl,origins.douban);}catch{throw new CaptureError('页面或专辑链接不属于受支持的来源');}
+  if(u.hostname.toLowerCase()!=='music.douban.com'){
+   throw new CaptureError('页面或专辑链接不属于受支持的来源');
+  }
+  if(/^\/subject\/\d+\/?$/.test(u.pathname))return parseDoubanDetail(html,pageUrl);
+  return parseDoubanChart(html,pageUrl);
+ }
  const origin=origins[source];
+ if(!origin)throw new CaptureError('暂不支持该内置来源解析');
  let url:URL;
  try{url=new URL(pageUrl,origin);}catch{throw new CaptureError('页面或专辑链接不属于受支持的来源');}
  if(url.origin!==origin||url.username||url.password)throw new CaptureError('页面或专辑链接不属于受支持的来源');
@@ -102,7 +161,7 @@ export function parseCapturedPage(source:SourceName,html:string,pageUrl:string):
   return {source,pageUrl:canonicalUrl,observedAt,albums:[album],warnings:[]};
  }
  if(source==='aoty'){
-  if(/^\/ratings\/user-highest-rated\//.test(url.pathname))return parseChart('aoty',html,pageUrl);
+  if(AOTY_CHART_RE.test(url.pathname))return parseChart('aoty',html,pageUrl);
   const canonicalUrl=canonical(pageUrl,origin,/^\/album\/\d+[^/]*\.php$/);
   const $=load(html);$('script,style,noscript').remove();
   assertNotChallenge($);

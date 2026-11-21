@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { normalizeLongReview } from '../../shared/review-evidence.js';
 import type { AiProviderKind, Album, MonthlyAiDraft, MonthlyAiDraftItem, Playlist, Settings, SourceName } from '../../shared/types.js';
 import type { TastePersona } from '../../shared/personal.js';
-import { decide, isObservationFresh, todayInTimezone } from '../policy.js';
+import { decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
 import { playlistName } from '../planner.js';
 import { generateDescription } from '../reasons.js';
 import type { Store } from '../store.js';
@@ -332,7 +332,7 @@ export async function buildMonthlyAiDraft(
   const evaluated = store.albums().map((a) => {
     const copy = structuredClone(a);
     for (const o of copy.sources) {
-      if (settings.sources[o.source] && o.status === 'ok' && !isObservationFresh(o, nowMs)) {
+      if (isSourceEnabled(settings, o.source) && o.status === 'ok' && !isObservationFresh(o, nowMs)) {
         o.status = 'error';
       }
     }

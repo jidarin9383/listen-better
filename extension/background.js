@@ -25,8 +25,25 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const today = () => new Date().toLocaleDateString('sv-SE'); // local YYYY-MM-DD
 const random = (min, max) => Math.round(min + Math.random() * (max - min));
 const sourceOf = (url) => {
-  const host = new URL(url).hostname;
-  return host.endsWith('rateyourmusic.com') ? 'rym' : host.endsWith('albumoftheyear.org') ? 'aoty' : 'pitchfork';
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (host.endsWith('rateyourmusic.com')) return 'rym';
+    if (host.endsWith('albumoftheyear.org')) return 'aoty';
+    if (host.endsWith('pitchfork.com')) return 'pitchfork';
+    if (host.endsWith('sputnikmusic.com')) return 'sputnikmusic';
+    if (host.endsWith('anydecentmusic.com')) return 'anydecentmusic';
+    if (host === 'music.douban.com') return 'douban';
+    return `custom:${host.replace(/^www\./, '') || 'site'}`;
+  } catch {
+    return 'custom:site';
+  }
+};
+const originOf = (url) => {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
 };
 
 async function badge(state, tabId) {
@@ -278,7 +295,7 @@ async function startRun(manual, targets, opts = {}) {
     await chrome.storage.local.set({ lastRunDate: today() });
   }
   const delay = manual ? 0 : opts.noJitter ? random(3000, 15000) : random(0, START_JITTER_MS);
-  await setRun({ status: 'scheduled', phase, manual, queue: targets, index: 0, tabId: null, startedAt: new Date().toISOString(), results: [] });
+  await setRun({ status: 'scheduled', phase, manual, queue: targets, index: 0, tabId: null, startedAt: new Date().toISOString(), results: [], blockedOrigins: [] });
   await chrome.alarms.create('run-step', { when: Date.now() + Math.max(delay, 1000) });
   return { ok: true };
 }
@@ -286,12 +303,17 @@ async function startRun(manual, targets, opts = {}) {
 async function step() {
   const run = await getRun();
   if (!run || !['scheduled', 'running'].includes(run.status)) return;
+  const blocked = new Set(Array.isArray(run.blockedOrigins) ? run.blockedOrigins : []);
+  while (run.index < run.queue.length && blocked.has(originOf(run.queue[run.index]))) {
+    run.results.push({ url: run.queue[run.index], state: 'skipped' });
+    run.index += 1;
+  }
   if (run.index >= run.queue.length) {
     if (run.phase === 'charts') {
       try {
         const config = await fetchAndStoreConfig();
         const extra = config?.detailBackfill?.enabled
-          ? uniqueUrls(config.detailBackfill.targets).filter((u) => !run.queue.includes(u))
+          ? uniqueUrls(config.detailBackfill.targets).filter((u) => !run.queue.includes(u) && !blocked.has(originOf(u)))
           : [];
         if (extra.length) {
           run.phase = 'backfill';
@@ -304,7 +326,7 @@ async function step() {
     }
     if (run.index >= run.queue.length) {
       await fetchAndStoreConfig().catch(() => {});
-      run.status = 'done';
+      run.status = blocked.size && !run.results.some((r) => r.state === 'ok') ? 'challenge' : 'done';
       run.finishedAt = new Date().toISOString();
       await setRun(run);
       return;
@@ -336,15 +358,33 @@ async function onTabResult(tabId, state, url) {
   const run = await getRun();
   if (!run || run.status !== 'running' || run.tabId !== tabId) return;
   await chrome.alarms.clear('run-timeout');
-  run.results.push({ url: url || run.queue[run.index], state });
+  const currentUrl = url || run.queue[run.index];
+  run.results.push({ url: currentUrl, state });
   if (state === 'challenge') {
-    // Leave the tab open so the user can pass the check themselves.
+    // Domain-isolated challenge pause: keep this challenged tab open for the user,
+    // skip remaining pages on the same origin, and continue with unaffected sites.
+    const blocked = new Set(Array.isArray(run.blockedOrigins) ? run.blockedOrigins : []);
+    const failedOrigin = originOf(currentUrl);
+    if (failedOrigin) blocked.add(failedOrigin);
+    run.blockedOrigins = [...blocked];
+    await chrome.storage.local.set({ lastChallengeDate: today() });
+    await badge('challenge');
+
+    const hasRemainingOtherSite = run.queue
+      .slice(run.index + 1)
+      .some((u) => !blocked.has(originOf(u)));
+    if (hasRemainingOtherSite) {
+      run.index += 1;
+      run.tabId = null;
+      await setRun(run);
+      await chrome.alarms.create('run-step', { when: Date.now() + random(GAP_MIN_MS, GAP_MAX_MS) });
+      return;
+    }
+
     run.status = 'challenge';
     run.finishedAt = new Date().toISOString();
     run.tabId = null;
     await setRun(run);
-    await chrome.storage.local.set({ lastChallengeDate: today() });
-    await badge('challenge');
     return;
   }
   run.index += 1;
@@ -353,6 +393,35 @@ async function onTabResult(tabId, state, url) {
   await chrome.tabs.remove(tabId).catch(() => {});
   await chrome.alarms.create('run-step', { when: Date.now() + random(GAP_MIN_MS, GAP_MAX_MS) });
 }
+
+const customCaptureSeen = new Set();
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  if (changeInfo.status !== 'complete' || !tab.url) return;
+  const origin = originOf(tab.url);
+  if (!origin) return;
+  const { config } = await chrome.storage.local.get('config');
+  const customOrigins = Array.isArray(config?.customOrigins) ? config.customOrigins : [];
+  if (!customOrigins.includes(origin)) return;
+  const dedupKey = `${tabId}:${tab.url}`;
+  if (customCaptureSeen.has(dedupKey)) return;
+  const allowed = await chrome.permissions.contains({ origins: [`${origin}/*`] }).catch(() => false);
+  if (!allowed) return;
+  customCaptureSeen.add(dedupKey);
+  setTimeout(() => customCaptureSeen.delete(dedupKey), 15000);
+  try {
+    const injected = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => ({ url: location.href, html: document.documentElement.outerHTML })
+    });
+    const res = injected?.[0]?.result;
+    if (res?.html) {
+      const state = await handlePage(tabId, res.url, res.html);
+      await onTabResult(tabId, state, res.url);
+    }
+  } catch {
+    // Permission declined or tab navigated away.
+  }
+});
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === 'tick') await tick();

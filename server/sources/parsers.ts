@@ -2,7 +2,15 @@ import { load } from 'cheerio';
 import { sanitizeReviewSnippet } from '../../shared/review-evidence.js';
 import { albumId } from '../policy.js';
 import type { Album, CapturedStreamingLinks, ReviewSnippet, SourceName } from '../../shared/types.js';
-export const origins: Record<SourceName,string>={aoty:'https://www.albumoftheyear.org',rym:'https://rateyourmusic.com',pitchfork:'https://pitchfork.com'};
+export class CaptureError extends Error {}
+export const origins: Record<string, string> = {
+ aoty: 'https://www.albumoftheyear.org',
+ rym: 'https://rateyourmusic.com',
+ pitchfork: 'https://pitchfork.com',
+ sputnikmusic: 'https://www.sputnikmusic.com',
+ anydecentmusic: 'https://anydecentmusic.com',
+ douban: 'https://music.douban.com'
+};
 export function normalizeIdentity(s:string):string{return s.normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().replace(/\s*&\s*|\s+\/\s+/g,' and ').replace(/[^\p{L}\p{N}]/gu,'');}
 export function parseVotes(value:string):number|null{const m=value.replace(/,/g,'').match(/(\d+(?:\.\d+)?)\s*([km])?/i);return m?Math.round(Number(m[1])*(m[2]?.toLowerCase()==='k'?1000:m[2]?.toLowerCase()==='m'?1000000:1)):null;}
 const CHALLENGE_RE = /just a moment|verify (?:you are|that you)|checking your browser|checking if the site connection is secure|performing security verification|complete the security check|ip address is temporarily blocked|error 1015|error 1020|too many requests|cf-chl-|captcha|access denied|rate limit exceeded|请稍候|請稍候|请验证您是真人|确认您是真人|验证您(?:是否)?是真人|正在验证您(?:是否)?是真人|請驗證您是真人|驗證您是人類|請確認您是真人|確認您是真人|正在检查您的浏览器|正在檢查您的瀏覽器|需要检查您的连接安全性|需要檢查您的連線安全性|安全验证|安全驗證/i;

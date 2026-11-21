@@ -1,10 +1,21 @@
 import { createHash } from 'node:crypto';
-import type { AffinityEntry, CorroborationItem, FeedbackQueueState, FeedbackReaction, MetadataCoverage, TasteProfile } from '../../shared/personal.js';
-import type { Album, SourceName } from '../../shared/types.js';
+import type {
+  AffinityEntry,
+  CorroborationItem,
+  FeedbackQueueState,
+  FeedbackReaction,
+  FeedbackReasonTag,
+  MetadataCoverage,
+  TasteLearningSummary,
+  TasteModelWeights,
+  TasteProfile
+} from '../../shared/personal.js';
+import type { Album, CoreSourceName, SourceName } from '../../shared/types.js';
 import type { Store } from '../store.js';
-import { decide, isObservationFresh, todayInTimezone } from '../policy.js';
+import { decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
 import { normalizeIdentity } from '../sources/parsers.js';
 import { canonicalizeGenre } from './enrichment.js';
+import { computeTasteModel, DEFAULT_TASTE_WEIGHTS, listAvoidanceOverrides } from './learning.js';
 
 export function splitArtistNorms(artist: string): string[] {
   const rawParts = artist
@@ -33,41 +44,109 @@ export interface CandidateTasteState {
   reaction: FeedbackReaction | null;
   weight: number;
   artistNorm: string;
+  actionAt: string | null;
+  reasonTags: FeedbackReasonTag[];
+  genres: string[];
+  descriptors: string[];
 }
 
 export interface ComputedTasteData {
   profile: TasteProfile;
   artistScoreMap: Map<string, AffinityEntry>;
   genreScoreMap: Map<string, AffinityEntry>;
+  descriptorScoreMap: Map<string, AffinityEntry>;
   candidateStates: Map<string, CandidateTasteState>;
+  learning: TasteLearningSummary;
 }
 
 export interface AlbumTasteMatch {
   artistAffinity: number;
   genreOverlap: number;
+  descriptorAffinity: number;
+  negativePenalty: number;
+  sourceTrustMultiplier: number;
   matchedArtists: string[];
   matchedGenres: string[];
+  matchedDescriptors: string[];
+  penalizedFeatures: string[];
+}
+
+function parseJsonStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+function collectAlbumDescriptors(album: Album): string[] {
+  return [
+    ...new Set([
+      ...(album.descriptors ?? []),
+      ...(album.sources ?? []).flatMap((s) => s.descriptors ?? [])
+    ].map((d) => d.trim()).filter(Boolean))
+  ];
+}
+
+function reasonMultipliers(tags: FeedbackReasonTag[]): { artist: number; genre: number; descriptor: number } {
+  if (!tags.length) return { artist: 0.7, genre: 0.8, descriptor: 0.9 };
+  let artist = 0;
+  let genre = 0;
+  let descriptor = 0;
+  for (const tag of tags) {
+    if (tag === 'wrong_genre') {
+      genre = Math.max(genre, 1.5);
+      descriptor = Math.max(descriptor, 0.9);
+      artist = Math.max(artist, 0.5);
+    } else if (tag === 'too_harsh') {
+      descriptor = Math.max(descriptor, 1.6);
+      genre = Math.max(genre, 1.0);
+      artist = Math.max(artist, 0.4);
+    } else if (tag === 'too_bland') {
+      genre = Math.max(genre, 0.85);
+      descriptor = Math.max(descriptor, 0.85);
+      artist = Math.max(artist, 0.6);
+    } else if (tag === 'dislike_artist') {
+      artist = Math.max(artist, 1.8);
+      genre = Math.max(genre, 0.2);
+      descriptor = Math.max(descriptor, 0.2);
+    }
+  }
+  return { artist, genre, descriptor };
 }
 
 export function scoreAlbumTaste(
   album: Album,
   artistScoreMap: Map<string, AffinityEntry>,
-  genreScoreMap: Map<string, AffinityEntry>
+  genreScoreMap: Map<string, AffinityEntry>,
+  descriptorScoreMap?: Map<string, AffinityEntry>,
+  weights: TasteModelWeights = DEFAULT_TASTE_WEIGHTS
 ): AlbumTasteMatch {
   const candTokens = splitArtistNorms(album.artist);
   let bestArtistScore = 0;
+  let worstArtistPenalty = 0;
   const matchedArtists: string[] = [];
+  const penalizedFeatures: string[] = [];
+
   for (const [key, entry] of artistScoreMap) {
-    if (entry.score <= 0) continue;
     const entryTokens = splitArtistNorms(entry.name);
-    if (candTokens.some((ct) => ct === key || entryTokens.includes(ct))) {
+    const matches = candTokens.some((ct) => ct === key || entryTokens.includes(ct));
+    if (!matches) continue;
+    if (entry.score > 0) {
       bestArtistScore = Math.max(bestArtistScore, entry.score);
       if (!matchedArtists.includes(entry.name)) matchedArtists.push(entry.name);
+    } else if (entry.score < -0.25) {
+      worstArtistPenalty = Math.max(worstArtistPenalty, Math.abs(entry.score));
+      const label = `艺人:${entry.name}`;
+      if (!penalizedFeatures.includes(label)) penalizedFeatures.push(label);
     }
   }
-  const artistAffinity = Math.min(45, Math.round(bestArtistScore * 8));
+  const artistAffinity = Math.min(45, Math.round(bestArtistScore * 8 * weights.wArtist));
 
   let matchedGenreWeight = 0;
+  let negGenreWeight = 0;
   const matchedGenres: string[] = [];
   const seenGenreNorms = new Set<string>();
   for (const rawGenre of album.genres ?? []) {
@@ -79,10 +158,58 @@ export function scoreAlbumTaste(
     if (ge && ge.score > 0) {
       matchedGenreWeight += Math.min(ge.score, 3);
       matchedGenres.push(rawGenre);
+    } else if (ge && ge.score < -0.25) {
+      negGenreWeight += Math.min(Math.abs(ge.score), 3.5);
+      const label = `流派:${clean}`;
+      if (!penalizedFeatures.includes(label)) penalizedFeatures.push(label);
     }
   }
-  const genreOverlap = Math.min(35, Math.round(matchedGenreWeight * 7));
-  return { artistAffinity, genreOverlap, matchedArtists, matchedGenres };
+  const genreOverlap = Math.min(35, Math.round(matchedGenreWeight * 7 * weights.wGenre));
+
+  let matchedDescWeight = 0;
+  let negDescWeight = 0;
+  const matchedDescriptors: string[] = [];
+  if (descriptorScoreMap && descriptorScoreMap.size > 0) {
+    const seenDescNorms = new Set<string>();
+    for (const rawDesc of collectAlbumDescriptors(album)) {
+      const dn = normalizeIdentity(rawDesc);
+      if (!dn || seenDescNorms.has(dn)) continue;
+      seenDescNorms.add(dn);
+      const de = descriptorScoreMap.get(dn);
+      if (de && de.score > 0.05) {
+        matchedDescWeight += Math.min(de.score, 2.5);
+        matchedDescriptors.push(rawDesc);
+      } else if (de && de.score < -0.25) {
+        negDescWeight += Math.min(Math.abs(de.score), 3.5);
+        const label = `听感:${rawDesc}`;
+        if (!penalizedFeatures.includes(label)) penalizedFeatures.push(label);
+      }
+    }
+  }
+  const descriptorAffinity = Math.min(20, Math.round(matchedDescWeight * 6 * weights.wDescriptor));
+
+  const rawNegPenalty = worstArtistPenalty * 9 + negGenreWeight * 8.5 + negDescWeight * 7.5;
+  const negativePenalty = Math.min(45, Math.round(rawNegPenalty * weights.wNegativePenalty));
+
+  const okSources = (album.sources ?? []).filter((s) => s.status === 'ok');
+  const trustValues = okSources
+    .map((s) => weights.sourceTrust[s.source])
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const sourceTrustMultiplier = trustValues.length
+    ? Number((trustValues.reduce((a, b) => a + b, 0) / trustValues.length).toFixed(3))
+    : 1.0;
+
+  return {
+    artistAffinity,
+    genreOverlap,
+    descriptorAffinity,
+    negativePenalty,
+    sourceTrustMultiplier,
+    matchedArtists,
+    matchedGenres,
+    matchedDescriptors,
+    penalizedFeatures
+  };
 }
 
 function addEntry(
@@ -110,6 +237,8 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
   const albums = store.albums();
   const settings = store.settings();
   const today = todayInTimezone(settings.schedule.timezone, now);
+  const overrides = listAvoidanceOverrides(store);
+  const learning = computeTasteModel(store, now);
 
   // Known artist -> genres mapping derived from library albums, artist_metadata enrichment & historical signals
   const artistGenres = new Map<string, Map<string, string>>();
@@ -188,7 +317,8 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
   // 2. Scan append-only preference_signals in chronological order (latest interactive row supersedes earlier ones)
   const signalRows = db.prepare(`
     SELECT source, entity_type, artist, artist_norm, title_norm, genres_json,
-           candidate_id, queue_state, reaction, weight
+           candidate_id, queue_state, reaction, weight, action_at,
+           reason_tags_json, descriptors_json
     FROM preference_signals
     ORDER BY rowid ASC
   `).all() as {
@@ -202,24 +332,22 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
     queue_state: FeedbackQueueState | null;
     reaction: FeedbackReaction | null;
     weight: number;
+    action_at: string | null;
+    reason_tags_json: string | null;
+    descriptors_json: string | null;
   }[];
 
   const candidateStates = new Map<string, CandidateTasteState>();
   const importedSignalCounts = new Map<string, number>();
   const directGenreMap = new Map<string, AffinityEntry>();
-  let totalListenRows = 0;
+  const descriptorMap = new Map<string, AffinityEntry>();
   const totalCountRow = db.prepare('SELECT COUNT(*) AS count FROM listening_events').get() as { count: number };
-  totalListenRows = totalCountRow.count;
+  const totalListenRows = totalCountRow.count;
 
   let hasMeaningfulPersonalEvidence = totalListenRows > 0;
 
   for (const s of signalRows) {
-    let genres: string[] = [];
-    try {
-      genres = JSON.parse(s.genres_json || '[]') as string[];
-    } catch {
-      genres = [];
-    }
+    const genres = parseJsonStringArray(s.genres_json);
     recordArtistGenre(s.artist, genres);
 
     if (s.source === 'in-app' || s.source === 'legacy-migration') {
@@ -229,7 +357,11 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
         queueState: s.queue_state,
         reaction: s.reaction,
         weight: s.weight,
-        artistNorm: s.artist_norm
+        artistNorm: s.artist_norm,
+        actionAt: s.action_at,
+        reasonTags: parseJsonStringArray(s.reason_tags_json) as FeedbackReasonTag[],
+        genres,
+        descriptors: parseJsonStringArray(s.descriptors_json)
       });
       continue;
     }
@@ -253,22 +385,40 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
   let likedCount = 0;
   let dislikedCount = 0;
   let savedCount = 0;
+  const albumsById = new Map(albums.map((a) => [a.id, a]));
+
   for (const st of candidateStates.values()) {
     if (st.reaction === 'liked') likedCount++;
     if (st.reaction === 'disliked') dislikedCount++;
     if (st.queueState === 'saved') savedCount++;
     if (Math.abs(st.weight) > 0.01) hasMeaningfulPersonalEvidence = true;
     if (st.weight !== 0) {
-      const alb = st.candidateId ? albums.find((a) => a.id === st.candidateId) : undefined;
+      const alb = st.candidateId ? albumsById.get(st.candidateId) : undefined;
       const artistName = alb?.artist || st.artistNorm;
-      addEntry(artistLong, st.artistNorm, artistName, st.weight, 0, 0, 1);
-      addEntry(artistRecent, st.artistNorm, artistName, st.weight, 0, 0, 1);
-      if (alb) {
-        for (const g of alb.genres ?? []) {
-          const clean = canonicalizeGenre(g) ?? g.trim();
-          const gn = normalizeIdentity(clean);
-          if (gn) addEntry(directGenreMap, gn, clean, st.weight * 0.75, 0, 0, 1);
-        }
+      const actionMs = st.actionAt ? Date.parse(st.actionAt) : NaN;
+      const decay =
+        Number.isFinite(actionMs)
+          ? Math.pow(0.5, Math.max(0, nowMs - actionMs) / (180 * 86400000))
+          : 1.0;
+      const effectiveWeight = st.weight * decay;
+
+      const mult = effectiveWeight < 0 ? reasonMultipliers(st.reasonTags) : { artist: 1, genre: 1, descriptor: 1 };
+
+      addEntry(artistLong, st.artistNorm, artistName, effectiveWeight * mult.artist, 0, 0, 1);
+      addEntry(artistRecent, st.artistNorm, artistName, effectiveWeight * mult.artist, 0, 0, 1);
+
+      const albumGenres = alb?.genres?.length ? alb.genres : st.genres;
+      for (const g of albumGenres) {
+        const clean = canonicalizeGenre(g) ?? g.trim();
+        const gn = normalizeIdentity(clean);
+        if (gn) addEntry(directGenreMap, gn, clean, effectiveWeight * 0.75 * mult.genre, 0, 0, 1);
+      }
+
+      const descriptors = [...new Set([...(alb ? collectAlbumDescriptors(alb) : []), ...st.descriptors])];
+      for (const d of descriptors) {
+        const clean = d.trim();
+        const dn = normalizeIdentity(clean);
+        if (dn) addEntry(descriptorMap, dn, clean, effectiveWeight * 0.75 * mult.descriptor, 0, 0, 1);
       }
     }
   }
@@ -290,11 +440,24 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
     }
   }
 
+  // Respect user-dismissed avoidance overrides by clearing negative scores on those keys.
+  for (const override of overrides) {
+    const idx = override.indexOf(':');
+    if (idx <= 0) continue;
+    const kind = override.slice(0, idx);
+    const key = override.slice(idx + 1);
+    const targetMap = kind === 'genre' ? directGenreMap : kind === 'descriptor' ? descriptorMap : artistLong;
+    const existing = targetMap.get(key);
+    if (existing && existing.score < 0) {
+      existing.score = 0;
+    }
+  }
+
   const eligibleCandidates = albums.filter(
     (a) =>
       !a.excluded &&
       decide(a, settings, today).status === 'selected' &&
-      a.sources.some((s) => settings.sources[s.source] && s.status === 'ok' && isObservationFresh(s, nowMs))
+      a.sources.some((s) => isSourceEnabled(settings, s.source) && s.status === 'ok' && isObservationFresh(s, nowMs))
   );
   const candidatesWithGenres = eligibleCandidates.filter((a) => a.genres.length > 0).length;
   const batchesRow = db.prepare("SELECT COUNT(*) AS count FROM import_batches WHERE status = 'committed'").get() as { count: number };
@@ -313,9 +476,20 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
       .map((e) => ({ ...e, score: Number(e.score.toFixed(2)) }))
       .slice(0, limit);
 
+  const sortNegative = (m: Map<string, AffinityEntry>, limit: number) =>
+    [...m.values()]
+      .filter((e) => e.score < -0.25)
+      .sort((a, b) => a.score - b.score || a.key.localeCompare(b.key))
+      .map((e) => ({ ...e, score: Number(e.score.toFixed(2)) }))
+      .slice(0, limit);
+
   const topArtistsLongTerm = sortPositive(artistLong, 100);
   const topArtistsRecent = sortPositive(artistRecent, 50);
   const topGenres = sortPositive(directGenreMap, 50);
+  const topDescriptors = sortPositive(descriptorMap, 30);
+  const avoidedGenres = sortNegative(directGenreMap, 20);
+  const avoidedDescriptors = sortNegative(descriptorMap, 20);
+  const avoidedArtists = sortNegative(artistLong, 20);
 
   const coverage: MetadataCoverage = {
     totalCandidates: albums.length,
@@ -336,6 +510,11 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
         long: topArtistsLongTerm.slice(0, 30),
         recent: topArtistsRecent.slice(0, 20),
         genres: topGenres.slice(0, 20),
+        descriptors: topDescriptors.slice(0, 15),
+        avoidedGenres: avoidedGenres.slice(0, 10),
+        avoidedDescriptors: avoidedDescriptors.slice(0, 10),
+        avoidedArtists: avoidedArtists.slice(0, 10),
+        weights: learning.weights,
         likedCount,
         dislikedCount,
         savedCount,
@@ -354,14 +533,21 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
       topArtistsLongTerm,
       topArtistsRecent,
       topGenres,
+      topDescriptors,
+      avoidedGenres,
+      avoidedDescriptors,
+      avoidedArtists,
       likedCount,
       dislikedCount,
       savedCount,
-      coverage
+      coverage,
+      learning
     },
     artistScoreMap: artistLong,
     genreScoreMap: directGenreMap,
-    candidateStates
+    descriptorScoreMap: descriptorMap,
+    candidateStates,
+    learning
   };
 }
 
@@ -389,7 +575,7 @@ export function buildCorroborationQueue(store: Store, now = new Date(), limit = 
   const settings = store.settings();
   const today = todayInTimezone(settings.schedule.timezone, now);
   const nowMs = now.getTime();
-  const enabledSources = (['rym', 'aoty', 'pitchfork'] as SourceName[]).filter((s) => settings.sources[s]);
+  const enabledSources = (['rym', 'aoty', 'pitchfork'] as CoreSourceName[]).filter((s) => settings.sources[s]);
 
   const directUrlMap = new Map<string, { rymUrl?: string; aotyUrl?: string }>();
   const cacheRows = store.database
@@ -430,8 +616,8 @@ export function buildCorroborationQueue(store: Store, now = new Date(), limit = 
         ? [...rawMissing.filter((s) => s !== 'pitchfork'), ...rawMissing.filter((s) => s === 'pitchfork')]
         : rawMissing;
 
-    const match = scoreAlbumTaste(album, taste.artistScoreMap, taste.genreScoreMap);
-    const personalScore = match.artistAffinity + match.genreOverlap;
+    const match = scoreAlbumTaste(album, taste.artistScoreMap, taste.genreScoreMap, taste.descriptorScoreMap, taste.learning.weights);
+    const personalScore = match.artistAffinity + match.genreOverlap + match.descriptorAffinity - match.negativePenalty;
     const peakScore = Math.max(
       0,
       ...album.sources

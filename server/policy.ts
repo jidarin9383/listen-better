@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
-import type { Album, Decision, Observation, Settings, SourceName } from '../shared/types.js';
+import type { Album, CoreSourceName, Decision, Observation, Settings, SourceName } from '../shared/types.js';
+import { getSourceDefinition, getSourceLabel } from './sources/registry.js';
 export const SCRAPE_TTL_MS=6*3600000;
 export const CAPTURE_TTL_MS=7*86400000;
 export function isObservationFresh(o:Observation,now=Date.now()):boolean {
  const at=Date.parse(o.observedAt);
  if(!Number.isFinite(at))return false;
- return now-at<(o.collectionMethod==='browser-capture'?CAPTURE_TTL_MS:SCRAPE_TTL_MS);
+ return now-at<((o.collectionMethod==='browser-capture'||o.collectionMethod==='rss-feed')?CAPTURE_TTL_MS:SCRAPE_TTL_MS);
 }
 export const defaultSettings: Settings = {
   allowApproximateVotes: true,
@@ -39,7 +40,16 @@ export function effectiveVotes(s:Observation,allowApproximate?:boolean):number {
  }
  return 0;
 }
-const SOURCE_DISPLAY_LABELS: Record<SourceName, string> = { aoty: 'AOTY', rym: 'RYM', pitchfork: 'P4K' };
+const SOURCE_DISPLAY_LABELS: Record<string, string> = { aoty: 'AOTY', rym: 'RYM', pitchfork: 'P4K' };
+
+function isCoreSource(source: string): source is CoreSourceName {
+  return source === 'aoty' || source === 'rym' || source === 'pitchfork';
+}
+
+export function isSourceEnabled(settings: Settings, source: SourceName): boolean {
+  if (isCoreSource(source)) return Boolean(settings.sources[source]);
+  return Boolean(settings.extraSources?.[source]?.enabled);
+}
 
 export function decide(album:Album,settings:Settings,today:string):Decision {
  const result=(status:Decision['status'],reasons:string[],qualifyingSources:SourceName[]=[],negativeSources?:SourceName[]):Decision=>({
@@ -61,40 +71,65 @@ export function decide(album:Album,settings:Settings,today:string):Decision {
  const highLabels:string[]=[],lowLabels:string[]=[];
  const allowSingle=settings.allowSingleSourceAcclaim??true;
  for(const s of album.sources){
-  if(s.status!=='ok'||s.score===null||!settings.sources[s.source])continue;
-  const label=SOURCE_DISPLAY_LABELS[s.source];
-  if(s.source==='pitchfork'){
-   const t=settings.thresholds.pitchfork;
-   if(s.score>=t.score||(t.allowBnm&&s.bestNewMusic)){
-    passing.add(s.source);
-    highLabels.push(`${label} ${s.score}${s.bestNewMusic?' BNM':''}（≥${t.score}）`);
-   }
-   if(s.score<t.negative){
-    negative.add(s.source);
-    lowLabels.push(`${label} ${s.score}（<${t.negative}）`);
-   }
-   if((t.allowBnm&&Boolean(s.bestNewMusic))||(hasDate&&s.score>=Math.max(t.score,8.3))){
-    strongSingle.add(s.source);
-   }
-  }else{
-   const t=settings.thresholds[s.source];
-   const v=effectiveVotes(s,settings.allowApproximateVotes??true);
-   if(t.votes===0||v>=t.votes){
-    if(s.score>=t.score){
+  if(s.status!=='ok')continue;
+  if(isCoreSource(s.source)){
+   if(!settings.sources[s.source]||s.score===null)continue;
+   const label=SOURCE_DISPLAY_LABELS[s.source];
+   if(s.source==='pitchfork'){
+    const t=settings.thresholds.pitchfork;
+    if(s.score>=t.score||(t.allowBnm&&s.bestNewMusic)){
      passing.add(s.source);
-     highLabels.push(`${label} ${s.score}（≥${t.score}）`);
+     highLabels.push(`${label} ${s.score}${s.bestNewMusic?' BNM':''}（≥${t.score}）`);
     }
     if(s.score<t.negative){
      negative.add(s.source);
      lowLabels.push(`${label} ${s.score}（<${t.negative}）`);
     }
+    if((t.allowBnm&&Boolean(s.bestNewMusic))||(hasDate&&s.score>=Math.max(t.score,8.3))){
+     strongSingle.add(s.source);
+    }
+   }else{
+    const t=settings.thresholds[s.source];
+    const v=effectiveVotes(s,settings.allowApproximateVotes??true);
+    if(t.votes===0||v>=t.votes){
+     if(s.score>=t.score){
+      passing.add(s.source);
+      highLabels.push(`${label} ${s.score}（≥${t.score}）`);
+     }
+     if(s.score<t.negative){
+      negative.add(s.source);
+      lowLabels.push(`${label} ${s.score}（<${t.negative}）`);
+     }
+    }
+    if(
+     (hasDate||Boolean(s.collectionMethod))&&
+     ((s.source==='rym'&&s.score>=Math.max(t.score,3.7)&&v>=Math.max(t.votes,300))||
+      (s.source==='aoty'&&s.score>=Math.max(t.score,82)&&v>=Math.max(t.votes,250)))
+    ){
+     strongSingle.add(s.source);
+    }
    }
-   if(
-    (hasDate||Boolean(s.collectionMethod))&&
-    ((s.source==='rym'&&s.score>=Math.max(t.score,3.7)&&v>=Math.max(t.votes,300))||
-     (s.source==='aoty'&&s.score>=Math.max(t.score,82)&&v>=Math.max(t.votes,250)))
-   ){
-    strongSingle.add(s.source);
+  }else{
+   const extraCfg=settings.extraSources?.[s.source];
+   if(!extraCfg?.enabled)continue;
+   const def=getSourceDefinition(s.source);
+   const label=SOURCE_DISPLAY_LABELS[s.source]??getSourceLabel(s.source);
+   if(def?.role==='editorial'||s.editorialPick||s.score===null){
+    if(extraCfg.countTowardSelection){
+     passing.add(s.source);
+     highLabels.push(`${label} 编辑推荐`);
+    }
+   }else{
+    const minScore=extraCfg.scoreThreshold??def?.defaultThreshold?.score??8;
+    const negScore=extraCfg.negativeThreshold??def?.defaultThreshold?.negative??0;
+    if(s.score>=minScore){
+     passing.add(s.source);
+     highLabels.push(`${label} ${s.score}（≥${minScore}）`);
+    }
+    if(negScore>0&&s.score<negScore){
+     negative.add(s.source);
+     lowLabels.push(`${label} ${s.score}（<${negScore}）`);
+    }
    }
   }
  }

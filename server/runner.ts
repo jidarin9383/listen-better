@@ -7,7 +7,7 @@ import {
   saveLatestMonthlyDraft,
   type MonthlyCurationResult
 } from './ai/playlist.js';
-import { decide, isObservationFresh, todayInTimezone } from './policy.js';
+import { decide, isObservationFresh, isSourceEnabled, todayInTimezone } from './policy.js';
 import { planSync } from './planner.js';
 
 export interface RunnerStore {
@@ -131,6 +131,7 @@ export class Runner {
           this.log(run, 'AI 生成歌单简介失败，已自动回退为规则汇总简介', 'warning');
         }
       }
+      const prevPlaylistIds = new Set(preview.existingPlaylist?.albumIds ?? []);
       const playlist = await this.netease.sync(
         enrichedPreview,
         (p) => {
@@ -145,6 +146,16 @@ export class Runner {
       const admitted = new Set(playlist.albumIds);
       this.store.saveAlbums(sourceAlbums.map((a) => (admitted.has(a.id) ? { ...a, admittedMonth: a.admittedMonth ?? playlist.month } : a)));
       if (aiCuration) {
+        const newlyAdmittedIds = new Set(aiCuration.admitted.map((item) => item.albumId));
+        const retainedItems = preview.albums
+          .filter((a) => !newlyAdmittedIds.has(a.id) && (prevPlaylistIds.has(a.id) || a.admittedMonth === playlist.month))
+          .map((a) => ({
+            albumId: a.id,
+            artist: a.artist,
+            title: a.title,
+            decision: 'retained' as const,
+            reason: '本月歌单已保留收录'
+          }));
         saveLatestMonthlyDraft(this.store, {
           month: playlist.month,
           playlistName: playlist.name,
@@ -152,7 +163,7 @@ export class Runner {
           ...(aiCuration.provider ? { provider: aiCuration.provider } : {}),
           ...(aiCuration.model ? { model: aiCuration.model } : {}),
           description: playlist.description ?? enrichedPreview.description ?? '',
-          admitted: aiCuration.admitted,
+          admitted: [...retainedItems, ...aiCuration.admitted],
           held: aiCuration.held,
           generatedAt: stamp()
         });
@@ -192,7 +203,7 @@ export class Runner {
         const targetIds = saved.selection?.albumIds?.length ? new Set(saved.selection.albumIds) : null;
         const fresh = preview.albums.filter((a) => !a.admittedMonth && !preview.existingPlaylist?.albumIds.includes(a.id) && (!targetIds || targetIds.has(a.id)));
         for (const album of fresh) {
-          if (album.sources.some((o) => settings.sources[o.source] && o.status === 'ok' && !isObservationFresh(o))) {
+          if (album.sources.some((o) => isSourceEnabled(settings, o.source) && o.status === 'ok' && !isObservationFresh(o))) {
             throw new Error('来源评分已过期，请重新生成预览');
           }
           if (album.decision?.status !== 'selected' || !album.match?.tracks.length) {
@@ -229,7 +240,7 @@ export class Runner {
           albums = this.store.albums().map((a) => {
             const copy = structuredClone(a);
             for (const o of copy.sources) {
-              if (settings.sources[o.source] && o.status === 'ok' && !isObservationFresh(o)) {
+              if (isSourceEnabled(settings, o.source) && o.status === 'ok' && !isObservationFresh(o)) {
                 o.status = 'error';
                 o.notes = [o.notes, '评分记录已超过有效期，保留历史证据但需重新收录或采集后再参与筛选。'].filter(Boolean).join(' ');
               }

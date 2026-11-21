@@ -76,9 +76,8 @@ function formatHostSummary(url: string, timeoutMs: number): string {
   return `${hostLabel} · ${secs}s`;
 }
 
-function detectOllamaHostPreset(url: string): 'local' | 'remote' | 'custom' {
+function detectOllamaHostPreset(url: string): 'local' | 'custom' {
   const normalized = url.trim().replace(/\/+$/, '');
-  if (normalized === 'http://ollama-host.example:11434/v1') return 'remote';
   if (
     normalized === 'http://127.0.0.1:11434/v1' ||
     normalized === 'http://127.0.0.1:11434' ||
@@ -428,16 +427,6 @@ export function AiPanel({ request, onSaved }: Props) {
               </button>
               <button
                 type="button"
-                className={`seg-tab ${ollamaHostMode === 'remote' ? 'is-active' : ''}`}
-                onClick={() => {
-                  setCustomOllamaSelected(false);
-                  setSettings({ ...settings, baseUrl: 'http://ollama-host.example:11434/v1' });
-                }}
-              >
-                另一台设备（填写实际地址）
-              </button>
-              <button
-                type="button"
                 className={`seg-tab ${ollamaHostMode === 'custom' ? 'is-active' : ''}`}
                 onClick={() => {
                   setCustomOllamaSelected(true);
@@ -448,7 +437,7 @@ export function AiPanel({ request, onSaved }: Props) {
                   }, 20);
                 }}
               >
-                自定义
+                自定义 / 局域网 / Tailscale
               </button>
             </div>
           </div>
@@ -565,7 +554,7 @@ export function AiPanel({ request, onSaved }: Props) {
                   setCustomOllamaSelected(false);
                   setSettings({ ...settings, baseUrl: e.target.value });
                 }}
-                placeholder={draftMeta.defaultUrl}
+                placeholder={isOllama && ollamaHostMode === 'custom' ? 'http://<host>:11434/v1' : draftMeta.defaultUrl}
                 autoComplete="off"
                 spellCheck={false}
               />

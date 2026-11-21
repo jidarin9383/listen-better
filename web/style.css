@@ -2955,7 +2955,7 @@ details[open] > summary .ai-disclosure-chevron {
   .ai-host-preset-row .segmented-tabs {
     width: 100%;
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .ai-host-preset-row .seg-tab {
     padding: 8px 6px;
@@ -3508,4 +3508,122 @@ details[open] > summary .ai-disclosure-chevron {
   border-radius: var(--radius-xs);
   border: 1px solid var(--line-subtle);
   white-space: pre-line;
+}
+
+/* Phase 1: Feedback Learning UI */
+.match-reason-strip {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-canvas);
+  border: 1px solid var(--line-subtle);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.dislike-reason-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+}
+
+.reason-chip-btn {
+  border: 1px solid var(--warn-border);
+  background: var(--bg-surface);
+  color: var(--warn-ink);
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 500;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.reason-chip-btn.is-active {
+  background: var(--warn-ink);
+  color: #ffffff;
+  border-color: var(--warn-ink);
+}
+
+.listen-pill.is-negative-pill.is-active {
+  background: var(--danger-ink);
+  border-color: var(--danger-ink);
+  color: #ffffff;
+}
+
+.learning-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: var(--sp-3);
+}
+
+.learning-metric-box {
+  padding: 10px 12px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-xs);
+  display: grid;
+  gap: 4px;
+}
+
+.avoid-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 500;
+  background: var(--danger-bg);
+  color: var(--danger-ink);
+  border: 1px solid var(--danger-border);
+}
+
+.avoid-chip-remove {
+  border: none;
+  background: transparent;
+  padding: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: inherit;
+  border-radius: 50%;
+}
+
+.patrol-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.patrol-preset-card {
+  padding: 10px 12px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.albums-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: var(--sp-3);
+}
+
+.albums-filter-select {
+  min-width: 120px;
+  max-width: 190px;
+  font-size: var(--text-xs);
+  padding: 5px 8px;
 }

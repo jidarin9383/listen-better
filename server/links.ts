@@ -7,6 +7,7 @@ import {
   normalizeYoutubeMusicUrl,
   origins
 } from './sources/parsers.js';
+import { getSourceDefinition } from './sources/registry.js';
 
 export { normalizeSpotifyAlbumUrl, normalizeYoutubeMusicUrl };
 
@@ -41,19 +42,31 @@ function enqueueOdesli<T>(skipDelay: boolean, fn: () => Promise<T>): Promise<T> 
   return run;
 }
 
-const SOURCE_DETAIL_PATTERNS: Record<SourceName, RegExp> = {
-  rym: /^\/release\/(?:album|ep|comp|single|mixtape|unauth|video|djmix|additional)\/[^/]+\/[^/]+\/?$/,
-  aoty: /^\/album\/\d+[^/]*\.php$/,
-  pitchfork: /^\/reviews\/albums\/[^/]+\/?$/
-};
-
 /** Returns true only when the URL points to an actual release/review detail page (not search or chart index). */
 export function isCanonicalSourceDetailUrl(source: SourceName, url?: string | null): boolean {
   if (!url) return false;
   try {
     const parsed = new URL(url);
-    if (parsed.username || parsed.password || parsed.origin !== origins[source]) return false;
-    return SOURCE_DETAIL_PATTERNS[source].test(parsed.pathname);
+    if (parsed.username || parsed.password) return false;
+    const def = getSourceDefinition(source);
+    if (def?.transport === 'rss') {
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    }
+    const expectedOrigin = def?.origin ?? origins[source];
+    if (expectedOrigin) {
+      const expectedHost = new URL(expectedOrigin).hostname.toLowerCase();
+      const actualHost = parsed.hostname.toLowerCase();
+      const admMatch =
+        source === 'anydecentmusic' && (actualHost === 'anydecentmusic.com' || actualHost === 'www.anydecentmusic.com');
+      if (!admMatch && actualHost !== expectedHost) return false;
+    }
+    if (def?.detailPatterns?.length) {
+      return def.detailPatterns.some((p) => p.test(parsed.pathname));
+    }
+    if (source.startsWith('custom:')) {
+      return parsed.pathname.length > 1;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -66,7 +79,20 @@ export function buildSourceSearchUrl(source: SourceName, artist: string, title: 
     return `https://www.google.com/search?q=${encodeURIComponent(`site:rateyourmusic.com/release/album "${artist}" "${title}"`)}`;
   }
   if (source === 'aoty') return `${origins.aoty}/search/?q=${q}`;
-  return `${origins.pitchfork}/search/?q=${q}`;
+  if (source === 'pitchfork') return `${origins.pitchfork}/search/?q=${q}`;
+  if (source === 'sputnikmusic') return `${origins.sputnikmusic}/search_results.php?search_in=Bands&search_text=${q}`;
+  if (source === 'anydecentmusic') return `${origins.anydecentmusic}/search-results.aspx?find=${q}`;
+  if (source === 'douban') return `${origins.douban}/subject_search?search_text=${q}`;
+  const def = getSourceDefinition(source);
+  const host = def?.origin
+    ? new URL(def.origin).hostname
+    : source.startsWith('custom:')
+      ? source.slice('custom:'.length)
+      : '';
+  if (host) {
+    return `https://www.google.com/search?q=${encodeURIComponent(`site:${host} "${artist}" "${title}"`)}`;
+  }
+  return `https://www.google.com/search?q=${encodeURIComponent(`${artist} ${title}`)}`;
 }
 
 /**

@@ -10,6 +10,7 @@ import { autoCorroborateAlbums } from './personal/corroborate.js';
 import { enrichArtistGenres } from './personal/enrichment.js';
 import { listRecommendationSets } from './recommendations/ranker.js';
 import type { Runner } from './runner.js';
+import type { TelegramService } from './telegram/service.js';
 
 export interface AutomationDeps {
   store: Store;
@@ -17,6 +18,7 @@ export interface AutomationDeps {
   reviewQueue: ReviewQueue;
   runner: Runner;
   netease: NeteaseClient;
+  telegram?: TelegramService;
 }
 
 /**
@@ -156,6 +158,14 @@ export class AutomationCoordinator {
         }
       } catch {
         // Skip auto sync if NetEase CLI check fails or runner lock is busy.
+      }
+    }
+
+    if (!this.stopped && this.deps.telegram) {
+      try {
+        await this.deps.telegram.notifyAfterCapture();
+      } catch {
+        // Non-fatal
       }
     }
   }

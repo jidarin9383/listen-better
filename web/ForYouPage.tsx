@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, ChevronDown, ChevronUp, ExternalLink, RefreshCw, Sparkles } from 'lucide-react';
 import type { PersonalOverview } from '../shared/personal';
 import type { Album, ConnectionStatus, ListeningStatus, Playlist } from '../shared/types';
-import { AlbumCard } from './AlbumCard';
+import { AlbumCard, type StatusUpdateOptions } from './AlbumCard';
 
 export type NavPage = 'foryou' | 'albums' | 'playlists' | 'settings';
 export type SettingsTab = 'connect' | 'taste' | 'rules' | 'advanced';
@@ -16,7 +16,7 @@ interface Props {
   busy: string | null;
   request: <T>(path: string, body?: unknown, method?: string) => Promise<T>;
   onAlbumUpdated: (album: Album) => void;
-  onStatus: (album: Album, status: ListeningStatus) => void;
+  onStatus: (album: Album, status: ListeningStatus, opts?: StatusUpdateOptions) => void;
   onToggleExclude: (album: Album) => void;
   onPersonalUpdated: () => Promise<void>;
   go: (page: NavPage, tab?: SettingsTab) => void;
@@ -55,7 +55,8 @@ export function ForYouPage({
     }
   }, [personal, latestSet, activeSelected.length, request, onPersonalUpdated]);
 
-  const currentMonth = new Date().toISOString().slice(0, 7);
+  const now = new Date();
+  const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
   const activePlaylist = playlists.find((p) => p.month === currentMonth) ?? playlists[0] ?? null;
 
   const liveById = new Map(albums.map((a) => [a.id, a]));
@@ -81,7 +82,12 @@ export function ForYouPage({
     ? persona.preferredGenres.slice(0, 4)
     : profile?.topGenres.slice(0, 4).map((g) => g.name) ?? [];
   const topArtists = profile?.topArtistsLongTerm.slice(0, 4).map((a) => a.name) ?? [];
-  const hasTasteData = Boolean((profile && !profile.coldStart) || persona || topArtists.length > 0);
+  const avoidedPreview = [
+    ...(profile?.avoidedGenres ?? []).slice(0, 4).map((g) => g.name),
+    ...(profile?.avoidedDescriptors ?? []).slice(0, 3).map((d) => d.name)
+  ];
+  const learning = profile?.learning;
+  const hasTasteData = Boolean((profile && !profile.coldStart) || persona || topArtists.length > 0 || avoidedPreview.length > 0);
   const showOnboarding = !extensionPaired && selectedAlbums.length === 0;
 
   return (
@@ -241,7 +247,34 @@ export function ForYouPage({
                   </div>
                 </div>
               )}
+
+              {avoidedPreview.length > 0 && (
+                <div className="taste-strip-col">
+                  <span className="field-hint">避雷方向（来自负反馈）</span>
+                  <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
+                    {avoidedPreview.map((av) => (
+                      <span className="badge badge-watch" key={av}>
+                        {av}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
+
+            {learning && (
+              <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', paddingTop: '8px', borderTop: '1px solid var(--line-subtle)', fontSize: 'var(--text-xs)' }}>
+                <span className="field-hint">
+                  已学习 {learning.sampleCount} 条明确正负反馈
+                  {learning.activeAdaptiveWeights
+                    ? ` · 自适应调权生效中${learning.backtestHitRate !== null ? `（本地回测准确率 ${Math.round(learning.backtestHitRate * 100)}%）` : ''}`
+                    : ` · 满 5 条明确反馈后自动启用权重校准`}
+                </span>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => go('settings', 'taste')}>
+                  查看学习详情
+                </button>
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -277,6 +310,7 @@ export function ForYouPage({
                 key={album.id}
                 album={album}
                 slotType={slotType}
+                recommendationSetId={latestSet?.id}
                 reason={reason}
                 aiEnabled={personal?.aiEnabled}
                 busyKey={busy}

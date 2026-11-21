@@ -9,6 +9,28 @@ export type CommandRunner = (args: readonly string[])=>Promise<unknown>;
 interface ClientOptions { delayMs?:number; executable?:string; useDesktopAccount?:boolean; command?:CommandRunner }
 const object = (v:unknown):ObjectValue => v && typeof v==='object' && !Array.isArray(v) ? v as ObjectValue : {};
 const normalized = (v:string)=>v.normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+const COLLAB_SPLIT_RE = /\s*(?:&|\/|;|\bwith\b|\band\b|\bfeat\.?|\bft\.?)\s*/i;
+const EDITION_PAREN_RE =
+  /\s*[\(\[]\s*(?:deluxe|expanded|special|anniversary|collector['’]?s?|standard|bonus\s+tracks?|remaster(?:ed)?|explicit|clean|complete|digital|international|japan|uk|us|limited|target|tour)[^)\]]*[\)\]]\s*$/i;
+const EDITION_DASH_RE =
+  /\s+[-–—]\s+(?:deluxe|expanded|special|anniversary|remaster(?:ed)?|bonus\s+tracks?)(?:\s+(?:edition|version))?\s*$/i;
+
+function stripEditionSuffix(raw: string): string {
+  let prev = raw.trim();
+  while (true) {
+    const next = prev.replace(EDITION_PAREN_RE, '').replace(EDITION_DASH_RE, '').trim();
+    if (next === prev) return next;
+    prev = next;
+  }
+}
+
+function primaryArtistRaw(raw: string): string {
+  return raw.split(COLLAB_SPLIT_RE).map((p) => p.trim()).find(Boolean) ?? raw.trim();
+}
+
+function primaryArtistNorm(raw: string): string {
+  return normalized(primaryArtistRaw(raw));
+}
 const DAY_MS = 86_400_000;
 const CHINA_OFFSET_MS = 8 * 3_600_000;
 
@@ -93,7 +115,7 @@ export class NeteaseClient {
       return [{ id, originalId, name, day: chinaCatalogDay(publishTime) }];
     });
 
-    let matches;
+    let matches: { id: string; originalId: number; name: string; day: number }[] = [];
     if (album.releaseDate) {
       const sourceDay = Date.parse(`${album.releaseDate}T00:00:00Z`) / DAY_MS;
       const exact = candidates.filter((candidate) => candidate.day === sourceDay);
@@ -101,6 +123,71 @@ export class NeteaseClient {
     } else {
       const today = chinaCatalogDay(Date.now());
       matches = candidates.filter((candidate) => candidate.day <= today && candidate.day >= today - lookbackDays);
+    }
+    if (candidates.length === 0) {
+      // Conservative Stage 2: only when Stage 1 yielded zero exact-title/artist candidates.
+      const cleanTitleRaw = stripEditionSuffix(album.title);
+      const cleanTitle = normalized(cleanTitleRaw);
+      const cleanPrimaryRaw = primaryArtistRaw(album.artist);
+      const cleanPrimary = normalized(cleanPrimaryRaw);
+
+      let stage2Records = records;
+      const extractStage2 = (recs: unknown[]) =>
+        recs.map(object).flatMap((record) => {
+          const { id, originalId, name, artists, publishTime } = record;
+          if (
+            typeof id !== 'string' ||
+            typeof originalId !== 'number' ||
+            typeof name !== 'string' ||
+            normalized(stripEditionSuffix(name)) !== cleanTitle ||
+            !cleanTitle ||
+            !Array.isArray(artists) ||
+            typeof publishTime !== 'number' ||
+            !Number.isFinite(new Date(publishTime + CHINA_OFFSET_MS).getTime())
+          ) {
+            return [];
+          }
+          const artistMatched = artists.some((a) => {
+            const rawName = String(object(a).name ?? '');
+            const fullNorm = normalized(rawName);
+            if (fullNorm === artist) return true;
+            const recPrimary = primaryArtistNorm(rawName);
+            return (
+              cleanPrimary.length >= 3 &&
+              recPrimary.length >= 3 &&
+              recPrimary === cleanPrimary &&
+              (COLLAB_SPLIT_RE.test(album.artist) || COLLAB_SPLIT_RE.test(rawName))
+            );
+          });
+          if (!artistMatched) return [];
+          return [{ id, originalId, name, day: chinaCatalogDay(publishTime) }];
+        });
+
+      let stage2Candidates = extractStage2(stage2Records);
+      if (
+        stage2Candidates.length === 0 &&
+        (cleanTitle !== title || (cleanPrimary.length >= 3 && cleanPrimary !== artist))
+      ) {
+        const retryData = object(
+          await this.api(['search', 'album'], ['--keyword', `${cleanPrimaryRaw} ${cleanTitleRaw}`, '--limit', '20', '--offset', '0'])
+        );
+        stage2Records = Array.isArray(retryData.records) ? retryData.records : [];
+        stage2Candidates = extractStage2(stage2Records);
+      }
+
+      if (stage2Candidates.length > 0) {
+        if (album.releaseDate) {
+          const sourceDay = Date.parse(`${album.releaseDate}T00:00:00Z`) / DAY_MS;
+          const strictDated = stage2Candidates.filter((c) => Math.abs(c.day - sourceDay) <= 7);
+          if (strictDated.length === 1) matches = strictDated;
+          else matches = [];
+        } else {
+          const today = chinaCatalogDay(Date.now());
+          const withinLookback = stage2Candidates.filter((c) => c.day <= today && c.day >= today - lookbackDays);
+          if (withinLookback.length === 1) matches = withinLookback;
+          else matches = [];
+        }
+      }
     }
     if (matches.length !== 1) return null;
     const found = matches[0]!;

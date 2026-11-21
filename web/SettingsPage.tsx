@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
-import { ArrowDownToLine, Check, ChevronRight, Headphones, LoaderCircle, Plus, Radio, Sparkles, Upload } from 'lucide-react';
-import type { ImportBatchSummary, ImportSource, PersonalOverview } from '../shared/personal';
-import type { AiSettings, ConnectionStatus, Run, RunMode, Settings, SourceName } from '../shared/types';
+import { ArrowDownToLine, Check, ChevronRight, Headphones, LoaderCircle, Plus, Radio, RotateCcw, Sparkles, Upload, X } from 'lucide-react';
+import type { AvoidanceKind, ImportBatchSummary, ImportSource, PersonalOverview } from '../shared/personal';
+import type { AiSettings, ConnectionStatus, CoreSourceName, Run, RunMode, Settings } from '../shared/types';
 import { AiPanel } from './AiPanel';
 import { CapturePanel } from './CapturePanel';
 import { ExtensionPanel } from './ExtensionPanel';
+import { TelegramPanel } from './TelegramPanel';
+import { EXTRA_WEB_SOURCES, getWebSourceMeta, getWebSourceName } from './sourceMeta';
 import type { SettingsTab } from './ForYouPage';
 
 interface Props {
@@ -33,8 +35,8 @@ const SETTINGS_TABS: { id: SettingsTab; label: string }[] = [
   { id: 'advanced', label: 'AI 与高级' }
 ];
 
-const sourceNames: Record<SourceName, string> = { aoty: 'AOTY', rym: 'RYM', pitchfork: 'Pitchfork' };
-const sourceOrder: SourceName[] = ['aoty', 'rym', 'pitchfork'];
+const sourceNames: Record<CoreSourceName, string> = { aoty: 'AOTY', rym: 'RYM', pitchfork: 'Pitchfork' };
+const sourceOrder: CoreSourceName[] = ['aoty', 'rym', 'pitchfork'];
 
 const importSourceOptions: { id: ImportSource; label: string; hint: string; placeholder: string }[] = [
   {
@@ -442,6 +444,7 @@ export function SettingsPage({
           </section>
 
           <ExtensionPanel request={request} onChanged={onDataUpdated} />
+          <TelegramPanel request={request} />
         </div>
       )}
 
@@ -511,6 +514,136 @@ export function SettingsPage({
               </div>
             )}
           </section>
+
+          {profile?.learning && (
+            <section className="rules-section" aria-labelledby="taste-learning-title">
+              <div className="section-bar">
+                <div className="od-cluster" style={{ '--od-gap': '10px' } as React.CSSProperties}>
+                  <h2 id="taste-learning-title" className="cjk-heading" style={{ fontSize: 'var(--text-h2)' }}>
+                    推荐算法学习状态
+                  </h2>
+                  <span className={`badge ${profile.learning.activeAdaptiveWeights ? 'badge-pass' : 'badge-watch'}`}>
+                    {profile.learning.activeAdaptiveWeights
+                      ? '自适应权重生效中'
+                      : `先验权重（再积累 ${Math.max(0, 5 - profile.learning.sampleCount)} 条明确反馈开启）`}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={!!localBusy}
+                  onClick={() =>
+                    void runLocal('learning-reset', async () => {
+                      await request('/personal/learning/reset', {});
+                      await onPersonalUpdated();
+                      notify('已重置算法学习权重与避雷覆盖标记。');
+                    })
+                  }
+                >
+                  <RotateCcw size={13} />
+                  <span>重置学习权重</span>
+                </button>
+              </div>
+
+              <div className="learning-metrics-grid">
+                <div className="learning-metric-box">
+                  <span className="field-hint">明确样本（喜欢 / 不合口味）</span>
+                  <strong className="mono-num">
+                    {profile.learning.likedSamples} / {profile.learning.dislikedSamples}
+                    {profile.learning.skippedSamples > 0 ? ` · 跳过 ${profile.learning.skippedSamples}` : ''}
+                  </strong>
+                </div>
+                <div className="learning-metric-box">
+                  <span className="field-hint">本地排序回测准确率</span>
+                  <strong className="mono-num">
+                    {profile.learning.backtestHitRate !== null
+                      ? `${Math.round(profile.learning.backtestHitRate * 100)}%`
+                      : '待更多正负样本'}
+                  </strong>
+                </div>
+                <div className="learning-metric-box">
+                  <span className="field-hint">特征权重（艺人 / 流派 / 质感 / 避雷）</span>
+                  <strong className="mono-num">
+                    {profile.learning.weights.wArtist.toFixed(2)} / {profile.learning.weights.wGenre.toFixed(2)} /{' '}
+                    {profile.learning.weights.wDescriptor.toFixed(2)} / {profile.learning.weights.wNegativePenalty.toFixed(2)}
+                  </strong>
+                </div>
+                <div className="learning-metric-box">
+                  <span className="field-hint">探索位动态比例</span>
+                  <strong className="mono-num">{Math.round(profile.learning.weights.explorationRatio * 100)}%</strong>
+                </div>
+              </div>
+
+              {Object.keys(profile.learning.weights.sourceTrust).length > 0 && (
+                <div className="od-stack" style={{ '--od-gap': '6px', marginTop: 'var(--sp-4)' } as React.CSSProperties}>
+                  <span className="field-hint">各来源站个人契合度校准</span>
+                  <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
+                    {Object.entries(profile.learning.weights.sourceTrust).map(([src, trust]) => (
+                      <span className="clean-genre-chip mono-num" key={src}>
+                        {(sourceNames as Record<string, string>)[src] ?? src}: ×{trust.toFixed(2)}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(profile.topDescriptors?.length ?? 0) > 0 && (
+                <div className="od-stack" style={{ '--od-gap': '6px', marginTop: 'var(--sp-4)' } as React.CSSProperties}>
+                  <span className="field-hint">偏爱声音质感（Descriptors）</span>
+                  <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
+                    {profile.topDescriptors!.slice(0, 12).map((d) => (
+                      <span className="sonic-chip" key={d.key}>
+                        {d.name}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {((profile.avoidedGenres?.length ?? 0) > 0 ||
+                (profile.avoidedDescriptors?.length ?? 0) > 0 ||
+                (profile.avoidedArtists?.length ?? 0) > 0) && (
+                <div className="od-stack" style={{ '--od-gap': '8px', marginTop: 'var(--sp-4)', paddingTop: 'var(--sp-3)', borderTop: '1px solid var(--line-subtle)' } as React.CSSProperties}>
+                  <span className="field-hint">已习得的避雷方向（点击 × 可移除误判）</span>
+                  <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
+                    {(
+                      [
+                        ...(profile.avoidedGenres ?? []).map((x) => ({ kind: 'genre' as AvoidanceKind, prefix: '流派', ...x })),
+                        ...(profile.avoidedDescriptors ?? []).map((x) => ({ kind: 'descriptor' as AvoidanceKind, prefix: '质感', ...x })),
+                        ...(profile.avoidedArtists ?? []).map((x) => ({ kind: 'artist' as AvoidanceKind, prefix: '艺人', ...x }))
+                      ]
+                    ).map((item) => (
+                      <span className="avoid-chip" key={`${item.kind}:${item.key}`}>
+                        <span>
+                          {item.prefix} · {item.name}
+                        </span>
+                        <button
+                          type="button"
+                          className="avoid-chip-remove"
+                          aria-label={`移除避雷 ${item.name}`}
+                          disabled={!!localBusy}
+                          onClick={() =>
+                            void runLocal(`avoid-del-${item.kind}-${item.key}`, async () => {
+                              await request(
+                                `/personal/avoidances/${item.kind}/${encodeURIComponent(item.key)}`,
+                                undefined,
+                                'DELETE'
+                              );
+                              await onPersonalUpdated();
+                              notify(`已移除避雷标签「${item.name}」。`);
+                            })
+                          }
+                        >
+                          <X size={11} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
 
           {ambiguousArtists.length > 0 && (
             <section className="disambig-card" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
@@ -806,6 +939,94 @@ export function SettingsPage({
                   </div>
                 );
               })}
+            </div>
+
+            <div style={{ marginTop: 'var(--sp-5)', marginBottom: 'var(--sp-5)', paddingTop: 'var(--sp-4)', borderTop: '1px solid var(--line-subtle)' }}>
+              <h3 className="cjk-heading" style={{ fontSize: 'var(--text-base)', marginBottom: '6px' }}>
+                扩展来源与策展站点策略
+              </h3>
+              <p className="field-hint" style={{ marginBottom: 'var(--sp-3)' }}>
+                新增的评分站点与 RSS 编辑媒体的参与方式：编辑类媒体默认仅作为专辑发现与 AI 乐评背景依据，需显式开启才计入跨站入选票数。
+              </p>
+              <div className="rule-source-grid">
+                {[
+                  ...EXTRA_WEB_SOURCES.map((s) => s.id),
+                  ...Object.keys(rulesDraft.extraSources ?? {}).filter((id) => !getWebSourceMeta(id))
+                ].map((sourceId) => {
+                  const meta = getWebSourceMeta(sourceId);
+                  const cur = rulesDraft.extraSources?.[sourceId] ?? {
+                    enabled: false,
+                    ...(meta?.role === 'scored'
+                      ? { scoreThreshold: meta.defaultScore ?? 8, negativeThreshold: meta.defaultNegative ?? 0 }
+                      : { countTowardSelection: false })
+                  };
+                  const updateExtra = (patch: Partial<NonNullable<Settings['extraSources']>[string]>) =>
+                    setRulesDraft({
+                      ...rulesDraft,
+                      extraSources: {
+                        ...(rulesDraft.extraSources ?? {}),
+                        [sourceId]: { ...cur, ...patch }
+                      }
+                    });
+                  const isEditorial = meta?.role === 'editorial' || (!meta && cur.scoreThreshold === undefined);
+                  const maxScale = meta?.scale ?? 10;
+                  return (
+                    <div className="rule-source-box" key={sourceId}>
+                      <div className="od-row" style={{ justifyContent: 'space-between', gap: '8px' }}>
+                        <strong>{getWebSourceName(sourceId)}</strong>
+                        <label className="toggle-wrap">
+                          <input
+                            type="checkbox"
+                            className="toggle-input"
+                            checked={cur.enabled}
+                            onChange={(e) => updateExtra({ enabled: e.target.checked })}
+                          />
+                          <span>启用</span>
+                        </label>
+                      </div>
+
+                      {isEditorial ? (
+                        <label className="toggle-wrap" style={{ marginTop: '8px' }}>
+                          <input
+                            type="checkbox"
+                            className="toggle-input"
+                            checked={Boolean(cur.countTowardSelection)}
+                            onChange={(e) => updateExtra({ countTowardSelection: e.target.checked })}
+                          />
+                          <span style={{ fontSize: 'var(--text-xs)' }}>计入跨站入选票数</span>
+                        </label>
+                      ) : (
+                        <>
+                          <label className="form-field">
+                            <span className="field-label">入选分数 ≥（满分 {maxScale}）</span>
+                            <input
+                              type="number"
+                              className="input-control mono-num"
+                              min={0}
+                              max={maxScale}
+                              step={maxScale === 100 ? 1 : 0.1}
+                              value={cur.scoreThreshold ?? meta?.defaultScore ?? 8}
+                              onChange={(e) => updateExtra({ scoreThreshold: Number(e.target.value) })}
+                            />
+                          </label>
+                          <label className="form-field">
+                            <span className="field-label">分歧警告线 &lt;（0 关闭）</span>
+                            <input
+                              type="number"
+                              className="input-control mono-num"
+                              min={0}
+                              max={maxScale}
+                              step={maxScale === 100 ? 1 : 0.1}
+                              value={cur.negativeThreshold ?? meta?.defaultNegative ?? 0}
+                              onChange={(e) => updateExtra({ negativeThreshold: Number(e.target.value) })}
+                            />
+                          </label>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="od-grid" style={{ '--od-cols': 2, '--od-gap': '16px', marginBottom: 'var(--sp-4)' } as React.CSSProperties}>

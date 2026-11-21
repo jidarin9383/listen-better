@@ -1,22 +1,26 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { RecommendationItem, RecommendationSet, TastePersona } from '../../shared/personal.js';
-import type { Album, SourceName } from '../../shared/types.js';
+import type { Album } from '../../shared/types.js';
 import type { Store } from '../store.js';
-import { decide, isObservationFresh, todayInTimezone } from '../policy.js';
 import { normalizeIdentity } from '../sources/parsers.js';
-import { computeTasteData, scoreAlbumTaste, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
-import { generateRecommendations } from '../recommendations/ranker.js';
+import { computeTasteData, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
+import {
+  formatQualifyingSources,
+  generateRecommendations,
+  recordRecommendationImpressions,
+  resolveSlotDistribution,
+  scoreEligibleCandidates,
+  type ScoredCandidate
+} from '../recommendations/ranker.js';
 import { getAiApiKey, getAiSettings, type LlmClient } from './client.js';
 import { readAiReviewsMap } from './reviews.js';
-
-const sourceLabels: Record<SourceName, string> = { aoty: 'AOTY', rym: 'RYM', pitchfork: 'Pitchfork' };
 
 const personaResponseSchema = z.object({
   summary: z.string().trim().min(10).max(500),
   sonicSignatures: z.array(z.string().trim().min(1).max(60)).min(1).max(8),
   preferredGenres: z.array(z.string().trim().min(1).max(60)).min(1).max(10),
-  avoidances: z.array(z.string().trim().min(1).max(60)).max(6),
+  avoidances: z.array(z.string().trim().min(1).max(60)).max(8),
   explorationAngles: z.array(z.string().trim().min(1).max(80)).min(1).max(6)
 });
 
@@ -31,16 +35,6 @@ const curatorResponseSchema = z.object({
     })
   )
 });
-
-function formatQualifyingSources(album: Album, sources: SourceName[]): string {
-  return sources
-    .map((name) => {
-      const o = album.sources.find((s) => s.source === name && s.status === 'ok');
-      if (!o || o.score === null) return sourceLabels[name];
-      return `${sourceLabels[name]} ${o.score}${o.bestNewMusic ? ' BNM' : ''}`;
-    })
-    .join(' · ');
-}
 
 export function readLatestPersona(store: Store, profileRevision?: string): TastePersona | null {
   if (profileRevision) {
@@ -66,6 +60,15 @@ export function readLatestPersona(store: Store, profileRevision?: string): Taste
   }
 }
 
+function collectDescriptors(album: Album): string[] {
+  return [
+    ...new Set([
+      ...(album.descriptors ?? []),
+      ...(album.sources ?? []).flatMap((s) => s.descriptors ?? [])
+    ])
+  ].slice(0, 10);
+}
+
 export async function getOrCreateTastePersona(
   store: Store,
   taste: ComputedTasteData,
@@ -84,13 +87,20 @@ export async function getOrCreateTastePersona(
 
   const settings = getAiSettings(store);
   const albums = store.albums();
+  const reviewsMap = readAiReviewsMap(store);
+
   const likedAlbums = albums.filter((a) => {
     const st = taste.candidateStates.get(a.id);
     return st?.reaction === 'liked' || a.listeningStatus === 'liked';
   });
   const dislikedOrSkipped = albums.filter((a) => {
     const st = taste.candidateStates.get(a.id);
-    return st?.reaction === 'disliked' || st?.queueState === 'skipped' || a.listeningStatus === 'disliked' || a.listeningStatus === 'skipped';
+    return (
+      st?.reaction === 'disliked' ||
+      st?.queueState === 'skipped' ||
+      a.listeningStatus === 'disliked' ||
+      a.listeningStatus === 'skipped'
+    );
   });
 
   const evidence = {
@@ -105,17 +115,37 @@ export async function getOrCreateTastePersona(
       recentListenCount: a.recentListenCount
     })),
     topGenres: taste.profile.topGenres.slice(0, 20).map((g) => ({ name: g.name, score: g.score })),
-    likedAlbums: likedAlbums.slice(0, 12).map((a) => ({ artist: a.artist, title: a.title, genres: a.genres })),
-    dislikedOrSkippedAlbums: dislikedOrSkipped.slice(0, 12).map((a) => ({ artist: a.artist, title: a.title, genres: a.genres }))
+    topDescriptors: (taste.profile.topDescriptors ?? []).slice(0, 15).map((d) => ({ name: d.name, score: d.score })),
+    avoidedGenres: (taste.profile.avoidedGenres ?? []).slice(0, 12).map((g) => ({ name: g.name, penalty: Math.abs(g.score) })),
+    avoidedDescriptors: (taste.profile.avoidedDescriptors ?? []).slice(0, 12).map((d) => ({ name: d.name, penalty: Math.abs(d.score) })),
+    avoidedArtists: (taste.profile.avoidedArtists ?? []).slice(0, 10).map((a) => ({ name: a.name, penalty: Math.abs(a.score) })),
+    sourceTrust: taste.learning.weights.sourceTrust,
+    likedAlbums: likedAlbums.slice(0, 12).map((a) => ({
+      artist: a.artist,
+      title: a.title,
+      genres: a.genres,
+      descriptors: collectDescriptors(a),
+      shortReview: reviewsMap.get(a.id)?.shortReview ?? null
+    })),
+    dislikedOrSkippedAlbums: dislikedOrSkipped.slice(0, 12).map((a) => {
+      const st = taste.candidateStates.get(a.id);
+      return {
+        artist: a.artist,
+        title: a.title,
+        genres: a.genres,
+        descriptors: collectDescriptors(a),
+        reasonTags: st?.reasonTags ?? []
+      };
+    })
   };
 
   const system = [
     '你是一位深谙全球独立音乐、流派谱系与制作美学的私人音乐品味顾问。',
-    '请根据用户的历史收听艺人、收藏和站内反馈，结合你自身的音乐百科知识（即使部分艺人未自带流派标签，也可依据你对该艺人的真实风格认知进行归纳），提炼出用户的听觉审美画像，输出严格 JSON：',
-    '- summary: 60–140 字中文画像总结，描述核心听觉偏爱、声音质感偏好与涉猎宽度。',
+    '请根据用户的历史收听艺人、收藏和站内正负反馈（含不合口味原因与避雷流派/声音描述词），结合你自身的音乐百科知识，提炼出用户的听觉审美画像，输出严格 JSON：',
+    '- summary: 60–140 字中文画像总结，描述核心听觉偏爱、声音质感偏好、排斥雷区与涉猎宽度。',
     '- sonicSignatures: 3–6 个核心声音/氛围特征词（中文或英文标准术语，如「合成器氛围」「细腻器乐编曲」「低保真吉他」）。',
     '- preferredGenres: 3–8 个核心偏爱流派标签。',
-    '- avoidances: 0–4 个大概率会排斥或不建议强塞入偏好位的方向（如极端噪音金属、硬核工业等，仅在证据不支持时谨慎指出）。',
+    '- avoidances: 0–6 个明确排斥或不建议强塞入偏好位的方向（优先体现用户真实负面反馈出的流派/声音特征）。',
     '- explorationAngles: 2–4 个有审美延展价值、适合推荐到「探索位」的新鲜方向。'
   ].join('\n');
 
@@ -152,9 +182,33 @@ export async function getOrCreateTastePersona(
   return persona;
 }
 
+function selectAiCandidateWindow(eligible: ScoredCandidate[]): ScoredCandidate[] {
+  const byPref = [...eligible].sort(
+    (a, b) =>
+      b.preferenceScore - a.preferenceScore ||
+      b.qualifyingSources.length - a.qualifyingSources.length ||
+      b.referenceBoost - a.referenceBoost ||
+      a.album.id.localeCompare(b.album.id)
+  );
+  if (byPref.length <= 35) return byPref;
+
+  const topPref = byPref.filter((c) => c.negativePenalty < 25).slice(0, 25);
+  const pickedIds = new Set(topPref.map((c) => c.album.id));
+  const explorePool = byPref
+    .filter((c) => !pickedIds.has(c.album.id) && c.negativePenalty < 35)
+    .sort((a, b) => {
+      const scoreA = b.qualifyingSources.length * 6 + b.referenceBoost - b.negativePenalty - b.exposurePenalty;
+      const scoreB = a.qualifyingSources.length * 6 + a.referenceBoost - a.negativePenalty - a.exposurePenalty;
+      return scoreA - scoreB;
+    })
+    .slice(0, 10);
+
+  return [...topPref, ...explorePool];
+}
+
 /**
- * Generates personalized 7+3 recommendations using the configured Ollama / OpenAI-compatible Curator Agent
- * when enabled and past cold start, falling back transparently to the heuristic ranker on error or cold start.
+ * Generates personalized recommendations using the configured Ollama / Gemini / OpenAI-compatible Curator Agent
+ * when enabled and past cold start, falling back transparently to the adaptive heuristic ranker on error or cold start.
  */
 export async function generateRecommendationsSmart(
   store: Store,
@@ -170,57 +224,8 @@ export async function generateRecommendationsSmart(
     return { ...fallback, engine: 'heuristic' };
   }
 
-  const nowMs = now.getTime();
-  const prefLimit = Math.max(1, Math.min(20, options.preferenceSlots ?? 7));
-  const exploreLimit = Math.max(0, Math.min(10, options.explorationSlots ?? 3));
-  const settings = store.settings();
-  const today = todayInTimezone(settings.schedule.timezone, now);
-  const albums = store.albums();
-  const reviewsMap = readAiReviewsMap(store);
-
-  interface EligibleCandidate {
-    album: Album;
-    qualifyingSources: SourceName[];
-    artistAffinity: number;
-    genreOverlap: number;
-    referenceBoost: number;
-    matchedArtists: string[];
-    matchedGenres: string[];
-  }
-
-  const eligible: EligibleCandidate[] = [];
-  for (const album of albums) {
-    if (album.excluded) continue;
-    const decision = decide(album, settings, today);
-    if (decision.status !== 'selected') continue;
-    const freshOk = album.sources.some((s) => settings.sources[s.source] && s.status === 'ok' && isObservationFresh(s, nowMs));
-    if (!freshOk) continue;
-
-    const state =
-      taste.candidateStates.get(album.id) ??
-      taste.candidateStates.get(`${normalizeIdentity(album.artist)}:${normalizeIdentity(album.title)}`);
-    if (state) {
-      if (state.reaction === 'liked' || state.reaction === 'disliked') continue;
-      if (state.queueState === 'listened' || state.queueState === 'skipped') continue;
-    } else if (album.listeningStatus && ['liked', 'listened', 'skipped', 'disliked'].includes(album.listeningStatus)) {
-      continue;
-    }
-
-    const match = scoreAlbumTaste(album, taste.artistScoreMap, taste.genreScoreMap);
-    const isSaved = state ? state.queueState === 'saved' : album.listeningStatus === 'saved';
-    const hasBnm = album.sources.some((s) => s.status === 'ok' && s.bestNewMusic);
-    const referenceBoost = Math.min(15, (isSaved ? 8 : 0) + (hasBnm ? 4 : 0) + (decision.qualifyingSources.length >= 3 ? 3 : 0));
-
-    eligible.push({
-      album,
-      qualifyingSources: decision.qualifyingSources,
-      artistAffinity: match.artistAffinity,
-      genreOverlap: match.genreOverlap,
-      referenceBoost,
-      matchedArtists: match.matchedArtists.slice(0, 3),
-      matchedGenres: match.matchedGenres.slice(0, 4)
-    });
-  }
+  const { prefLimit, exploreLimit } = resolveSlotDistribution(taste.learning, options);
+  const eligible = scoreEligibleCandidates(store, taste, now);
 
   if (!eligible.length) {
     const emptySet = generateRecommendations(store, options);
@@ -229,12 +234,13 @@ export async function generateRecommendationsSmart(
 
   try {
     const persona = await getOrCreateTastePersona(store, taste, client);
-    const candidatePackets = eligible.slice(0, 30).map((c) => {
+    const reviewsMap = readAiReviewsMap(store);
+    const candidateWindow = selectAiCandidateWindow(eligible);
+
+    const candidatePackets = candidateWindow.map((c) => {
       const review = reviewsMap.get(c.album.id);
-      const descriptors = [
-        ...new Set([...(c.album.descriptors ?? []), ...c.album.sources.flatMap((s) => s.descriptors ?? [])])
-      ].slice(0, 10);
-      const p4kSummary = c.album.sources.find((s) => s.source === 'pitchfork')?.editorialSummary;
+      const descriptors = collectDescriptors(c.album);
+      const editorialSummary = c.album.sources.find((s) => s.editorialSummary)?.editorialSummary;
       return {
         albumId: c.album.id,
         artist: c.album.artist,
@@ -242,20 +248,26 @@ export async function generateRecommendationsSmart(
         genres: c.album.genres,
         descriptors,
         scores: formatQualifyingSources(c.album, c.qualifyingSources),
+        adaptiveScore: c.preferenceScore,
+        negativePenalty: c.negativePenalty,
+        exposurePenalty: c.exposurePenalty,
         matchedArtists: c.matchedArtists,
         matchedGenres: c.matchedGenres,
-        summary: review?.shortReview || p4kSummary || null
+        matchedDescriptors: c.matchedDescriptors,
+        penalizedFeatures: c.penalizedFeatures,
+        summary: review?.shortReview || editorialSummary || null
       };
     });
 
     const system = [
-      '你是一位私人唱片策展 Agent，任务是从「已通过公开口碑门槛的候选专辑池」中，结合用户的听觉审美画像（TastePersona）挑选最值得听的本周推荐。',
+      '你是一位私人唱片策展 Agent，任务是从「已通过公开口碑门槛的候选专辑池」中，结合用户的听觉审美画像（TastePersona）与算法反馈信号挑选最值得听的本周推荐。',
       `请最多选出 ${prefLimit} 张 preference（审美高度契合）和最多 ${exploreLimit} 张 exploration（跨出舒适区但质感可共鸣的探索发现）。`,
       '核心原则：',
-      '1. 宁缺毋滥：若候选专辑流派/听感与用户画像明显背道而驰（例如画像偏向梦幻流行/民谣，而候选为极端噪音/Sludge Metal），请标记为 hold，绝不硬塞进 preference！',
-      '2. 只能使用候选列表中真实存在的 albumId，严禁编造专辑。',
-      '3. 同一主艺人最多出现一次。',
-      '4. 输出严格 JSON：{ "items": [ { "albumId": "...", "slotType": "preference" | "exploration" | "hold", "matchIndex": 0-100整数, "confidence": "high" | "medium" | "low", "reasons": ["结合用户过往具体艺人或审美画像解释为什么适合听这张"] } ] }。'
+      '1. 宁缺毋滥与严格避雷：若候选专辑流派/听感与用户画像或 avoidedGenres/avoidedDescriptors 明显背道而驰，或 negativePenalty >= 20，请标记为 hold，绝不硬塞进 preference！',
+      '2. 结合自适应分（adaptiveScore）与曝光衰减（exposurePenalty）：优先挑选未重复曝光且高匹配的新候选。',
+      '3. 只能使用候选列表中真实存在的 albumId，严禁编造专辑。',
+      '4. 同一主艺人最多出现一次。',
+      '5. 输出严格 JSON：{ "items": [ { "albumId": "...", "slotType": "preference" | "exploration" | "hold", "matchIndex": 0-100整数, "confidence": "high" | "medium" | "low", "reasons": ["结合用户过往具体艺人、审美画像或声音质感解释为什么适合听这张"] } ] }。'
     ].join('\n');
 
     const aiDecision = await client.completeJson({
@@ -264,6 +276,8 @@ export async function generateRecommendationsSmart(
       system,
       user: JSON.stringify({
         persona,
+        avoidedGenres: (taste.profile.avoidedGenres ?? []).map((g) => g.name),
+        avoidedDescriptors: (taste.profile.avoidedDescriptors ?? []).map((d) => d.name),
         limits: { preferenceSlots: prefLimit, explorationSlots: exploreLimit },
         candidates: candidatePackets
       }),
@@ -281,6 +295,10 @@ export async function generateRecommendationsSmart(
       if (dec.slotType === 'hold') continue;
       const cand = byId.get(dec.albumId);
       if (!cand) continue;
+      // Hard post-LLM guardrail: never force heavily penalized albums into preference slots.
+      if (dec.slotType === 'preference' && cand.negativePenalty >= 25) continue;
+      if (cand.negativePenalty >= 35) continue;
+
       const pk = primaryArtistKey(cand.album);
       if (usedIds.has(cand.album.id) || usedArtists.has(pk)) continue;
       if (dec.slotType === 'preference' && prefItems.length >= prefLimit) continue;
@@ -289,7 +307,6 @@ export async function generateRecommendationsSmart(
       usedIds.add(cand.album.id);
       usedArtists.add(pk);
 
-      const reasons = [...dec.reasons];
       const item: RecommendationItem = {
         rank: 0,
         album: cand.album,
@@ -297,15 +314,21 @@ export async function generateRecommendationsSmart(
         matchIndex: Math.round(dec.matchIndex),
         confidence: dec.confidence,
         qualifyingSources: cand.qualifyingSources,
-        reasons,
+        reasons: [...dec.reasons],
         breakdown: {
           artistAffinity: cand.artistAffinity,
           genreOverlap: cand.genreOverlap,
+          descriptorAffinity: cand.descriptorAffinity,
           referenceBoost: cand.referenceBoost,
           explorationBonus: dec.slotType === 'exploration' ? Math.max(0, Math.round(dec.matchIndex * 0.25)) : 0,
+          negativePenalty: cand.negativePenalty,
+          exposurePenalty: cand.exposurePenalty,
+          sourceTrustMultiplier: cand.sourceTrustMultiplier,
           totalScore: Math.round(dec.matchIndex),
           matchedArtists: cand.matchedArtists,
-          matchedGenres: cand.matchedGenres
+          matchedGenres: cand.matchedGenres,
+          matchedDescriptors: cand.matchedDescriptors,
+          penalizedFeatures: cand.penalizedFeatures
         }
       };
       if (dec.slotType === 'preference') prefItems.push(item);
@@ -334,6 +357,7 @@ export async function generateRecommendationsSmart(
     store.database
       .prepare('INSERT INTO recommendation_sets(id, created_at, profile_revision, payload_json) VALUES (?, ?, ?, ?)')
       .run(set.id, set.createdAt, set.profileRevision, JSON.stringify(set));
+    recordRecommendationImpressions(store, set);
 
     return set;
   } catch (err) {

@@ -60,3 +60,41 @@ it('requires a unique recent edition for an undated release and honors a configu
     vi.useRealTimers();
   }
 });
+
+it('uses conservative Stage 2 matching for deluxe editions and collab artists when Stage 1 yields 0', async () => {
+  const deluxeRecord = {
+    id: 'deluxe-1',
+    originalId: 88,
+    name: 'Sunlight (Deluxe Edition)',
+    artists: [{ name: 'Nia Archives' }],
+    publishTime: Date.parse('2026-11-04T00:00:00Z')
+  };
+  const { client: deluxeClient } = catalogClient([deluxeRecord]);
+  const deluxeAlbum = { title: 'Sunlight', artist: 'Nia Archives', releaseDate: '2026-11-01' } as Album;
+  expect(await deluxeClient.match(deluxeAlbum)).toMatchObject({ id: 'deluxe-1', releaseDate: '2026-11-04' });
+
+  const collabRecord = {
+    id: 'collab-1',
+    originalId: 99,
+    name: 'Dualism',
+    artists: [{ name: 'Floating Points' }],
+    publishTime: Date.parse('2026-11-01T00:00:00Z')
+  };
+  const { client: collabClient } = catalogClient([collabRecord]);
+  const collabAlbum = { title: 'Dualism', artist: 'Floating Points & Pharoah Sanders', releaseDate: '2026-11-01' } as Album;
+  expect(await collabClient.match(collabAlbum)).toMatchObject({ id: 'collab-1' });
+
+  // Ambiguous Stage 2 matches (standard + deluxe both present inside 7 days) must reject
+  const command = vi.fn().mockResolvedValueOnce({
+    code: 200,
+    data: {
+      records: [
+        { ...deluxeRecord, id: 'd1', name: 'Sunlight (Deluxe)' },
+        { ...deluxeRecord, id: 'd2', name: 'Sunlight [Expanded Edition]' }
+      ]
+    }
+  });
+  const ambClient = new NeteaseClient('/tmp/unused', { command });
+  expect(await ambClient.match(deluxeAlbum)).toBeNull();
+  expect(command).toHaveBeenCalledTimes(1);
+});

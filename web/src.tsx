@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   AlertTriangle,
@@ -35,9 +35,10 @@ import type {
   SourceStatus
 } from '../shared/types';
 import './style.css';
-import { AlbumCard } from './AlbumCard';
+import { AlbumCard, type StatusUpdateOptions } from './AlbumCard';
 import { ForYouPage, type NavPage, type SettingsTab } from './ForYouPage';
 import { SettingsPage } from './SettingsPage';
+import { getWebSourceLabel } from './sourceMeta';
 
 const editionPalettes = [
   'linear-gradient(150deg, #181A20 0%, #2C1917 65%, #8F2515 100%)',
@@ -45,7 +46,8 @@ const editionPalettes = [
   'linear-gradient(150deg, #161816 0%, #1F2E26 70%, #2B4738 100%)'
 ];
 
-const sourceShort: Record<SourceName, string> = { aoty: 'AOTY', rym: 'RYM', pitchfork: 'Pitchfork' };
+const sourceShort: Record<string, string> = { aoty: 'AOTY', rym: 'RYM', pitchfork: 'Pitchfork' };
+const sourceDisplayLabel = (s: string) => sourceShort[s] ?? getWebSourceLabel(s);
 const activeRun = (run: Run) => ['queued', 'running'].includes(run.status);
 const formatDate = (value?: string | null) =>
   value ? new Date(value).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
@@ -150,6 +152,7 @@ function App() {
     setPersonal(p);
   }, []);
 
+  const lastLoadAtRef = useRef(0);
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -165,6 +168,7 @@ function App() {
         api<{ settings: AiSettings }>('/ai'),
         api<{ draft: MonthlyAiDraft | null }>('/playlists/draft')
       ]);
+      lastLoadAtRef.current = Date.now();
       setAlbums(a);
       setSettings(s);
       setRuns(r);
@@ -195,11 +199,26 @@ function App() {
   useEffect(() => {
     if (!session?.authenticated) return;
     void load();
-    const timer = window.setInterval(() => void load(), 15000);
-    return () => window.clearInterval(timer);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastLoadAtRef.current >= 15000) {
+        void load();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [session?.authenticated, load]);
 
   const running = runs.find(activeRun);
+  useEffect(() => {
+    if (!session?.authenticated) return;
+    const pollMs = running ? 15000 : 30000;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void load();
+      }
+    }, pollMs);
+    return () => window.clearInterval(timer);
+  }, [session?.authenticated, Boolean(running), load]);
   useEffect(() => {
     if (!running) return;
     const timer = window.setInterval(async () => {
@@ -241,9 +260,15 @@ function App() {
     }
   };
 
-  const handleStatus = (album: Album, listeningStatus: ListeningStatus) => {
+  const handleStatus = (album: Album, listeningStatus: ListeningStatus, opts?: StatusUpdateOptions) => {
     void runAction(`status-${album.id}`, async () => {
-      const updated = await api<Album>(`/albums/${encodeURIComponent(album.id)}/status`, { listeningStatus });
+      const updated = await api<Album>(`/albums/${encodeURIComponent(album.id)}/status`, {
+        listeningStatus,
+        ...(opts?.reaction ? { reaction: opts.reaction } : {}),
+        ...(opts?.reasonTags ? { reasonTags: opts.reasonTags } : {}),
+        ...(opts?.recommendationSetId ? { recommendationSetId: opts.recommendationSetId } : {}),
+        ...(opts?.slotType ? { slotType: opts.slotType } : {})
+      });
       updateAlbumInState(updated);
       void loadPersonal();
     });
@@ -453,7 +478,7 @@ function App() {
               <AlertTriangle size={16} style={{ flexShrink: 0 }} />
               <span style={{ flex: '1 1 auto' }}>
                 {(blockedChallenges.length > 0 ? blockedChallenges : blockedSources)
-                  .map((s) => `${sourceShort[s.source]} 需要完成一次验证`)
+                  .map((s) => `${sourceDisplayLabel(s.source)} 需要完成一次验证`)
                   .join(' · ')}
               </span>
               {blockedChallenges[0]?.url ? (
@@ -720,15 +745,49 @@ function AlbumsPage({
   busy: string | null;
   request: <T>(path: string, body?: unknown, method?: string) => Promise<T>;
   onAlbumUpdated: (a: Album) => void;
-  onStatus: (a: Album, s: ListeningStatus) => void;
+  onStatus: (a: Album, s: ListeningStatus, opts?: StatusUpdateOptions) => void;
   onToggleExclude: (a: Album) => void;
 }) {
   const [filter, setFilter] = useState<'selected' | 'saved_liked' | 'disagreement' | 'hidden'>('selected');
+  const [sourceFilter, setSourceFilter] = useState('all');
+  const [genreFilter, setGenreFilter] = useState('all');
+  const [sortBy, setSortBy] = useState<'releaseDate' | 'topScore' | 'sourceCount'>('releaseDate');
   const [query, setQuery] = useState('');
+
+  const availableSources = useMemo(() => {
+    const coreRank: Record<string, number> = { aoty: 0, rym: 1, pitchfork: 2 };
+    const seen = new Set<string>();
+    for (const a of albums) {
+      for (const s of a.sources) {
+        if (s.status === 'ok') seen.add(s.source);
+      }
+    }
+    return [...seen].sort((a, b) => (coreRank[a] ?? 9) - (coreRank[b] ?? 9) || a.localeCompare(b));
+  }, [albums]);
+
+  const availableGenres = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const a of albums) {
+      for (const g of a.genres) {
+        counts.set(g, (counts.get(g) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 30)
+      .map(([g]) => g);
+  }, [albums]);
 
   const isHidden = (a: Album) => a.excluded || a.listeningStatus === 'disliked' || a.listeningStatus === 'skipped';
 
-  const visible = albums.filter((a) => {
+  const normalizedMaxScore = (a: Album): number => {
+    const scores = a.sources
+      .filter((s) => s.status === 'ok' && s.score !== null && s.scale > 0)
+      .map((s) => (s.score! / s.scale) * 100);
+    return scores.length ? Math.max(...scores) : 0;
+  };
+
+  const filtered = albums.filter((a) => {
     const q = query.trim().toLowerCase();
     if (
       q &&
@@ -738,6 +797,12 @@ function AlbumsPage({
     ) {
       return false;
     }
+    if (sourceFilter !== 'all' && !a.sources.some((s) => s.source === sourceFilter && s.status === 'ok')) {
+      return false;
+    }
+    if (genreFilter !== 'all' && !a.genres.includes(genreFilter)) {
+      return false;
+    }
     if (filter === 'hidden') return isHidden(a);
     if (isHidden(a)) return false;
     if (filter === 'saved_liked') return a.listeningStatus === 'saved' || a.listeningStatus === 'liked';
@@ -745,12 +810,31 @@ function AlbumsPage({
     return a.decision?.status === 'selected';
   });
 
+  const visible = useMemo(() => {
+    return [...filtered].sort((a, b) => {
+      if (sortBy === 'topScore') {
+        const diff = normalizedMaxScore(b) - normalizedMaxScore(a);
+        if (diff !== 0) return diff;
+      } else if (sortBy === 'sourceCount') {
+        const cntA = a.sources.filter((s) => s.status === 'ok').length;
+        const cntB = b.sources.filter((s) => s.status === 'ok').length;
+        if (cntB !== cntA) return cntB - cntA;
+      }
+      const dateA = a.releaseDate || '';
+      const dateB = b.releaseDate || '';
+      if (dateA !== dateB) return dateB.localeCompare(dateA);
+      return `${a.artist} ${a.title}`.localeCompare(`${b.artist} ${b.title}`);
+    });
+  }, [filtered, sortBy]);
+
   const tabs = [
     ['selected', '入选新专'],
     ['saved_liked', '想听与喜欢'],
     ['disagreement', '评分分歧'],
     ['hidden', '已隐藏']
   ] as const;
+
+  const hasExtraFilters = sourceFilter !== 'all' || genreFilter !== 'all' || sortBy !== 'releaseDate';
 
   return (
     <>
@@ -795,6 +879,61 @@ function AlbumsPage({
         </div>
       </div>
 
+      <div className="albums-filter-row">
+        <select
+          className="input-control albums-filter-select"
+          aria-label="按来源筛选"
+          value={sourceFilter}
+          onChange={(e) => setSourceFilter(e.target.value)}
+        >
+          <option value="all">全部来源</option>
+          {availableSources.map((src) => (
+            <option key={src} value={src}>
+              来源：{sourceDisplayLabel(src)}
+            </option>
+          ))}
+        </select>
+
+        <select
+          className="input-control albums-filter-select"
+          aria-label="按流派筛选"
+          value={genreFilter}
+          onChange={(e) => setGenreFilter(e.target.value)}
+        >
+          <option value="all">全部流派</option>
+          {availableGenres.map((genre) => (
+            <option key={genre} value={genre}>
+              {genre}
+            </option>
+          ))}
+        </select>
+
+        <select
+          className="input-control albums-filter-select"
+          aria-label="排序方式"
+          value={sortBy}
+          onChange={(e) => setSortBy(e.target.value as 'releaseDate' | 'topScore' | 'sourceCount')}
+        >
+          <option value="releaseDate">按发行日期</option>
+          <option value="topScore">按最高评分</option>
+          <option value="sourceCount">按来源数量</option>
+        </select>
+
+        {hasExtraFilters && (
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => {
+              setSourceFilter('all');
+              setGenreFilter('all');
+              setSortBy('releaseDate');
+            }}
+          >
+            重置筛选
+          </button>
+        )}
+      </div>
+
       {visible.length > 0 ? (
         <div className="clean-card-grid">
           {visible.map((album) => (
@@ -812,15 +951,18 @@ function AlbumsPage({
         </div>
       ) : (
         <Empty
-          title={query ? '没有匹配的专辑' : '当前分类暂无专辑'}
+          title={query || hasExtraFilters ? '没有匹配的专辑' : '当前分类暂无专辑'}
           action={
-            query || filter !== 'selected' ? (
+            query || filter !== 'selected' || hasExtraFilters ? (
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
                 onClick={() => {
                   setQuery('');
                   setFilter('selected');
+                  setSourceFilter('all');
+                  setGenreFilter('all');
+                  setSortBy('releaseDate');
                 }}
               >
                 返回入选新专
@@ -828,9 +970,9 @@ function AlbumsPage({
             ) : undefined
           }
         >
-          {query
-            ? '试试更换关键词。'
-            : '在 Chrome 打开 RYM、AOTY 或 Pitchfork 页面，或等待每日自动巡检后新专会自动出现在这里。'}
+          {query || hasExtraFilters
+            ? '试试放宽筛选条件或更换关键词。'
+            : '在 Chrome 打开 RYM、AOTY、Pitchfork 等站点页面，或等待每日自动巡检后新专会自动出现在这里。'}
         </Empty>
       )}
     </>

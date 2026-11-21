@@ -1,0 +1,852 @@
+import { randomInt, randomUUID } from 'node:crypto';
+import { Cron } from 'croner';
+import { Api, Bot, InputFile, type RawApi } from 'grammy';
+import type { Update } from 'grammy/types';
+import type { FeedbackReasonTag } from '../../shared/personal.js';
+import type {
+  Album,
+  AlbumAiReview,
+  ExtensionReport,
+  ExtensionState,
+  ListeningStatus,
+  TelegramSettings,
+  TelegramStatus
+} from '../../shared/types.js';
+import { getAiSettings } from '../ai/client.js';
+import { readAiReviewsMap } from '../ai/reviews.js';
+import type { AutomationCoordinator } from '../automation.js';
+import { isDirectlyLoadableCover, resolvePublicCover } from '../covers.js';
+import { buildListenLinks, readListenLinksCacheMap } from '../links.js';
+import { recordAlbumFeedback } from '../personal/feedback.js';
+import { generateRecommendations, listRecommendationSets } from '../recommendations/ranker.js';
+import type { Runner } from '../runner.js';
+import type { Store } from '../store.js';
+import {
+  buildAlbumInlineKeyboard,
+  escapeHtml,
+  formatChallengeAlert,
+  formatLongReviewMessages,
+  formatTelegramAlbumMessage
+} from './formatter.js';
+
+const TG_SETTINGS_KEY = 'telegram-settings';
+const TG_TOKEN_KEY = 'telegram-bot-token';
+const TG_BIND_KEY = 'telegram-bind-code';
+const TG_LAST_PUSH_KEY = 'telegram-last-push-at';
+const TG_DEFAULT_API_BASE = 'https://api.telegram.org';
+const BIND_TTL_MS = 10 * 60_000;
+
+export const DEFAULT_TELEGRAM_SETTINGS: Omit<TelegramSettings, 'hasBotToken'> = {
+  enabled: false,
+  botUsername: '',
+  chatId: '',
+  apiBaseUrl: TG_DEFAULT_API_BASE,
+  proxyUrl: '',
+  scheduledPush: {
+    enabled: true,
+    hour: 19,
+    minute: 0,
+    daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
+    maxAlbums: 3,
+    waitForAiReview: true
+  },
+  instantPush: {
+    enabled: false,
+    quietStartHour: 23,
+    quietEndHour: 9
+  },
+  challengeAlerts: true
+};
+
+export function normalizeTelegramApiBaseUrl(raw?: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return TG_DEFAULT_API_BASE;
+  const parsed = new URL(trimmed);
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+    throw new Error('Telegram API 地址仅支持 http 或 https 协议');
+  }
+  return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+}
+
+export function normalizeTelegramProxyUrl(raw?: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  const parsed = new URL(trimmed);
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error('代理地址仅支持 http 或 https 协议');
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
+export function redactBotToken(text: string, token?: string | null): string {
+  let out = text
+    .replace(/bot\d{5,}:[A-Za-z0-9_-]{10,}/gi, 'bot[REDACTED]')
+    .replace(/\b\d{6,}:[A-Za-z0-9_-]{20,}\b/g, '[REDACTED]');
+  if (token && token.trim().length >= 8) {
+    out = out.split(token.trim()).join('[REDACTED]');
+  }
+  return out;
+}
+
+export function isWithinQuietHours(now: Date, startHour: number, endHour: number, timezone: string): boolean {
+  if (startHour === endHour) return false;
+  const hourStr = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    hour: '2-digit',
+    hour12: false
+  }).format(now);
+  const hour = Number.parseInt(hourStr, 10) % 24;
+  if (startHour < endHour) {
+    return hour >= startHour && hour < endHour;
+  }
+  return hour >= startHour || hour < endHour;
+}
+
+async function createFetchWithOptionalProxy(
+  proxyUrl: string,
+  baseFetch: typeof fetch
+): Promise<typeof fetch> {
+  let dispatcher: unknown = undefined;
+  if (proxyUrl && baseFetch === fetch) {
+    const undici = await import('undici');
+    dispatcher = new undici.ProxyAgent(proxyUrl);
+  }
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const cleanInit = init ? ({ ...init } as Record<string, unknown>) : {};
+    if ('agent' in cleanInit) delete cleanInit.agent;
+    if (dispatcher) cleanInit.dispatcher = dispatcher;
+    return baseFetch(input, cleanInit as RequestInit);
+  }) as typeof fetch;
+}
+
+interface PendingBind {
+  code: string;
+  expiresAt: string;
+}
+
+export interface TelegramServiceDeps {
+  store: Store;
+  runner?: Runner;
+  getExtensionState?: () => ExtensionState;
+  fetchImpl?: typeof fetch;
+  enablePolling?: boolean;
+}
+
+export class TelegramService {
+  private bot: Bot | null = null;
+  private pollingPromise: Promise<void> | null = null;
+  private cron: Cron | null = null;
+  private automation: AutomationCoordinator | null = null;
+  private lastError = '';
+  private connected = false;
+  private running = false;
+  private stopped = false;
+
+  constructor(private readonly deps: TelegramServiceDeps) {}
+
+  setAutomation(automation: AutomationCoordinator | null): void {
+    this.automation = automation;
+  }
+
+  getBotToken(): string | null {
+    const raw = this.deps.store.getValue(TG_TOKEN_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  }
+
+  getSettings(): TelegramSettings {
+    const hasBotToken = Boolean(this.getBotToken());
+    const raw = this.deps.store.getValue(TG_SETTINGS_KEY);
+    if (!raw) return { ...structuredClone(DEFAULT_TELEGRAM_SETTINGS), hasBotToken };
+    try {
+      const parsed = JSON.parse(raw) as Partial<TelegramSettings>;
+      return {
+        enabled: Boolean(parsed.enabled),
+        botUsername: typeof parsed.botUsername === 'string' ? parsed.botUsername : '',
+        chatId: typeof parsed.chatId === 'string' ? parsed.chatId.trim() : '',
+        apiBaseUrl: parsed.apiBaseUrl ? normalizeTelegramApiBaseUrl(parsed.apiBaseUrl) : TG_DEFAULT_API_BASE,
+        proxyUrl: parsed.proxyUrl ? normalizeTelegramProxyUrl(parsed.proxyUrl) : '',
+        scheduledPush: {
+          enabled: parsed.scheduledPush?.enabled ?? DEFAULT_TELEGRAM_SETTINGS.scheduledPush.enabled,
+          hour: parsed.scheduledPush?.hour ?? DEFAULT_TELEGRAM_SETTINGS.scheduledPush.hour,
+          minute: parsed.scheduledPush?.minute ?? DEFAULT_TELEGRAM_SETTINGS.scheduledPush.minute,
+          daysOfWeek: Array.isArray(parsed.scheduledPush?.daysOfWeek) && parsed.scheduledPush.daysOfWeek.length
+            ? parsed.scheduledPush.daysOfWeek
+            : [...DEFAULT_TELEGRAM_SETTINGS.scheduledPush.daysOfWeek],
+          maxAlbums: Math.max(1, Math.min(10, parsed.scheduledPush?.maxAlbums ?? DEFAULT_TELEGRAM_SETTINGS.scheduledPush.maxAlbums)),
+          waitForAiReview: parsed.scheduledPush?.waitForAiReview ?? DEFAULT_TELEGRAM_SETTINGS.scheduledPush.waitForAiReview
+        },
+        instantPush: {
+          enabled: parsed.instantPush?.enabled ?? DEFAULT_TELEGRAM_SETTINGS.instantPush.enabled,
+          quietStartHour: parsed.instantPush?.quietStartHour ?? DEFAULT_TELEGRAM_SETTINGS.instantPush.quietStartHour,
+          quietEndHour: parsed.instantPush?.quietEndHour ?? DEFAULT_TELEGRAM_SETTINGS.instantPush.quietEndHour
+        },
+        challengeAlerts: parsed.challengeAlerts ?? DEFAULT_TELEGRAM_SETTINGS.challengeAlerts,
+        hasBotToken
+      };
+    } catch {
+      return { ...structuredClone(DEFAULT_TELEGRAM_SETTINGS), hasBotToken };
+    }
+  }
+
+  private getPendingBind(): PendingBind | null {
+    const raw = this.deps.store.getValue(TG_BIND_KEY);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as PendingBind;
+      if (!parsed.code || !parsed.expiresAt || Date.parse(parsed.expiresAt) <= Date.now()) {
+        this.deps.store.deleteValue(TG_BIND_KEY);
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  getStatus(): TelegramStatus {
+    const settings = this.getSettings();
+    const bind = this.getPendingBind();
+    const lastPushAt = this.deps.store.getValue(TG_LAST_PUSH_KEY) || undefined;
+    return {
+      configured: Boolean(settings.hasBotToken),
+      running: this.running,
+      connected: this.connected,
+      ...(settings.botUsername ? { botUsername: settings.botUsername } : {}),
+      ...(settings.chatId ? { boundChatId: settings.chatId } : {}),
+      ...(lastPushAt ? { lastPushAt } : {}),
+      ...(this.lastError ? { lastError: this.lastError } : {}),
+      ...(bind ? { pendingBindCode: bind.code, pendingBindExpiresAt: bind.expiresAt } : {})
+    };
+  }
+
+  async saveSettings(
+    input: Partial<TelegramSettings> & { botToken?: string; clearBotToken?: boolean }
+  ): Promise<TelegramSettings> {
+    const current = this.getSettings();
+    const apiBaseUrl = normalizeTelegramApiBaseUrl(input.apiBaseUrl ?? current.apiBaseUrl);
+    const proxyUrl = normalizeTelegramProxyUrl(input.proxyUrl ?? current.proxyUrl);
+
+    const next: Omit<TelegramSettings, 'hasBotToken'> = {
+      enabled: input.enabled ?? current.enabled,
+      botUsername: input.botUsername ?? current.botUsername ?? '',
+      chatId: typeof input.chatId === 'string' ? input.chatId.trim() : current.chatId,
+      apiBaseUrl,
+      proxyUrl,
+      scheduledPush: {
+        enabled: input.scheduledPush?.enabled ?? current.scheduledPush.enabled,
+        hour: Math.max(0, Math.min(23, Math.round(input.scheduledPush?.hour ?? current.scheduledPush.hour))),
+        minute: Math.max(0, Math.min(59, Math.round(input.scheduledPush?.minute ?? current.scheduledPush.minute))),
+        daysOfWeek: input.scheduledPush?.daysOfWeek?.length
+          ? [...new Set(input.scheduledPush.daysOfWeek.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort()
+          : current.scheduledPush.daysOfWeek,
+        maxAlbums: Math.max(1, Math.min(10, Math.round(input.scheduledPush?.maxAlbums ?? current.scheduledPush.maxAlbums))),
+        waitForAiReview: input.scheduledPush?.waitForAiReview ?? current.scheduledPush.waitForAiReview
+      },
+      instantPush: {
+        enabled: input.instantPush?.enabled ?? current.instantPush.enabled,
+        quietStartHour: Math.max(0, Math.min(23, Math.round(input.instantPush?.quietStartHour ?? current.instantPush.quietStartHour))),
+        quietEndHour: Math.max(0, Math.min(23, Math.round(input.instantPush?.quietEndHour ?? current.instantPush.quietEndHour)))
+      },
+      challengeAlerts: input.challengeAlerts ?? current.challengeAlerts
+    };
+
+    this.deps.store.transaction(() => {
+      this.deps.store.setValue(TG_SETTINGS_KEY, JSON.stringify(next));
+      if (input.clearBotToken) {
+        this.deps.store.deleteValue(TG_TOKEN_KEY);
+      } else if (typeof input.botToken === 'string' && input.botToken.trim()) {
+        this.deps.store.setValue(TG_TOKEN_KEY, input.botToken.trim());
+      }
+    });
+
+    await this.restart();
+    return this.getSettings();
+  }
+
+  issueBindCode(): PendingBind {
+    const code = String(randomInt(100000, 1000000));
+    const expiresAt = new Date(Date.now() + BIND_TTL_MS).toISOString();
+    const bind: PendingBind = { code, expiresAt };
+    this.deps.store.setValue(TG_BIND_KEY, JSON.stringify(bind));
+    return bind;
+  }
+
+  private async createApi(token: string, apiBaseUrl: string, proxyUrl: string): Promise<Api<RawApi>> {
+    const customFetch = await createFetchWithOptionalProxy(proxyUrl, this.deps.fetchImpl ?? fetch);
+    return new Api(token, { apiRoot: apiBaseUrl, fetch: customFetch as never });
+  }
+
+  async checkConnection(draft?: {
+    botToken?: string;
+    clearBotToken?: boolean;
+    apiBaseUrl?: string;
+    proxyUrl?: string;
+  }): Promise<{ ok: boolean; message: string; botUsername?: string }> {
+    const saved = this.getSettings();
+    const token = draft?.clearBotToken ? null : draft?.botToken?.trim() || this.getBotToken();
+    if (!token) {
+      return { ok: false, message: '请先填写 Telegram Bot Token' };
+    }
+    try {
+      const apiBaseUrl = normalizeTelegramApiBaseUrl(draft?.apiBaseUrl ?? saved.apiBaseUrl);
+      const proxyUrl = normalizeTelegramProxyUrl(draft?.proxyUrl ?? saved.proxyUrl);
+      const api = await this.createApi(token, apiBaseUrl, proxyUrl);
+      const me = await api.getMe();
+      const botUsername = me.username ? `@${me.username}` : me.first_name || 'Bot';
+      this.connected = true;
+      this.lastError = '';
+      if (!draft?.botToken && saved.botUsername !== botUsername) {
+        const stored = this.getSettings();
+        this.deps.store.setValue(TG_SETTINGS_KEY, JSON.stringify({ ...stored, botUsername }));
+      }
+      return { ok: true, message: `连接成功：${botUsername}`, botUsername };
+    } catch (e) {
+      const msg = redactBotToken(e instanceof Error ? e.message : 'Telegram 连接失败', token);
+      this.connected = false;
+      this.lastError = msg;
+      return { ok: false, message: `连接失败：${msg}` };
+    }
+  }
+
+  private async buildBotInstance(token: string, settings: TelegramSettings): Promise<Bot> {
+    const customFetch = await createFetchWithOptionalProxy(settings.proxyUrl, this.deps.fetchImpl ?? fetch);
+    const bot = new Bot(token, {
+      client: {
+        apiRoot: settings.apiBaseUrl,
+        fetch: customFetch as never
+      }
+    });
+
+    const isAuthorizedChat = (chatId?: number | string): boolean => {
+      const bound = this.getSettings().chatId;
+      return Boolean(bound && chatId !== undefined && String(chatId) === bound);
+    };
+
+    const handleBindAttempt = async (chatId: number | string, rawArg: string, reply: (text: string) => Promise<unknown>) => {
+      const code = rawArg.trim();
+      const pending = this.getPendingBind();
+      if (!pending || !code || code !== pending.code) {
+        if (isAuthorizedChat(chatId)) {
+          await reply('绑定码无效或已过期，请在「听点好的 → 设置 → 连接与同步」重新生成。');
+        }
+        return;
+      }
+      const cur = this.getSettings();
+      const next = { ...cur, chatId: String(chatId) };
+      delete next.hasBotToken;
+      this.deps.store.setValue(TG_SETTINGS_KEY, JSON.stringify(next));
+      this.deps.store.deleteValue(TG_BIND_KEY);
+      await reply(`✅ 绑定成功！当前对话（${escapeHtml(String(chatId))}）已设为「听点好的」专属推送通道。\n\n可用指令：\n/picks — 获取最新推荐专辑\n/status — 查看资料库与巡检状态\n/sync — 立即同步网易云月度歌单`);
+    };
+
+    bot.command('bind', async (ctx) => {
+      const chatId = ctx.chat?.id;
+      if (chatId === undefined) return;
+      await handleBindAttempt(chatId, ctx.match || '', (t) => ctx.reply(t, { parse_mode: 'HTML' }));
+    });
+
+    bot.command('start', async (ctx) => {
+      const chatId = ctx.chat?.id;
+      if (chatId === undefined) return;
+      const arg = (ctx.match || '').trim();
+      if (arg) {
+        await handleBindAttempt(chatId, arg, (t) => ctx.reply(t, { parse_mode: 'HTML' }));
+        return;
+      }
+      if (!isAuthorizedChat(chatId)) return;
+      await ctx.reply('🎧 「听点好的」推送机器人已就绪。发送 /picks 获取最新推荐，/status 查看状态。');
+    });
+
+    bot.command('picks', async (ctx) => {
+      if (!isAuthorizedChat(ctx.chat?.id)) return;
+      const res = await this.pushPicks('manual_pick', { maxAlbums: this.getSettings().scheduledPush.maxAlbums });
+      if (res.sentCount === 0) {
+        await ctx.reply(res.message);
+      }
+    });
+
+    bot.command('status', async (ctx) => {
+      if (!isAuthorizedChat(ctx.chat?.id)) return;
+      const albums = this.deps.store.albums();
+      const selected = albums.filter((a) => !a.excluded && a.decision?.status === 'selected').length;
+      const playlists = this.deps.store.playlists();
+      const latestPl = playlists[0];
+      const ext = this.deps.getExtensionState?.();
+      const challenges = ext?.reports.filter((r) => r.state === 'challenge') ?? [];
+      const lines = [
+        '📊 <b>「听点好的」系统状态</b>',
+        `• 已入选高分专辑：<b>${selected}</b> 张（总资料库 ${albums.length} 张）`,
+        latestPl ? `• 最新月度歌单：《${escapeHtml(latestPl.name)}》（${latestPl.albumIds.length} 张）` : '• 最新月度歌单：暂未同步',
+        ext
+          ? `• Chrome 扩展：${ext.paired ? (ext.lastSeen ? `已配对（最近在线 ${escapeHtml(new Date(ext.lastSeen).toLocaleString('zh-CN'))}）` : '已配对') : '未配对'}${typeof ext.pendingDetailCount === 'number' ? ` · 待补抓详情 ${ext.pendingDetailCount} 页` : ''}`
+          : '• Chrome 扩展：未知',
+        challenges.length
+          ? `• ⚠️ 待人工验证站点：${challenges.map((c) => escapeHtml(c.source.toUpperCase())).join('、')}`
+          : '• 各抓取站点状态正常'
+      ];
+      await ctx.reply(lines.join('\n'), { parse_mode: 'HTML' });
+    });
+
+    bot.command('sync', async (ctx) => {
+      if (!isAuthorizedChat(ctx.chat?.id)) return;
+      if (!this.deps.runner) {
+        await ctx.reply('当前服务实例未挂载自动同步器。');
+        return;
+      }
+      try {
+        const run = this.deps.runner.start('auto_sync');
+        await ctx.reply(`🔄 已启动网易云月度歌单同步（任务 ID：<code>${escapeHtml(run.id.slice(0, 8))}</code>），请稍后用 /status 查看结果。`, {
+          parse_mode: 'HTML'
+        });
+      } catch (e) {
+        await ctx.reply(`无法启动同步：${escapeHtml(e instanceof Error ? e.message : '已有任务运行中')}`);
+      }
+    });
+
+    bot.on('callback_query:data', async (ctx) => {
+      const chatId = ctx.callbackQuery.message?.chat.id ?? ctx.chat?.id;
+      if (!isAuthorizedChat(chatId)) {
+        await ctx.answerCallbackQuery({ text: '未授权对话' });
+        return;
+      }
+      const data = ctx.callbackQuery.data;
+      const parts = data.split(':');
+      const kind = parts[0];
+      const action = kind === 'rv' ? '' : (parts[1] ?? '');
+      const albumId = (kind === 'rv' ? parts.slice(1) : parts.slice(2)).join(':');
+      if (!albumId) {
+        await ctx.answerCallbackQuery();
+        return;
+      }
+
+      const album = this.findAlbumWithExtras(albumId);
+      if (!album) {
+        await ctx.answerCallbackQuery({ text: '资料库中未找到该专辑' });
+        return;
+      }
+
+      if (kind === 'rv') {
+        await ctx.answerCallbackQuery();
+        const chunks = formatLongReviewMessages(album);
+        for (const chunk of chunks) {
+          await ctx.reply(chunk, { parse_mode: 'HTML' });
+        }
+        return;
+      }
+
+      if (kind === 'fb') {
+        const statusMap: Record<string, { status: ListeningStatus; label: string; reaction?: 'liked' | 'disliked' }> = {
+          like: { status: 'liked', label: '❤️ 已喜欢', reaction: 'liked' },
+          save: { status: 'saved', label: '🔖 已想听' },
+          dislike: { status: 'disliked', label: '👎 不合口味', reaction: 'disliked' },
+          skip: { status: 'skipped', label: '⏭️ 已跳过' },
+          undo: { status: 'unheard', label: '' }
+        };
+        const mapped = statusMap[action ?? ''];
+        if (!mapped) {
+          await ctx.answerCallbackQuery();
+          return;
+        }
+        const ok = this.applyAlbumStatus(album.id, mapped.status, mapped.reaction);
+        if (!ok) {
+          await ctx.answerCallbackQuery({ text: '任务正在运行中，请稍后再试' });
+          return;
+        }
+        if (action === 'dislike') {
+          await ctx.answerCallbackQuery({ text: '已记为不合口味，可选填原因帮助模型避雷' });
+          await ctx.editMessageReplyMarkup({
+            reply_markup: buildAlbumInlineKeyboard(album, { showReasonTags: true })
+          }).catch(() => {});
+          return;
+        }
+        if (action === 'undo') {
+          await ctx.answerCallbackQuery({ text: '已撤销反馈' });
+          await ctx.editMessageReplyMarkup({
+            reply_markup: buildAlbumInlineKeyboard(album)
+          }).catch(() => {});
+          return;
+        }
+        await ctx.answerCallbackQuery({ text: `${mapped.label} · 已更新推荐模型` });
+        await ctx.editMessageReplyMarkup({
+          reply_markup: buildAlbumInlineKeyboard(album, { feedbackDone: mapped.label })
+        }).catch(() => {});
+        return;
+      }
+
+      if (kind === 'fbr') {
+        if (action === 'done') {
+          await ctx.answerCallbackQuery({ text: '已记录你的负向偏好' });
+          await ctx.editMessageReplyMarkup({
+            reply_markup: buildAlbumInlineKeyboard(album, { feedbackDone: '👎 不合口味' })
+          }).catch(() => {});
+          return;
+        }
+        const validTags: FeedbackReasonTag[] = ['wrong_genre', 'too_harsh', 'too_bland', 'dislike_artist'];
+        if (action && validTags.includes(action as FeedbackReasonTag)) {
+          const ok = this.applyAlbumStatus(album.id, 'disliked', 'disliked', [action as FeedbackReasonTag]);
+          if (!ok) {
+            await ctx.answerCallbackQuery({ text: '任务运行中，请稍后' });
+            return;
+          }
+          await ctx.answerCallbackQuery({ text: '已补充避雷原因并更新模型' });
+          await ctx.editMessageReplyMarkup({
+            reply_markup: buildAlbumInlineKeyboard(album, { feedbackDone: '👎 已避雷' })
+          }).catch(() => {});
+        }
+      }
+    });
+
+    return bot;
+  }
+
+  private applyAlbumStatus(
+    albumId: string,
+    listeningStatus: ListeningStatus,
+    reaction?: 'liked' | 'disliked',
+    reasonTags?: FeedbackReasonTag[]
+  ): boolean {
+    const owner = `telegram-fb:${randomUUID()}`;
+    if (!this.deps.store.acquireLock(owner)) return false;
+    try {
+      const albums = this.deps.store.albums();
+      const target = albums.find((a) => a.id === albumId);
+      if (!target) return false;
+      target.listeningStatus = listeningStatus;
+      this.deps.store.transaction(() => {
+        this.deps.store.saveAlbums(albums);
+        recordAlbumFeedback(this.deps.store, target, listeningStatus, reaction, 'telegram-bot', {
+          reasonTags
+        });
+        if (listeningStatus === 'disliked' || listeningStatus === 'skipped' || reaction === 'disliked') {
+          this.deps.store.setValue('latest-preview', '');
+        }
+      });
+      this.automation?.scheduleAfterTasteChange(false);
+      return true;
+    } finally {
+      this.deps.store.releaseLock(owner);
+    }
+  }
+
+  private findAlbumWithExtras(albumId: string): Album | null {
+    const album = this.deps.store.albums().find((a) => a.id === albumId);
+    if (!album) return null;
+    return this.decorateAlbum(album);
+  }
+
+  private decorateAlbum(
+    album: Album,
+    covers = this.deps.store.covers(),
+    linksMap = readListenLinksCacheMap(this.deps.store),
+    reviewsMap = readAiReviewsMap(this.deps.store)
+  ): Album {
+    const cover = isDirectlyLoadableCover(album.coverUrl) ? album.coverUrl : covers[album.id];
+    const copy: Album = { ...album };
+    if (cover) copy.coverUrl = cover;
+    else delete copy.coverUrl;
+    copy.listenLinks = buildListenLinks(copy, linksMap.get(album.id));
+    copy.aiReview = reviewsMap.get(album.id) ?? null;
+    return copy;
+  }
+
+  /** Exposed for offline unit tests and webhook/custom update injection. */
+  async handleUpdate(update: Update): Promise<void> {
+    const settings = this.getSettings();
+    const token = this.getBotToken();
+    if (!token) throw new Error('尚未配置 Telegram Bot Token');
+    if (!this.bot) {
+      this.bot = await this.buildBotInstance(token, settings);
+      this.bot.botInfo = {
+        id: 1,
+        is_bot: true,
+        first_name: 'ListenBetter',
+        username: settings.botUsername?.replace(/^@/, '') || 'listen_better_bot',
+        can_join_groups: false,
+        can_read_all_group_messages: false,
+        supports_inline_queries: false,
+        can_connect_to_business: false,
+        has_main_web_app: false,
+        has_topics_enabled: false,
+        allows_users_to_create_topics: false,
+        can_manage_bots: false,
+        supports_join_request_queries: false
+      };
+    }
+    await this.bot.handleUpdate(update);
+  }
+
+  start(): void {
+    this.stopped = false;
+    void this.restart();
+  }
+
+  async restart(): Promise<void> {
+    await this.stopRuntimeOnly();
+    if (this.stopped) return;
+    const settings = this.getSettings();
+    const token = this.getBotToken();
+    if (!settings.enabled || !token) return;
+
+    if (settings.scheduledPush.enabled && settings.chatId) {
+      const appSettings = this.deps.store.settings();
+      const days = settings.scheduledPush.daysOfWeek.length ? settings.scheduledPush.daysOfWeek.join(',') : '*';
+      const expr = `${settings.scheduledPush.minute} ${settings.scheduledPush.hour} * * ${days}`;
+      this.cron = new Cron(expr, { timezone: appSettings.schedule.timezone, protect: true }, async () => {
+        await this.pushPicks('scheduled_pick', { maxAlbums: settings.scheduledPush.maxAlbums });
+      });
+    }
+
+    if (this.deps.enablePolling === false) return;
+
+    try {
+      this.bot = await this.buildBotInstance(token, settings);
+      this.running = true;
+      this.pollingPromise = this.bot
+        .start({
+          drop_pending_updates: false,
+          onStart: (info) => {
+            this.connected = true;
+            this.lastError = '';
+            const botUsername = info.username ? `@${info.username}` : info.first_name;
+            const stored = this.getSettings();
+            if (stored.botUsername !== botUsername) {
+              const plain = { ...stored, botUsername };
+              delete plain.hasBotToken;
+              this.deps.store.setValue(TG_SETTINGS_KEY, JSON.stringify(plain));
+            }
+          }
+        })
+        .catch((err) => {
+          this.running = false;
+          this.connected = false;
+          this.lastError = redactBotToken(err instanceof Error ? err.message : 'Telegram 轮询异常', token);
+        });
+    } catch (err) {
+      this.running = false;
+      this.connected = false;
+      this.lastError = redactBotToken(err instanceof Error ? err.message : 'Telegram 初始化失败', token);
+    }
+  }
+
+  private async stopRuntimeOnly(): Promise<void> {
+    this.cron?.stop();
+    this.cron = null;
+    if (this.bot) {
+      try {
+        await this.bot.stop();
+      } catch {
+        // Ignore stop errors if polling had not started.
+      }
+      this.bot = null;
+    }
+    if (this.pollingPromise) {
+      await Promise.race([this.pollingPromise.catch(() => {}), new Promise((r) => setTimeout(r, 1500))]);
+      this.pollingPromise = null;
+    }
+    this.running = false;
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    await this.stopRuntimeOnly();
+  }
+
+  isInstantPushReady(): boolean {
+    const settings = this.getSettings();
+    return Boolean(settings.enabled && settings.instantPush.enabled && settings.chatId && this.getBotToken());
+  }
+
+  private getDeliveredAlbumIds(chatId: string): Set<string> {
+    const rows = this.deps.store.database
+      .prepare("SELECT DISTINCT album_id FROM telegram_deliveries WHERE chat_id = ? AND kind IN ('scheduled_pick', 'instant_pick')")
+      .all(chatId) as { album_id: string }[];
+    return new Set(rows.map((r) => r.album_id));
+  }
+
+  private recordDelivery(albumId: string, chatId: string, kind: string, messageId?: number): void {
+    this.deps.store.database
+      .prepare(
+        'INSERT INTO telegram_deliveries(id, album_id, chat_id, kind, message_id, delivered_at) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      .run(randomUUID(), albumId, chatId, kind, messageId ?? null, new Date().toISOString());
+    this.deps.store.setValue(TG_LAST_PUSH_KEY, new Date().toISOString());
+  }
+
+  async pushPicks(
+    kind: 'scheduled_pick' | 'instant_pick' | 'manual_pick',
+    options: { maxAlbums?: number; now?: Date } = {}
+  ): Promise<{ sentCount: number; skippedCount: number; message: string }> {
+    const settings = this.getSettings();
+    const token = this.getBotToken();
+    if (!token) return { sentCount: 0, skippedCount: 0, message: '尚未配置 Telegram Bot Token' };
+    if (!settings.chatId) return { sentCount: 0, skippedCount: 0, message: '尚未绑定 Telegram 对话，请先发送 /bind 绑定码' };
+
+    const now = options.now ?? new Date();
+    const limit = Math.max(1, Math.min(10, options.maxAlbums ?? settings.scheduledPush.maxAlbums));
+    const latestSet = listRecommendationSets(this.deps.store, 1)[0] ?? generateRecommendations(this.deps.store, { now });
+
+    const albumsMap = new Map(this.deps.store.albums().map((a) => [a.id, a]));
+    const covers = this.deps.store.covers();
+    const linksMap = readListenLinksCacheMap(this.deps.store);
+    const reviewsMap = readAiReviewsMap(this.deps.store);
+    const delivered = this.getDeliveredAlbumIds(settings.chatId);
+    const aiEnabled = getAiSettings(this.deps.store).enabled;
+
+    let skippedCount = 0;
+    const candidates: { album: Album; slotType: 'preference' | 'exploration'; reasons: string[]; hasReview: boolean }[] = [];
+
+    for (const item of latestSet.items) {
+      const live = albumsMap.get(item.album.id) ?? item.album;
+      if (live.excluded) continue;
+      if (live.listeningStatus && ['liked', 'listened', 'skipped', 'disliked'].includes(live.listeningStatus)) continue;
+      if (delivered.has(live.id)) {
+        skippedCount++;
+        continue;
+      }
+
+      const decorated = this.decorateAlbum(live, covers, linksMap, reviewsMap);
+      const hasReview = decorated.aiReview?.evidenceLevel === 'full';
+      const earliestMs = Math.min(
+        ...decorated.sources.map((s) => Date.parse(s.observedAt)).filter((t) => Number.isFinite(t)),
+        now.getTime()
+      );
+      const ageHours = (now.getTime() - earliestMs) / 3_600_000;
+
+      if (kind !== 'manual_pick' && settings.scheduledPush.waitForAiReview && aiEnabled && !hasReview && ageHours < 24) {
+        skippedCount++;
+        continue;
+      }
+
+      candidates.push({
+        album: decorated,
+        slotType: item.slotType,
+        reasons: item.reasons,
+        hasReview
+      });
+    }
+
+    // Prioritize items that already have full AI reviews when waitForAiReview is enabled.
+    candidates.sort((a, b) => Number(b.hasReview) - Number(a.hasReview));
+    const toSend = candidates.slice(0, limit);
+
+    if (!toSend.length) {
+      if (kind === 'manual_pick') {
+        const api = await this.createApi(token, settings.apiBaseUrl, settings.proxyUrl);
+        await api.sendMessage(
+          settings.chatId,
+          '🎧 「听点好的」连接正常：当前暂无未推送的新推荐专辑（已推送或已听完的专辑已自动去重）。'
+        );
+        return { sentCount: 0, skippedCount, message: '连接正常，当前暂无新的未推送专辑（已发送确认提示到 Telegram）。' };
+      }
+      return { sentCount: 0, skippedCount, message: '暂无新的待推送推荐专辑' };
+    }
+
+    const api = await this.createApi(token, settings.apiBaseUrl, settings.proxyUrl);
+    let sentCount = 0;
+    for (const entry of toSend) {
+      const caption = formatTelegramAlbumMessage(entry);
+      const replyMarkup = buildAlbumInlineKeyboard(entry.album);
+      let msgId: number | undefined;
+      try {
+        let coverUrl = entry.album.coverUrl;
+        if (!isDirectlyLoadableCover(coverUrl)) {
+          coverUrl = (await resolvePublicCover(entry.album.artist, entry.album.title, this.deps.fetchImpl)) ?? undefined;
+          if (coverUrl) this.deps.store.saveCover(entry.album.id, coverUrl);
+        }
+        if (coverUrl) {
+          try {
+            const sent = await api.sendPhoto(settings.chatId, coverUrl, {
+              caption,
+              parse_mode: 'HTML',
+              reply_markup: replyMarkup
+            });
+            msgId = sent.message_id;
+          } catch {
+            // Try uploading photo bytes as InputFile before falling back to text message
+            let uploaded = false;
+            try {
+              const imgRes = await (this.deps.fetchImpl ?? fetch)(coverUrl, { signal: AbortSignal.timeout(8000) });
+              if (imgRes.ok) {
+                const buf = Buffer.from(await imgRes.arrayBuffer());
+                const sent = await api.sendPhoto(settings.chatId, new InputFile(buf, 'cover.jpg'), {
+                  caption,
+                  parse_mode: 'HTML',
+                  reply_markup: replyMarkup
+                });
+                msgId = sent.message_id;
+                uploaded = true;
+              }
+            } catch {
+              uploaded = false;
+            }
+            if (!uploaded) {
+              const sent = await api.sendMessage(settings.chatId, caption, {
+                parse_mode: 'HTML',
+                reply_markup: replyMarkup,
+                link_preview_options: { is_disabled: true }
+              });
+              msgId = sent.message_id;
+            }
+          }
+        } else {
+          const sent = await api.sendMessage(settings.chatId, caption, {
+            parse_mode: 'HTML',
+            reply_markup: replyMarkup,
+            link_preview_options: { is_disabled: true }
+          });
+          msgId = sent.message_id;
+        }
+        this.recordDelivery(entry.album.id, settings.chatId, kind, msgId);
+        sentCount++;
+      } catch (err) {
+        this.lastError = redactBotToken(err instanceof Error ? err.message : '推送失败', token);
+      }
+    }
+
+    return {
+      sentCount,
+      skippedCount,
+      message: sentCount > 0 ? `已推送 ${sentCount} 张推荐专辑到 Telegram` : `推送失败：${this.lastError || '请检查网络与代理设置'}`
+    };
+  }
+
+  async notifyAfterCapture(now = new Date()): Promise<void> {
+    if (!this.isInstantPushReady()) return;
+    const settings = this.getSettings();
+    const tz = this.deps.store.settings().schedule.timezone;
+    if (isWithinQuietHours(now, settings.instantPush.quietStartHour, settings.instantPush.quietEndHour, tz)) {
+      return;
+    }
+    await this.pushPicks('instant_pick', { maxAlbums: settings.scheduledPush.maxAlbums, now });
+  }
+
+  async notifyChallenge(report: ExtensionReport, now = new Date()): Promise<boolean> {
+    if (report.state !== 'challenge') return false;
+    const settings = this.getSettings();
+    const token = this.getBotToken();
+    if (!settings.enabled || !settings.challengeAlerts || !settings.chatId || !token) return false;
+
+    const since = new Date(now.getTime() - 24 * 3_600_000).toISOString();
+    const recent = this.deps.store.database
+      .prepare(
+        "SELECT 1 FROM telegram_deliveries WHERE chat_id = ? AND kind = 'challenge_alert' AND album_id = ? AND delivered_at >= ? LIMIT 1"
+      )
+      .get(settings.chatId, report.source, since);
+    if (recent) return false;
+
+    try {
+      const api = await this.createApi(token, settings.apiBaseUrl, settings.proxyUrl);
+      const sent = await api.sendMessage(settings.chatId, formatChallengeAlert(report), {
+        parse_mode: 'HTML',
+        link_preview_options: { is_disabled: true }
+      });
+      this.recordDelivery(report.source, settings.chatId, 'challenge_alert', sent.message_id);
+      return true;
+    } catch (err) {
+      this.lastError = redactBotToken(err instanceof Error ? err.message : '验证告警推送失败', token);
+      return false;
+    }
+  }
+}
+
+export type { AlbumAiReview };
