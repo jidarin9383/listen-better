@@ -16,7 +16,7 @@ export const EXTRA_WEB_SOURCES: WebSourceMeta[] = [
     label: 'Bandcamp',
     name: 'Bandcamp Daily',
     role: 'editorial',
-    transport: 'rss',
+    transport: 'extension',
     origin: 'https://daily.bandcamp.com'
   },
   {
@@ -24,7 +24,7 @@ export const EXTRA_WEB_SOURCES: WebSourceMeta[] = [
     label: 'Stereogum',
     name: 'Stereogum 本周专辑',
     role: 'editorial',
-    transport: 'rss',
+    transport: 'extension',
     origin: 'https://stereogum.com'
   },
   {
@@ -32,7 +32,7 @@ export const EXTRA_WEB_SOURCES: WebSourceMeta[] = [
     label: 'Quietus',
     name: 'The Quietus',
     role: 'editorial',
-    transport: 'rss',
+    transport: 'extension',
     origin: 'https://thequietus.com'
   },
   {
@@ -45,17 +45,6 @@ export const EXTRA_WEB_SOURCES: WebSourceMeta[] = [
     defaultScore: 4.0,
     defaultNegative: 3.0,
     origin: 'https://www.sputnikmusic.com'
-  },
-  {
-    id: 'anydecentmusic',
-    label: 'ADM',
-    name: 'AnyDecentMusic?',
-    role: 'scored',
-    transport: 'extension',
-    scale: 10,
-    defaultScore: 7.8,
-    defaultNegative: 6.5,
-    origin: 'https://anydecentmusic.com'
   },
   {
     id: 'douban',
@@ -76,10 +65,18 @@ const CORE_LABELS: Record<string, string> = {
   pitchfork: 'P4K'
 };
 
+const LEGACY_LABELS: Record<string, string> = {
+  anydecentmusic: 'ADM'
+};
+
 const CORE_NAMES: Record<string, string> = {
   aoty: 'Album of the Year',
   rym: 'Rate Your Music',
   pitchfork: 'Pitchfork'
+};
+
+const LEGACY_NAMES: Record<string, string> = {
+  anydecentmusic: 'AnyDecentMusic?'
 };
 
 const EXTRA_MAP = new Map(EXTRA_WEB_SOURCES.map((s) => [s.id, s]));
@@ -90,6 +87,7 @@ export function getWebSourceMeta(sourceId: string): WebSourceMeta | undefined {
 
 export function getWebSourceLabel(sourceId: string): string {
   if (CORE_LABELS[sourceId]) return CORE_LABELS[sourceId]!;
+  if (LEGACY_LABELS[sourceId]) return LEGACY_LABELS[sourceId]!;
   const extra = EXTRA_MAP.get(sourceId);
   if (extra) return extra.label;
   if (sourceId.startsWith('custom:')) {
@@ -100,6 +98,7 @@ export function getWebSourceLabel(sourceId: string): string {
 
 export function getWebSourceName(sourceId: string): string {
   if (CORE_NAMES[sourceId]) return CORE_NAMES[sourceId]!;
+  if (LEGACY_NAMES[sourceId]) return LEGACY_NAMES[sourceId]!;
   const extra = EXTRA_MAP.get(sourceId);
   if (extra) return extra.name;
   return getWebSourceLabel(sourceId);

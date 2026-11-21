@@ -191,6 +191,12 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (!notice) return;
+    const t = window.setTimeout(() => setNotice(''), 3500);
+    return () => window.clearTimeout(t);
+  }, [notice]);
+
+  useEffect(() => {
     api<{ authenticated: boolean; setupRequired: boolean }>('/session')
       .then(setSession)
       .catch((e) => setError((e as Error).message));
@@ -493,25 +499,6 @@ function App() {
             </div>
           )}
 
-          {error && (
-            <div className="banner error" role="alert">
-              <span>{error}</span>
-              <button type="button" className="banner-close" aria-label="关闭提示" onClick={() => setError('')}>
-                <X size={16} />
-              </button>
-            </div>
-          )}
-
-          {notice && (
-            <div className="banner success" role="status">
-              <Check size={16} />
-              <span>{notice}</span>
-              <button type="button" className="banner-close" aria-label="关闭提示" onClick={() => setNotice('')}>
-                <X size={16} />
-              </button>
-            </div>
-          )}
-
           {loading && !albums.length && !personal ? (
             <div className="page-loading">
               <Spinner />
@@ -602,6 +589,28 @@ function App() {
           </footer>
         </main>
       </div>
+
+      {(error || notice) && (
+        <div className="toast-stack" aria-live="polite">
+          {error && (
+            <div className="toast-pill is-error" role="alert">
+              <span style={{ flex: '1 1 auto' }}>{error}</span>
+              <button type="button" className="banner-close" aria-label="关闭错误提示" onClick={() => setError('')}>
+                <X size={15} />
+              </button>
+            </div>
+          )}
+          {notice && (
+            <div className="toast-pill is-success" role="status">
+              <Check size={15} />
+              <span style={{ flex: '1 1 auto' }}>{notice}</span>
+              <button type="button" className="banner-close" aria-label="关闭提示" onClick={() => setNotice('')}>
+                <X size={15} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -838,12 +847,12 @@ function AlbumsPage({
     });
   }, [filtered, sortBy]);
 
+  const hiddenCount = albums.filter(isHidden).length;
   const tabs = [
     ['selected', '入选新专'],
-    ['pending', totalPendingCount > 0 ? `发现与待核验 (${totalPendingCount})` : '发现与待核验'],
+    ['pending', totalPendingCount > 0 ? `发现池 (${totalPendingCount})` : '发现池'],
     ['saved_liked', '想听与喜欢'],
-    ['disagreement', '评分分歧'],
-    ['hidden', '已隐藏']
+    ['disagreement', '评分分歧']
   ] as const;
 
   const hasExtraFilters = sourceFilter !== 'all' || genreFilter !== 'all' || sortBy !== 'releaseDate';
@@ -853,97 +862,110 @@ function AlbumsPage({
       <div className="view-header">
         <div className="view-title-group">
           <h1 className="view-title">全部新专</h1>
-          <p className="view-subtitle">已达口碑门槛的新专辑，直接收听或标记喜好。</p>
         </div>
       </div>
 
       <div className="filter-toolbar">
-        <div className="segmented-tabs" role="group" aria-label="专辑筛选" style={{ flexWrap: 'wrap' }}>
-          {tabs.map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              className={`seg-tab ${filter === id ? 'is-active' : ''}`}
-              onClick={() => setFilter(id)}
-            >
-              {label}
-            </button>
-          ))}
+        <div className="filter-toolbar-row">
+          <div className="segmented-tabs" role="group" aria-label="专辑筛选" style={{ flexWrap: 'wrap' }}>
+            {tabs.map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`seg-tab ${filter === id ? 'is-active' : ''}`}
+                onClick={() => setFilter(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="od-row" style={{ '--od-gap': '8px' } as React.CSSProperties}>
+            <Search size={14} style={{ color: 'var(--ink-tertiary)' }} />
+            <input
+              id="lib-search-input"
+              type="search"
+              className="input-control"
+              style={{ width: '200px', padding: '6px 10px', fontSize: 'var(--text-sm)' }}
+              aria-label="搜索专辑、艺人或流派"
+              placeholder="搜索专辑、艺人或流派…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            {query && (
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setQuery('')}>
+                清空
+              </button>
+            )}
+          </div>
         </div>
 
-        <div className="od-row" style={{ '--od-gap': '8px' } as React.CSSProperties}>
-          <Search size={14} style={{ color: 'var(--ink-tertiary)' }} />
-          <input
-            id="lib-search-input"
-            type="search"
-            className="input-control"
-            style={{ width: '210px', padding: '6px 10px', fontSize: 'var(--text-sm)' }}
-            aria-label="搜索专辑、艺人或流派"
-            placeholder="搜索专辑、艺人或流派…"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          {query && (
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setQuery('')}>
-              清空
+        <div className="albums-toolbar-sub">
+          <div className="albums-filter-row">
+            <select
+              className="select-control albums-filter-select"
+              aria-label="按来源筛选"
+              value={sourceFilter}
+              onChange={(e) => setSourceFilter(e.target.value)}
+            >
+              <option value="all">全部来源</option>
+              {availableSources.map((src) => (
+                <option key={src} value={src}>
+                  来源：{sourceDisplayLabel(src)}
+                </option>
+              ))}
+            </select>
+
+            <select
+              className="select-control albums-filter-select"
+              aria-label="按流派筛选"
+              value={genreFilter}
+              onChange={(e) => setGenreFilter(e.target.value)}
+            >
+              <option value="all">全部流派</option>
+              {availableGenres.map((genre) => (
+                <option key={genre} value={genre}>
+                  {genre}
+                </option>
+              ))}
+            </select>
+
+            <select
+              className="select-control albums-filter-select"
+              aria-label="排序方式"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'releaseDate' | 'topScore' | 'sourceCount')}
+            >
+              <option value="releaseDate">按发行日期</option>
+              <option value="topScore">按最高评分</option>
+              <option value="sourceCount">按来源数量</option>
+            </select>
+
+            {hasExtraFilters && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => {
+                  setSourceFilter('all');
+                  setGenreFilter('all');
+                  setSortBy('releaseDate');
+                }}
+              >
+                重置筛选
+              </button>
+            )}
+          </div>
+
+          {hiddenCount > 0 && (
+            <button
+              type="button"
+              className={`listen-pill ${filter === 'hidden' ? 'is-active' : ''}`}
+              onClick={() => setFilter(filter === 'hidden' ? 'selected' : 'hidden')}
+            >
+              已隐藏 ({hiddenCount})
             </button>
           )}
         </div>
-      </div>
-
-      <div className="albums-filter-row">
-        <select
-          className="input-control albums-filter-select"
-          aria-label="按来源筛选"
-          value={sourceFilter}
-          onChange={(e) => setSourceFilter(e.target.value)}
-        >
-          <option value="all">全部来源</option>
-          {availableSources.map((src) => (
-            <option key={src} value={src}>
-              来源：{sourceDisplayLabel(src)}
-            </option>
-          ))}
-        </select>
-
-        <select
-          className="input-control albums-filter-select"
-          aria-label="按流派筛选"
-          value={genreFilter}
-          onChange={(e) => setGenreFilter(e.target.value)}
-        >
-          <option value="all">全部流派</option>
-          {availableGenres.map((genre) => (
-            <option key={genre} value={genre}>
-              {genre}
-            </option>
-          ))}
-        </select>
-
-        <select
-          className="input-control albums-filter-select"
-          aria-label="排序方式"
-          value={sortBy}
-          onChange={(e) => setSortBy(e.target.value as 'releaseDate' | 'topScore' | 'sourceCount')}
-        >
-          <option value="releaseDate">按发行日期</option>
-          <option value="topScore">按最高评分</option>
-          <option value="sourceCount">按来源数量</option>
-        </select>
-
-        {hasExtraFilters && (
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => {
-              setSourceFilter('all');
-              setGenreFilter('all');
-              setSortBy('releaseDate');
-            }}
-          >
-            重置筛选
-          </button>
-        )}
       </div>
 
       {visible.length > 0 ? (
@@ -963,7 +985,7 @@ function AlbumsPage({
         </div>
       ) : (
         <Empty
-          title={query || hasExtraFilters ? '当前分类没有匹配的专辑' : '当前分类暂无专辑'}
+          title={query || hasExtraFilters ? '当前筛选下没有匹配的专辑' : '当前分类暂无专辑'}
           action={
             <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
               {filter !== 'pending' && pendingMatchingCount > 0 && (
@@ -972,7 +994,7 @@ function AlbumsPage({
                   className="btn btn-primary btn-sm"
                   onClick={() => setFilter('pending')}
                 >
-                  查看 {pendingMatchingCount} 张发现与待核验专辑
+                  查看 {pendingMatchingCount} 张发现池专辑
                 </button>
               )}
               {(query || filter !== 'selected' || hasExtraFilters) && (
@@ -994,10 +1016,10 @@ function AlbumsPage({
           }
         >
           {filter === 'selected' && pendingMatchingCount > 0
-            ? '编辑类 RSS 推荐或单站尚未跨站达标的专辑位于「发现与待核验」中；若想让编辑媒体直接参与跨站计票，可在「设置 → 入选门槛 → 扩展来源与策展站点策略」开启计票。'
+            ? '单站评分或编辑推荐专辑正保存在「发现池」，待跨站补全后自动入选。'
             : query || hasExtraFilters
-              ? '试试放宽筛选条件或更换关键词。'
-              : '在 Chrome 打开 RYM、AOTY、Pitchfork 等站点页面，或等待每日自动巡检后新专会自动出现在这里。'}
+              ? '试试放宽来源、流派筛选或更换搜索词。'
+              : '打开 Chrome 浏览音乐榜单或等待每日自动巡检后，专辑会自动出现在这里。'}
         </Empty>
       )}
     </>
@@ -1070,40 +1092,48 @@ function PlaylistsPage({
         </div>
       </div>
 
-      {/* Explicit Monthly Playlist Rule Breakdown */}
-      <section className="monthly-rules-strip" aria-label="月度歌单生成规则">
-        <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', '--od-gap': '8px' } as React.CSSProperties}>
-          <strong style={{ fontSize: 'var(--text-sm)' }}>当月入单与简介规则</strong>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => goSettings('advanced')}>
-            当前引擎：{formatEngineBadge(aiSettings)}
-          </button>
-        </div>
-        <div className="monthly-rules-grid">
-          <div className="monthly-rule-step">
-            <span className="monthly-rule-num">01 · 口碑初筛</span>
-            <p className="monthly-rule-desc">从 AOTY / RYM / P4K 挑选近 {settings?.lookbackDays ?? 90} 天内高口碑且无评分分歧的专辑。</p>
+      <section className="compact-rules-bar" aria-label="月度歌单规则摘要">
+        <details>
+          <summary
+            className="od-row"
+            style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', cursor: 'pointer', listStyle: 'none' }}
+          >
+            <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
+              <span className="badge badge-neutral">{formatEngineBadge(aiSettings)}</span>
+              <span className="field-hint mono-num">每月上限 {maxAlbums} 张 · 近 {settings?.lookbackDays ?? 90} 天</span>
+              <span className="field-hint">{aiCurated ? 'AI 二次把关已开启' : '纯评分排入'}</span>
+            </div>
+            <span className="od-row field-hint" style={{ '--od-gap': '4px', fontSize: 'var(--text-xs)' } as React.CSSProperties}>
+              <ChevronRight size={13} className="ai-disclosure-chevron" />
+              <span>入单规则说明</span>
+            </span>
+          </summary>
+
+          <div className="monthly-rules-grid" style={{ marginTop: 'var(--sp-3)', paddingTop: 'var(--sp-3)', borderTop: '1px solid var(--line-subtle)' }}>
+            <div className="monthly-rule-step">
+              <span className="monthly-rule-num">01 · 口碑初筛</span>
+              <p className="monthly-rule-desc">从已开启站点筛选近 {settings?.lookbackDays ?? 90} 天内无评分分歧的入选新专。</p>
+            </div>
+            <div className="monthly-rule-step">
+              <span className="monthly-rule-num">02 · AI 入单把关</span>
+              <p className="monthly-rule-desc">
+                {aiCurated
+                  ? `结合品味画像筛选，单月最多精选 ${maxAlbums} 张风格契合作品。`
+                  : `按综合评分排入前 ${maxAlbums} 张。`}
+              </p>
+            </div>
+            <div className="monthly-rule-step">
+              <span className="monthly-rule-num">03 · 完整匹配与去重</span>
+              <p className="monthly-rule-desc">仅写入网易云唯一匹配完整专辑，自动跳过已隐藏与往月收录专辑。</p>
+            </div>
+            <div className="monthly-rule-step">
+              <span className="monthly-rule-num">04 · 连贯简介生成</span>
+              <p className="monthly-rule-desc">
+                {aiDesc ? 'AI 梳理本月主题脉络撰写连贯短评导语。' : '使用客观评分摘要作为歌单简介。'}
+              </p>
+            </div>
           </div>
-          <div className="monthly-rule-step">
-            <span className="monthly-rule-num">02 · AI 入单把关</span>
-            <p className="monthly-rule-desc">
-              {aiCurated
-                ? `已开启 AI 把关：结合品味画像淘汰风格碰撞专辑，单月最多精选 ${maxAlbums} 张。`
-                : `当前按评分权重排入前 ${maxAlbums} 张（可在「设置 → 连接与同步」开启 AI 把关）。`}
-            </p>
-          </div>
-          <div className="monthly-rule-step">
-            <span className="monthly-rule-num">03 · 完整匹配与去重</span>
-            <p className="monthly-rule-desc">仅写入网易云唯一匹配完整专辑，自动跳过已隐藏/不喜欢与往月已收录专辑。</p>
-          </div>
-          <div className="monthly-rule-step">
-            <span className="monthly-rule-num">04 · 连贯简介生成</span>
-            <p className="monthly-rule-desc">
-              {aiDesc
-                ? '同步前由 AI 梳理本月音乐主题与代表脉络撰写连贯短文，不再机械罗列分数清单。'
-                : '当前使用客观评分摘要简介（启用 AI 引擎后可写连贯月度导语）。'}
-            </p>
-          </div>
-        </div>
+        </details>
       </section>
 
       {draft && (

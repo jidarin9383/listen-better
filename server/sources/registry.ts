@@ -58,27 +58,43 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
     label: 'Bandcamp',
     name: 'Bandcamp Daily',
     role: 'editorial',
-    transport: 'rss',
+    transport: 'extension',
     origin: 'https://daily.bandcamp.com',
-    defaultFeedUrl: 'https://daily.bandcamp.com/feed'
+    defaultFeedUrl: 'https://daily.bandcamp.com/feed',
+    chartPatterns: [/^\/album-of-the-day\/?$/],
+    detailPatterns: [/^\/album-of-the-day\/[^/]+\/?$/]
   },
   {
     id: 'stereogum',
     label: 'Stereogum',
     name: 'Stereogum Album of the Week',
     role: 'editorial',
-    transport: 'rss',
+    transport: 'extension',
     origin: 'https://stereogum.com',
-    defaultFeedUrl: 'https://stereogum.com/category/reviews/album-of-the-week/feed'
+    defaultFeedUrl: 'https://stereogum.com/category/reviews/album-of-the-week/feed',
+    chartPatterns: [/^\/category\/reviews\/album-of-the-week(?:\/page\/\d+)?\/?$/],
+    detailPatterns: [
+      /^\/\d{4}\/\d{2}(?:\/\d{2})?\/[^/]+\/?$/,
+      /^\/\d+\/[^/]+\/reviews\/album-of-the-week\/?$/
+    ]
   },
   {
     id: 'the_quietus',
     label: 'Quietus',
     name: 'The Quietus',
     role: 'editorial',
-    transport: 'rss',
+    transport: 'extension',
     origin: 'https://thequietus.com',
-    defaultFeedUrl: 'https://thequietus.com/feed'
+    defaultFeedUrl: 'https://thequietus.com/feed',
+    chartPatterns: [
+      /^\/columns\/quietus-reviews\/album-of-the-week(?:\/page\/\d+)?\/?$/,
+      /^\/quietus-reviews\/?$/
+    ],
+    detailPatterns: [
+      /^\/quietus-reviews\/(?!album-of-the-week\/?$)[^/]+\/?$/,
+      /^\/quietus-reviews\/album-of-the-week\/[^/]+\/?$/,
+      /^\/columns\/quietus-reviews\/album-of-the-week\/[^/]+\/?$/
+    ]
   },
   {
     id: 'sputnikmusic',
@@ -143,7 +159,7 @@ export function customSourceIdForUrl(rawUrl: string): string {
 
 export function matchBuiltInSourceByUrl(
   rawUrl: string
-): { sourceId: string; kind: 'chart' | 'detail' } | null {
+): { sourceId: string; kind: 'chart' | 'detail' | 'rss' } | null {
   let u: URL;
   try {
     u = new URL(rawUrl);
@@ -159,19 +175,18 @@ export function matchBuiltInSourceByUrl(
     const sameOrigin =
       u.origin === def.origin ||
       (def.id === 'anydecentmusic' && (normalizedHost === 'anydecentmusic.com' || normalizedHost === 'www.anydecentmusic.com')) ||
-      (def.id === 'stereogum' && (normalizedHost === 'stereogum.com' || normalizedHost === 'www.stereogum.com'));
+      (def.id === 'stereogum' && (normalizedHost === 'stereogum.com' || normalizedHost === 'www.stereogum.com')) ||
+      (def.id === 'the_quietus' && (normalizedHost === 'thequietus.com' || normalizedHost === 'www.thequietus.com'));
     if (!sameOrigin && defOrigin.hostname !== normalizedHost) continue;
 
-    if (def.transport === 'rss' && def.defaultFeedUrl) {
-      if (u.pathname.includes('/feed') || u.pathname.endsWith('.xml') || u.pathname.endsWith('.rss')) {
-        return { sourceId: def.id, kind: 'chart' };
-      }
-    }
     if (def.chartPatterns?.some((p) => p.test(u.pathname))) {
       return { sourceId: def.id, kind: 'chart' };
     }
     if (def.detailPatterns?.some((p) => p.test(u.pathname))) {
       return { sourceId: def.id, kind: 'detail' };
+    }
+    if (def.defaultFeedUrl && (u.pathname.includes('/feed') || u.pathname.endsWith('.xml') || u.pathname.endsWith('.rss'))) {
+      return { sourceId: def.id, kind: 'rss' };
     }
   }
   return null;
@@ -187,50 +202,50 @@ export interface PatrolPreset {
 export const BUILTIN_PATROL_PRESETS: PatrolPreset[] = [
   {
     id: 'preset-bandcamp-daily',
-    label: 'Bandcamp Daily（RSS）',
-    description: '每日专辑推荐与独立厂牌深度乐评，NAS 无人值守直采',
+    label: 'Bandcamp Daily 每日专辑',
+    description: 'Album of the Day 专辑推荐专栏，零新闻杂讯直采',
     target: {
-      label: 'Bandcamp Daily RSS',
-      url: 'https://daily.bandcamp.com/feed',
+      label: 'Bandcamp Daily 每日专辑',
+      url: 'https://daily.bandcamp.com/album-of-the-day',
       sourceId: 'bandcamp_daily',
-      transport: 'rss',
+      transport: 'extension',
       enabled: true,
       cadence: 'daily',
-      parserMode: 'rss'
+      parserMode: 'builtin'
     }
   },
   {
     id: 'preset-stereogum',
-    label: 'Stereogum 本周专辑（RSS）',
-    description: '每周重点独立新专长评，NAS 无人值守直采',
+    label: 'Stereogum 本周专辑',
+    description: '每周重点独立新专长评，自动提取发行时间与乐评',
     target: {
-      label: 'Stereogum Album of the Week',
-      url: 'https://stereogum.com/category/reviews/album-of-the-week/feed',
+      label: 'Stereogum 本周专辑',
+      url: 'https://stereogum.com/category/reviews/album-of-the-week/',
       sourceId: 'stereogum',
-      transport: 'rss',
+      transport: 'extension',
       enabled: true,
       cadence: 'daily',
-      parserMode: 'rss'
+      parserMode: 'builtin'
     }
   },
   {
     id: 'preset-the-quietus',
-    label: 'The Quietus（RSS）',
-    description: '实验、电子、地下与前卫音乐编辑乐评，NAS 无人值守直采',
+    label: 'The Quietus 本周推荐',
+    description: '实验、电子、前卫与地下音乐编辑精选长评',
     target: {
-      label: 'The Quietus Feed',
-      url: 'https://thequietus.com/feed',
+      label: 'The Quietus 本周推荐',
+      url: 'https://thequietus.com/columns/quietus-reviews/album-of-the-week/',
       sourceId: 'the_quietus',
-      transport: 'rss',
+      transport: 'extension',
       enabled: true,
       cadence: 'daily',
-      parserMode: 'rss'
+      parserMode: 'builtin'
     }
   },
   {
     id: 'preset-sputnik',
-    label: 'Sputnikmusic Best Albums（扩展）',
-    description: '摇滚/金属/独立 5 分制乐迷与编辑榜单',
+    label: 'Sputnikmusic 年度高分榜',
+    description: '摇滚 / 金属 / 独立 5 分制乐迷与编辑榜单',
     target: {
       label: 'Sputnikmusic 年度榜',
       url: 'https://www.sputnikmusic.com/best/albums/{year}/',
@@ -242,23 +257,9 @@ export const BUILTIN_PATROL_PRESETS: PatrolPreset[] = [
     }
   },
   {
-    id: 'preset-adm',
-    label: 'AnyDecentMusic?（扩展）',
-    description: '全球 50+ 音乐媒体评分聚合近作榜',
-    target: {
-      label: 'AnyDecentMusic 首页聚合榜',
-      url: 'https://anydecentmusic.com/home.aspx',
-      sourceId: 'anydecentmusic',
-      transport: 'extension',
-      enabled: true,
-      cadence: 'daily',
-      parserMode: 'builtin'
-    }
-  },
-  {
     id: 'preset-douban',
-    label: '豆瓣音乐（扩展）',
-    description: '华语与东亚独立新专中文乐迷口碑榜',
+    label: '豆瓣音乐排行榜',
+    description: '华语与东亚独立新专榜单（详情页补抓自动获取 10 分制评分）',
     target: {
       label: '豆瓣音乐排行榜',
       url: 'https://music.douban.com/chart',
@@ -271,7 +272,7 @@ export const BUILTIN_PATROL_PRESETS: PatrolPreset[] = [
   },
   {
     id: 'preset-aoty-critic',
-    label: 'AOTY 媒体高分榜（扩展）',
+    label: 'AOTY 媒体高分榜',
     description: 'Album of the Year 媒体乐评评分聚合榜',
     target: {
       label: 'AOTY 媒体高分榜',
@@ -285,7 +286,7 @@ export const BUILTIN_PATROL_PRESETS: PatrolPreset[] = [
   },
   {
     id: 'preset-p4k-bnm',
-    label: 'Pitchfork Best New Albums（扩展）',
+    label: 'Pitchfork Best New Albums',
     description: 'Pitchfork 编辑精选 BNM 专辑列表',
     target: {
       label: 'Pitchfork Best New Albums',

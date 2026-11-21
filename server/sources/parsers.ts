@@ -7,6 +7,9 @@ export const origins: Record<string, string> = {
  aoty: 'https://www.albumoftheyear.org',
  rym: 'https://rateyourmusic.com',
  pitchfork: 'https://pitchfork.com',
+ bandcamp_daily: 'https://daily.bandcamp.com',
+ stereogum: 'https://stereogum.com',
+ the_quietus: 'https://thequietus.com',
  sputnikmusic: 'https://www.sputnikmusic.com',
  anydecentmusic: 'https://anydecentmusic.com',
  douban: 'https://music.douban.com'

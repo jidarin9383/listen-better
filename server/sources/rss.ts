@@ -5,6 +5,7 @@ import { sanitizeReviewSnippet } from '../../shared/review-evidence.js';
 import type { Album, CapturedStreamingLinks, ChartCapture, PatrolTarget, ReviewSnippet } from '../../shared/types.js';
 import { albumId } from '../policy.js';
 import { CaptureError, cleanImageUrl, extractStreamingLinks, isChallenge, normalizeBandcampUrl, parseReleaseDate } from './parsers.js';
+import { cleanCapturedAlbum } from './normalize.js';
 import { getSourceDefinition } from './registry.js';
 
 const MAX_RSS_BYTES = 2 * 1024 * 1024;
@@ -374,7 +375,7 @@ export function parseRssFeed(sourceId: string, xml: string, feedUrl: string): Ch
       if (snippet) snippets.push(snippet);
     }
 
-    byUrl.set(itemUrl, {
+    const cleaned = cleanCapturedAlbum({
       id: albumId(artist, title),
       artist,
       title,
@@ -401,6 +402,7 @@ export function parseRssFeed(sourceId: string, xml: string, feedUrl: string): Ch
         }
       ]
     });
+    if (cleaned) byUrl.set(itemUrl, cleaned);
   }
 
   return {

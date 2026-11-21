@@ -49,16 +49,14 @@ export function isCanonicalSourceDetailUrl(source: SourceName, url?: string | nu
     const parsed = new URL(url);
     if (parsed.username || parsed.password) return false;
     const def = getSourceDefinition(source);
-    if (def?.transport === 'rss') {
-      return parsed.protocol === 'https:' || parsed.protocol === 'http:';
-    }
     const expectedOrigin = def?.origin ?? origins[source];
     if (expectedOrigin) {
       const expectedHost = new URL(expectedOrigin).hostname.toLowerCase();
       const actualHost = parsed.hostname.toLowerCase();
-      const admMatch =
-        source === 'anydecentmusic' && (actualHost === 'anydecentmusic.com' || actualHost === 'www.anydecentmusic.com');
-      if (!admMatch && actualHost !== expectedHost) return false;
+      const wwwAliasMatch =
+        ['anydecentmusic', 'stereogum', 'the_quietus'].includes(source) &&
+        (actualHost === expectedHost || actualHost === `www.${expectedHost}` || `www.${actualHost}` === expectedHost);
+      if (!wwwAliasMatch && actualHost !== expectedHost) return false;
     }
     if (def?.detailPatterns?.length) {
       return def.detailPatterns.some((p) => p.test(parsed.pathname));

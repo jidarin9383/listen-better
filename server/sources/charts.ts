@@ -2,7 +2,20 @@ import { load } from 'cheerio';
 import type { Album, CapturedStreamingLinks, ChartCapture, SourceName } from '../../shared/types.js';
 import { albumId } from '../policy.js';
 import { CaptureError, origins, parseReleaseDate, parseVotes, isChallenge, parseAoty, parseRym, parsePitchfork, parsePitchforkIndex, cleanImageUrl, extractStreamingLinks } from './parsers.js';
-import { parseAdmChart, parseAdmDetail, parseDoubanChart, parseDoubanDetail, parseSputnikChart, parseSputnikDetail } from './site-parsers.js';
+import {
+  parseAdmChart,
+  parseAdmDetail,
+  parseBandcampDailyChart,
+  parseBandcampDailyDetail,
+  parseDoubanChart,
+  parseDoubanDetail,
+  parseQuietusChart,
+  parseQuietusDetail,
+  parseSputnikChart,
+  parseSputnikDetail,
+  parseStereogumChart,
+  parseStereogumDetail
+} from './site-parsers.js';
 
 export { CaptureError };
 function canonical(value:string, origin:string, pattern:RegExp, pageParam?:string):string {
@@ -139,6 +152,33 @@ export function parseCapturedPage(source:SourceName,html:string,pageUrl:string):
   }
   if(/^\/subject\/\d+\/?$/.test(u.pathname))return parseDoubanDetail(html,pageUrl);
   return parseDoubanChart(html,pageUrl);
+ }
+ if(source==='bandcamp_daily'){
+  let u:URL;
+  try{u=new URL(pageUrl,origins.bandcamp_daily);}catch{throw new CaptureError('页面或专辑链接不属于受支持的来源');}
+  if(u.hostname.toLowerCase()!=='daily.bandcamp.com'){
+   throw new CaptureError('页面或专辑链接不属于受支持的来源');
+  }
+  if(/^\/album-of-the-day\/[^/]+\/?$/.test(u.pathname))return parseBandcampDailyDetail(html,pageUrl);
+  return parseBandcampDailyChart(html,pageUrl);
+ }
+ if(source==='stereogum'){
+  let u:URL;
+  try{u=new URL(pageUrl,origins.stereogum);}catch{throw new CaptureError('页面或专辑链接不属于受支持的来源');}
+  if(!['stereogum.com','www.stereogum.com'].includes(u.hostname.toLowerCase())){
+   throw new CaptureError('页面或专辑链接不属于受支持的来源');
+  }
+  if(/^\/category\/reviews\/album-of-the-week(?:\/page\/\d+)?\/?$/.test(u.pathname))return parseStereogumChart(html,pageUrl);
+  return parseStereogumDetail(html,pageUrl);
+ }
+ if(source==='the_quietus'){
+  let u:URL;
+  try{u=new URL(pageUrl,origins.the_quietus);}catch{throw new CaptureError('页面或专辑链接不属于受支持的来源');}
+  if(!['thequietus.com','www.thequietus.com'].includes(u.hostname.toLowerCase())){
+   throw new CaptureError('页面或专辑链接不属于受支持的来源');
+  }
+  if(/^\/(?:columns\/)?quietus-reviews\/(?:album-of-the-week(?:\/page\/\d+)?)?\/?$/.test(u.pathname))return parseQuietusChart(html,pageUrl);
+  return parseQuietusDetail(html,pageUrl);
  }
  const origin=origins[source];
  if(!origin)throw new CaptureError('暂不支持该内置来源解析');

@@ -12,7 +12,10 @@ const SOURCE_BACKFILL_PRIORITY: Record<string, number> = {
  rym: 2,
  sputnikmusic: 3,
  anydecentmusic: 4,
- douban: 5
+ douban: 5,
+ bandcamp_daily: 6,
+ stereogum: 7,
+ the_quietus: 8
 };
 
 const TOKEN_KEY='extension-token';
@@ -44,7 +47,7 @@ export function capturableSource(value:string, customOrigins?: Set<string>):Sour
  let url:URL;try{url=new URL(value);}catch{return null;}
  if(url.username||url.password)return null;
  const builtIn=matchBuiltInSourceByUrl(url.href);
- if(builtIn && getSourceDefinition(builtIn.sourceId)?.transport==='extension'){
+ if(builtIn && builtIn.kind!=='rss' && getSourceDefinition(builtIn.sourceId)?.transport==='extension'){
   return builtIn.sourceId;
  }
  if(customOrigins?.has(url.origin) && (url.protocol==='https:'||url.protocol==='http:')){
@@ -67,6 +70,7 @@ export function selectDetailBackfillTargets(
   if (a.decision?.status === 'selected' && !a.admittedMonth) return 1;
   if (a.decision?.status === 'selected') return 2;
   if (a.decision?.status === 'pending' && (a.decision.qualifyingSources?.length ?? 0) >= 1) return 3;
+  if (a.sources.some((s) => s.source === 'douban' && s.score === null && !s.detailCaptured)) return 3;
   return 99;
  };
  const prioritized = active

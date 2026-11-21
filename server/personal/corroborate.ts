@@ -1,4 +1,4 @@
-import { dedupeCollaborativeAlbums, primaryArtistNorm } from '../capture.js';
+import { dedupeCollaborativeAlbums, isEditorialOnlyAlbum, primaryArtistNorm } from '../capture.js';
 import { decide, todayInTimezone } from '../policy.js';
 import { origins, normalizeIdentity } from '../sources/parsers.js';
 import type { Album } from '../../shared/types.js';
@@ -228,16 +228,21 @@ export async function autoCorroborateAlbums(
 
   // Stage 1: Merge collaborative artist variants of the same release
   const deduped = dedupeCollaborativeAlbums(originalAlbums);
-  const albums = deduped.albums;
-  const mergedDuplicates = deduped.mergedCount;
+  let albums = deduped.albums;
+  let mergedDuplicates = deduped.mergedCount;
   let dirtyAlbums = mergedDuplicates > 0;
 
   let datesOrFormatsFilled = 0;
   let directUrlsResolved = 0;
 
-  // Public catalog (iTunes Search + Deezer fallback) releaseDate & format backfill
+  // Public catalog (iTunes Search + Deezer fallback) releaseDate, cover & format corroboration
   const catalogTargets = albums
-    .filter((a) => !a.excluded && (!a.releaseDate || a.format === 'Unknown') && !isCachedFresh(`cat_miss:${a.id}`))
+    .filter(
+      (a) =>
+        !a.excluded &&
+        (!a.releaseDate || a.format === 'Unknown' || (isEditorialOnlyAlbum(a) && !isCachedFresh(`cat_verified:${a.id}`))) &&
+        !isCachedFresh(`cat_miss:${a.id}`)
+    )
     .sort((a, b) => {
       const da = decide(a, settings, today);
       const dbDec = decide(b, settings, today);
@@ -269,6 +274,12 @@ export async function autoCorroborateAlbums(
       if (!alb.releaseDate && meta.releaseDate) {
         alb.releaseDate = meta.releaseDate;
         filled = true;
+      } else if (isEditorialOnlyAlbum(alb) && meta.releaseDate && alb.releaseDate && alb.releaseDate !== meta.releaseDate) {
+        const diffDays = Math.abs(Date.parse(`${meta.releaseDate}T00:00:00Z`) - Date.parse(`${alb.releaseDate}T00:00:00Z`)) / 86_400_000;
+        if (Number.isFinite(diffDays) && diffDays <= 90) {
+          alb.releaseDate = meta.releaseDate;
+          filled = true;
+        }
       }
       if (alb.format === 'Unknown' && meta.format !== 'Unknown') {
         alb.format = meta.format;
@@ -278,12 +289,22 @@ export async function autoCorroborateAlbums(
         alb.coverUrl = meta.coverUrl;
         dirtyAlbums = true;
       }
+      pendingCacheWrites.set(`cat_verified:${alb.id}`, { status: 'ok', payload: {} });
     }
     if (filled) {
       datesOrFormatsFilled++;
       dirtyAlbums = true;
     } else if (!meta) {
       pendingCacheWrites.set(`cat_miss:${alb.id}`, { status: 'not_found', payload: {} });
+    }
+  }
+
+  if (datesOrFormatsFilled > 0) {
+    const postDeduped = dedupeCollaborativeAlbums(albums);
+    if (postDeduped.mergedCount > 0) {
+      albums = postDeduped.albums;
+      mergedDuplicates += postDeduped.mergedCount;
+      dirtyAlbums = true;
     }
   }
 

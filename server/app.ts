@@ -15,8 +15,9 @@ import { NeteaseClient } from './netease.js';
 import { Runner } from './runner.js';
 import { Scheduler } from './scheduler.js';
 import { decide, todayInTimezone } from './policy.js';
-import { saveCapture, mergeCaptureConflict } from './capture.js';
+import { saveCapture, mergeCaptureConflict, dedupeCollaborativeAlbums } from './capture.js';
 import { CaptureError } from './sources/charts.js';
+import { cleanAlbumTitle, cleanArtistName, isLikelyNonAlbumArticle, normalizeGenres } from './sources/normalize.js';
 import { parseCustomCapturedPage } from './sources/custom-parser.js';
 import { getSourceDefinition } from './sources/registry.js';
 import { PatrolService } from './patrol.js';
@@ -132,6 +133,47 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  const telegram=new TelegramService({store,runner,getExtensionState:()=>extension.state(store.albums()),fetchImpl:options.telegramFetch,enablePolling:options.scheduler!==false});
  const automation=options.scheduler===false?null:new AutomationCoordinator({store,aiClient,reviewQueue,runner,netease,telegram});
  const patrol=new PatrolService(store,extension,{fetchImpl:options.patrolFetch,skipDns:options.skipPatrolDns,llm:aiClient,automation:automation??undefined});
+ if(store.getValue('patrol-unified-ext-v1')!=='true'){
+  patrol.migrateLegacyBuiltInRssTargets();
+  store.setValue('patrol-unified-ext-v1','true');
+ }
+ if(store.getValue('albums-normalized-clean-v1')!=='true'){
+  store.transaction(()=>{
+   const existing=store.albums();
+   if(existing.length>0){
+    const curSettings=store.settings();
+    const today=todayInTimezone(curSettings.schedule.timezone);
+    const playlistIds=new Set(store.playlists().flatMap(p=>p.albumIds));
+    const cleaned=existing
+     .filter(a=>{
+      const allScoreless=a.sources.length>0&&a.sources.every(s=>s.score===null);
+      const isPendingNonAlbum=
+       allScoreless&&
+       (!a.listeningStatus||a.listeningStatus==='unheard')&&
+       !a.excluded&&
+       !playlistIds.has(a.id)&&
+       a.decision?.status!=='selected'&&
+       isLikelyNonAlbumArticle(a.artist,a.title,a.sources[0]?.url);
+      return !isPendingNonAlbum;
+     })
+     .map(a=>{
+      const artist=cleanArtistName(a.artist)||a.artist;
+      const title=cleanAlbumTitle(a.title)||a.title;
+      return {
+       ...a,
+       artist,
+       title,
+       genres:normalizeGenres(a.genres,artist,title)
+      };
+     });
+    const deduped=dedupeCollaborativeAlbums(cleaned);
+    const evaluated=deduped.albums.map(a=>({...a,decision:decide(a,curSettings,today)}));
+    store.saveAlbums(evaluated);
+    store.setValue('latest-preview','');
+   }
+   store.setValue('albums-normalized-clean-v1','true');
+  });
+ }
  telegram.setAutomation(automation);
  const scheduler=automation?new Scheduler(store,()=>automation.triggerNow()):null;
  automation?.bootstrapIfNeeded();

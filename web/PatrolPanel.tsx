@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, FlaskConical, LoaderCircle, Plus, Radio, Rss, Trash2 } from 'lucide-react';
+import { ChevronRight, FlaskConical, LoaderCircle, Plus, Radio, Rss, Trash2 } from 'lucide-react';
 import type { Album, PatrolSelectorConfig, PatrolTarget } from '../shared/types';
 import { getWebSourceLabel } from './sourceMeta';
 
@@ -20,6 +20,8 @@ interface PatrolTestPreview {
 interface Props {
   request<T>(path: string, body?: unknown, method?: string): Promise<T>;
   onTargetsUpdated(): Promise<void>;
+  notify?: (msg: string) => void;
+  reportError?: (msg: string) => void;
 }
 
 const STATE_TEXT: Record<'ok' | 'challenge' | 'error', string> = {
@@ -28,20 +30,29 @@ const STATE_TEXT: Record<'ok' | 'challenge' | 'error', string> = {
   error: '失败'
 };
 
-export function PatrolPanel({ request, onTargetsUpdated }: Props) {
+function looksLikeFeedUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return /\/feed\/?$/i.test(u.pathname) || /\.(?:xml|rss|atom)$/i.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+export function PatrolPanel({ request, onTargetsUpdated, notify, reportError }: Props) {
   const [targets, setTargets] = useState<PatrolTarget[]>([]);
   const [presets, setPresets] = useState<PatrolPreset[]>([]);
   const [busy, setBusy] = useState('');
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const [localError, setLocalError] = useState('');
 
   // Custom site form state
   const [showAdd, setShowAdd] = useState(false);
   const [label, setLabel] = useState('');
   const [url, setUrl] = useState('');
-  const [transport, setTransport] = useState<'rss' | 'extension'>('rss');
+  const [transport, setTransport] = useState<'rss' | 'extension'>('extension');
   const [cadence, setCadence] = useState<'daily' | 'weekly'>('daily');
-  const [parserMode, setParserMode] = useState<PatrolTarget['parserMode']>('rss');
+  const [parserMode, setParserMode] = useState<PatrolTarget['parserMode']>('selector');
+  const [transportOverridden, setTransportOverridden] = useState(false);
   const [itemSelector, setItemSelector] = useState('');
   const [titleSelector, setTitleSelector] = useState('');
   const [artistSelector, setArtistSelector] = useState('');
@@ -59,17 +70,38 @@ export function PatrolPanel({ request, onTargetsUpdated }: Props) {
     void load().catch(() => {});
   }, [load]);
 
-  async function addPreset(preset: PatrolPreset) {
-    setBusy(preset.id);
-    setError('');
-    setNotice('');
+  function emitError(msg: string) {
+    setLocalError(msg);
+    reportError?.(msg);
+  }
+
+  function emitNotice(msg: string) {
+    setLocalError('');
+    notify?.(msg);
+  }
+
+  async function togglePresetOrTarget(preset: PatrolPreset, existing?: PatrolTarget) {
+    const key = existing ? `toggle-${existing.id}` : preset.id;
+    setBusy(key);
+    setLocalError('');
     try {
-      const res = await request<{ targets: PatrolTarget[] }>('/patrol/targets', preset.target, 'POST');
-      setTargets(res.targets);
-      setNotice(`已添加「${preset.label}」到巡检列表。`);
+      if (existing) {
+        const nextEnabled = !existing.enabled;
+        const res = await request<{ targets: PatrolTarget[] }>(
+          `/patrol/targets/${encodeURIComponent(existing.id)}`,
+          { ...existing, enabled: nextEnabled },
+          'PUT'
+        );
+        setTargets(res.targets);
+        emitNotice(`${nextEnabled ? '已启用' : '已暂停'}「${existing.label}」。`);
+      } else {
+        const res = await request<{ targets: PatrolTarget[] }>('/patrol/targets', preset.target, 'POST');
+        setTargets(res.targets);
+        emitNotice(`已开启「${preset.label}」巡检。`);
+      }
       await onTargetsUpdated();
     } catch (e) {
-      setError(e instanceof Error ? e.message : '添加预设站点失败');
+      emitError(e instanceof Error ? e.message : '更新站点状态失败');
     } finally {
       setBusy('');
     }
@@ -77,18 +109,19 @@ export function PatrolPanel({ request, onTargetsUpdated }: Props) {
 
   async function toggleTarget(target: PatrolTarget) {
     setBusy(`toggle-${target.id}`);
-    setError('');
-    setNotice('');
+    setLocalError('');
     try {
+      const nextEnabled = !target.enabled;
       const res = await request<{ targets: PatrolTarget[] }>(
         `/patrol/targets/${encodeURIComponent(target.id)}`,
-        { ...target, enabled: !target.enabled },
+        { ...target, enabled: nextEnabled },
         'PUT'
       );
       setTargets(res.targets);
+      emitNotice(`${nextEnabled ? '已启用' : '已暂停'}「${target.label}」。`);
       await onTargetsUpdated();
     } catch (e) {
-      setError(e instanceof Error ? e.message : '更新状态失败');
+      emitError(e instanceof Error ? e.message : '更新状态失败');
     } finally {
       setBusy('');
     }
@@ -96,15 +129,14 @@ export function PatrolPanel({ request, onTargetsUpdated }: Props) {
 
   async function deleteTarget(target: PatrolTarget) {
     setBusy(`del-${target.id}`);
-    setError('');
-    setNotice('');
+    setLocalError('');
     try {
       const res = await request<{ targets: PatrolTarget[] }>(`/patrol/targets/${encodeURIComponent(target.id)}`, {}, 'DELETE');
       setTargets(res.targets);
-      setNotice(`已移除巡检页面「${target.label}」。`);
+      emitNotice(`已移除自定义页面「${target.label}」。`);
       await onTargetsUpdated();
     } catch (e) {
-      setError(e instanceof Error ? e.message : '移除失败');
+      emitError(e instanceof Error ? e.message : '移除失败');
     } finally {
       setBusy('');
     }
@@ -112,8 +144,7 @@ export function PatrolPanel({ request, onTargetsUpdated }: Props) {
 
   async function runRssNow() {
     setBusy('rss-run');
-    setError('');
-    setNotice('');
+    setLocalError('');
     try {
       const res = await request<{ targetsChecked: number; targetsSucceeded: number; added: number; updated: number }>(
         '/patrol/rss/run',
@@ -121,11 +152,9 @@ export function PatrolPanel({ request, onTargetsUpdated }: Props) {
       );
       await load();
       await onTargetsUpdated();
-      setNotice(
-        `RSS 巡检完成：检查 ${res.targetsChecked} 项（成功 ${res.targetsSucceeded}），新增 ${res.added} 张、更新 ${res.updated} 张。`
-      );
+      emitNotice(`订阅刷新完成：${res.targetsSucceeded}/${res.targetsChecked} 成功，新增 ${res.added} 张、更新 ${res.updated} 张。`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'RSS 巡检失败');
+      emitError(e instanceof Error ? e.message : 'RSS 刷新失败');
     } finally {
       setBusy('');
     }
@@ -143,12 +172,11 @@ export function PatrolPanel({ request, onTargetsUpdated }: Props) {
 
   async function testPreview() {
     if (!url.trim()) {
-      setError('请先填写目标页面或 RSS URL');
+      emitError('请先填写目标网址');
       return;
     }
     setBusy('test');
-    setError('');
-    setNotice('');
+    setLocalError('');
     setPreview(null);
     try {
       const res = await request<PatrolTestPreview>('/patrol/test', {
@@ -160,7 +188,7 @@ export function PatrolPanel({ request, onTargetsUpdated }: Props) {
       });
       setPreview(res);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '试抓预览失败');
+      emitError(e instanceof Error ? e.message : '试抓预览失败');
     } finally {
       setBusy('');
     }
@@ -169,8 +197,7 @@ export function PatrolPanel({ request, onTargetsUpdated }: Props) {
   async function submitCustom(e: React.FormEvent) {
     e.preventDefault();
     setBusy('add-custom');
-    setError('');
-    setNotice('');
+    setLocalError('');
     try {
       const res = await request<{ targets: PatrolTarget[] }>(
         '/patrol/targets',
@@ -194,151 +221,67 @@ export function PatrolPanel({ request, onTargetsUpdated }: Props) {
       setScoreSelector('');
       setSampleHtml('');
       setPreview(null);
+      setTransportOverridden(false);
       setShowAdd(false);
-      setNotice('已保存自定义巡检目标；若为浏览器扩展站点，别忘了在 Chrome 扩展设置页点击域名授权。');
+      emitNotice(
+        transport === 'rss'
+          ? '已添加自定义订阅源。'
+          : '已添加自定义巡检页面（请在扩展设置页点击该域名授权）。'
+      );
       await onTargetsUpdated();
     } catch (e) {
-      setError(e instanceof Error ? e.message : '保存自定义巡检页面失败');
+      emitError(e instanceof Error ? e.message : '保存自定义站点失败');
     } finally {
       setBusy('');
     }
   }
 
-  const existingUrls = new Set(targets.map((t) => t.url));
   const enabledCount = targets.filter((t) => t.enabled).length;
-  const rssTargets = targets.filter((t) => t.transport === 'rss');
-  const extTargets = targets.filter((t) => t.transport === 'extension');
+  const presetByUrl = new Map(presets.map((p) => [p.target.url, p]));
+  const targetByUrl = new Map(targets.map((t) => [t.url, t]));
+  const activeRssTargets = targets.filter((t) => t.transport === 'rss' && t.enabled);
 
-  const renderGroup = (title: string, list: PatrolTarget[]) => {
-    if (!list.length) return null;
-    return (
-      <div className="od-stack" style={{ '--od-gap': '6px' } as React.CSSProperties}>
-        <span className="field-hint" style={{ fontWeight: 600 }}>
-          {title}（{list.length}）
-        </span>
-        {list.map((t) => (
-          <div
-            key={t.id}
-            className="od-row"
-            style={{
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: '8px',
-              padding: '8px 10px',
-              background: 'var(--bg-canvas)',
-              border: '1px solid var(--line-subtle)',
-              borderRadius: 'var(--radius-sm)',
-              fontSize: 'var(--text-xs)'
-            }}
-          >
-            <div style={{ minWidth: 0, flex: '1 1 260px' }}>
-              <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
-                <input
-                  type="checkbox"
-                  checked={t.enabled}
-                  disabled={!!busy}
-                  aria-label={`启用 ${t.label}`}
-                  onChange={() => void toggleTarget(t)}
-                />
-                <strong>{t.label}</strong>
-                <span className="badge badge-neutral" style={{ fontSize: '10px' }}>
-                  {getWebSourceLabel(t.sourceId)}
-                </span>
-                <span className="badge badge-neutral" style={{ fontSize: '10px' }}>
-                  {t.cadence === 'weekly' ? '每周' : '每日'}
-                </span>
-                {t.lastState && (
-                  <span
-                    className={`badge ${t.lastState === 'ok' ? 'badge-pass' : t.lastState === 'challenge' ? 'badge-watch' : 'badge-excluded'}`}
-                    style={{ fontSize: '10px' }}
-                  >
-                    {STATE_TEXT[t.lastState]}
-                  </span>
-                )}
-              </div>
-              <div className="field-hint mono-num" style={{ wordBreak: 'break-all', marginTop: '2px' }}>
-                {t.url}
-              </div>
-              {t.lastMessage && (
-                <div className="field-hint" style={{ marginTop: '2px' }}>
-                  {t.lastMessage}
-                </div>
-              )}
-            </div>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={!!busy}
-              aria-label={`删除 ${t.label}`}
-              onClick={() => void deleteTarget(t)}
-            >
-              <Trash2 size={12} />
-            </button>
-          </div>
-        ))}
-      </div>
-    );
-  };
+  // Build unified card list:
+  // 1) All targets that are NOT in presets (i.e. core RYM/AOTY/P4K targets + user custom targets)
+  // 2) Followed by all built-in presets merged with their current target state
+  const nonPresetTargets = targets.filter((t) => !presetByUrl.has(t.url));
 
   return (
-    <div className="od-stack" style={{ '--od-gap': '12px', marginTop: 'var(--sp-4)', paddingTop: 'var(--sp-4)', borderTop: '1px solid var(--line-subtle)' } as React.CSSProperties}>
+    <div
+      className="od-stack"
+      style={{
+        '--od-gap': '14px',
+        marginTop: 'var(--sp-4)',
+        paddingTop: 'var(--sp-4)',
+        borderTop: '1px solid var(--line-subtle)'
+      } as React.CSSProperties}
+    >
       <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
         <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
           <Radio size={15} />
-          <strong style={{ fontSize: 'var(--text-sm)' }}>多站点巡检与 RSS 订阅管理</strong>
+          <strong style={{ fontSize: 'var(--text-sm)' }}>巡检站点与榜单</strong>
           <span className="field-hint mono-num">已启用 {enabledCount} / 24 页</span>
         </div>
 
         <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
-          {rssTargets.length > 0 && (
+          {activeRssTargets.length > 0 && (
             <button type="button" className="btn btn-secondary btn-sm" disabled={!!busy} onClick={() => void runRssNow()}>
               {busy === 'rss-run' ? <LoaderCircle size={13} className="spin" /> : <Rss size={13} />}
-              <span>立即巡检 RSS</span>
+              <span>立即刷新自定义订阅</span>
             </button>
           )}
           <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowAdd((v) => !v)}>
             <Plus size={13} />
-            <span>{showAdd ? '收起自定义' : '添加自定义网站'}</span>
+            <span>{showAdd ? '收起' : '添加自定义站点'}</span>
           </button>
         </div>
       </div>
 
-      {presets.length > 0 && (
-        <div className="od-stack" style={{ '--od-gap': '6px' } as React.CSSProperties}>
-          <span className="field-hint">一键添加精选音乐站点与编辑 RSS 订阅</span>
-          <div className="patrol-preset-grid">
-            {presets.map((p) => {
-              const added = existingUrls.has(p.target.url);
-              return (
-                <div key={p.id} className="patrol-preset-card">
-                  <div className="od-row" style={{ justifyContent: 'space-between', gap: '6px' }}>
-                    <strong style={{ fontSize: 'var(--text-xs)' }}>{p.label}</strong>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      disabled={added || !!busy}
-                      onClick={() => void addPreset(p)}
-                    >
-                      {busy === p.id ? <LoaderCircle size={12} className="spin" /> : added ? <Check size={12} /> : <Plus size={12} />}
-                      <span>{added ? '已添加' : '添加'}</span>
-                    </button>
-                  </div>
-                  <span className="field-hint" style={{ fontSize: '11px' }}>
-                    {p.description}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
       {showAdd && (
-        <form className="rule-source-box od-stack" style={{ '--od-gap': '10px' } as React.CSSProperties} onSubmit={(e) => void submitCustom(e)}>
-          <strong style={{ fontSize: 'var(--text-xs)' }}>添加自定义巡检网站或 RSS 订阅</strong>
+        <form className="rule-source-box od-stack" style={{ '--od-gap': '12px' } as React.CSSProperties} onSubmit={(e) => void submitCustom(e)}>
           <div className="od-grid" style={{ '--od-cols': 2, '--od-gap': '10px' } as React.CSSProperties}>
             <label className="form-field">
-              <span className="field-label">显示名称</span>
+              <span className="field-label">站点名称</span>
               <input
                 type="text"
                 className="input-control"
@@ -349,124 +292,147 @@ export function PatrolPanel({ request, onTargetsUpdated }: Props) {
               />
             </label>
             <label className="form-field">
-              <span className="field-label">页面或 RSS 地址</span>
+              <span className="field-label">榜单或文章页网址</span>
               <input
                 type="url"
                 className="input-control mono-num"
-                placeholder="https://example.com/feed"
+                placeholder="https://example.com/reviews"
                 required
                 value={url}
-                onChange={(e) => setUrl(e.target.value)}
-              />
-            </label>
-          </div>
-
-          <div className="od-grid" style={{ '--od-cols': 3, '--od-gap': '10px' } as React.CSSProperties}>
-            <label className="form-field">
-              <span className="field-label">采集方式</span>
-              <select
-                className="input-control"
-                value={transport}
                 onChange={(e) => {
-                  const v = e.target.value as 'rss' | 'extension';
-                  setTransport(v);
-                  setParserMode(v === 'rss' ? 'rss' : 'selector');
+                  const nextUrl = e.target.value;
+                  setUrl(nextUrl);
+                  if (!transportOverridden) {
+                    const isFeed = looksLikeFeedUrl(nextUrl);
+                    setTransport(isFeed ? 'rss' : 'extension');
+                    setParserMode(isFeed ? 'rss' : 'selector');
+                  }
                 }}
-              >
-                <option value="rss">NAS 无人值守 RSS</option>
-                <option value="extension">浏览器扩展巡检</option>
-              </select>
-            </label>
-            <label className="form-field">
-              <span className="field-label">巡检频率</span>
-              <select
-                className="input-control"
-                value={cadence}
-                onChange={(e) => setCadence(e.target.value as 'daily' | 'weekly')}
-              >
-                <option value="daily">每日</option>
-                <option value="weekly">每周</option>
-              </select>
-            </label>
-            <label className="form-field">
-              <span className="field-label">解析模式</span>
-              <select
-                className="input-control"
-                value={parserMode}
-                onChange={(e) => setParserMode(e.target.value as PatrolTarget['parserMode'])}
-              >
-                <option value="rss">RSS / Atom 解析</option>
-                <option value="builtin">内置站点适配器</option>
-                <option value="selector">CSS 选择器 + JSON-LD</option>
-                <option value="ai_extract">AI 结构化提取（不捏造评分）</option>
-              </select>
+              />
             </label>
           </div>
 
-          {transport === 'extension' && parserMode === 'selector' && (
-            <div className="od-grid" style={{ '--od-cols': 2, '--od-gap': '10px' } as React.CSSProperties}>
-              <label className="form-field">
-                <span className="field-label">列表条目选择器（必填）</span>
-                <input
-                  type="text"
-                  className="input-control mono-num"
-                  placeholder=".review-item"
-                  value={itemSelector}
-                  onChange={(e) => setItemSelector(e.target.value)}
-                />
-              </label>
-              <label className="form-field">
-                <span className="field-label">专辑标题选择器（必填）</span>
-                <input
-                  type="text"
-                  className="input-control mono-num"
-                  placeholder=".album-title"
-                  value={titleSelector}
-                  onChange={(e) => setTitleSelector(e.target.value)}
-                />
-              </label>
-              <label className="form-field">
-                <span className="field-label">艺人选择器（可选）</span>
-                <input
-                  type="text"
-                  className="input-control mono-num"
-                  placeholder=".artist-name"
-                  value={artistSelector}
-                  onChange={(e) => setArtistSelector(e.target.value)}
-                />
-              </label>
-              <label className="form-field">
-                <span className="field-label">评分选择器（可选）</span>
-                <input
-                  type="text"
-                  className="input-control mono-num"
-                  placeholder=".score"
-                  value={scoreSelector}
-                  onChange={(e) => setScoreSelector(e.target.value)}
-                />
-              </label>
-            </div>
-          )}
+          <details>
+            <summary style={{ cursor: 'pointer', fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--ink-secondary)' }}>
+              <span className="od-row" style={{ display: 'inline-flex', '--od-gap': '4px' } as React.CSSProperties}>
+                <ChevronRight size={13} />
+                <span>高级解析选项（可选 · 默认自动识别网页 / Schema.org / RSS）</span>
+              </span>
+            </summary>
 
-          {transport === 'extension' && (
-            <label className="form-field">
-              <span className="field-label">测试 HTML（可选：试抓预览时粘贴页面源码）</span>
-              <textarea
-                rows={3}
-                className="textarea-control mono-num"
-                style={{ fontSize: 'var(--text-xs)' }}
-                placeholder="若要直接试抓浏览器网页，可粘贴页面 HTML（Ctrl+U / DevTools 复制）…"
-                value={sampleHtml}
-                onChange={(e) => setSampleHtml(e.target.value)}
-              />
-            </label>
-          )}
+            <div className="od-stack" style={{ '--od-gap': '10px', marginTop: 'var(--sp-3)' } as React.CSSProperties}>
+              <div className="od-grid" style={{ '--od-cols': 3, '--od-gap': '10px' } as React.CSSProperties}>
+                <label className="form-field">
+                  <span className="field-label">采集方式</span>
+                  <select
+                    className="select-control"
+                    value={transport}
+                    onChange={(e) => {
+                      const v = e.target.value as 'rss' | 'extension';
+                      setTransportOverridden(true);
+                      setTransport(v);
+                      setParserMode(v === 'rss' ? 'rss' : 'selector');
+                    }}
+                  >
+                    <option value="extension">Chrome 扩展巡检</option>
+                    <option value="rss">RSS / Atom 订阅</option>
+                  </select>
+                </label>
+                <label className="form-field">
+                  <span className="field-label">巡检频率</span>
+                  <select
+                    className="select-control"
+                    value={cadence}
+                    onChange={(e) => setCadence(e.target.value as 'daily' | 'weekly')}
+                  >
+                    <option value="daily">每日</option>
+                    <option value="weekly">每周</option>
+                  </select>
+                </label>
+                <label className="form-field">
+                  <span className="field-label">解析模式</span>
+                  <select
+                    className="select-control"
+                    value={parserMode}
+                    onChange={(e) => setParserMode(e.target.value as PatrolTarget['parserMode'])}
+                  >
+                    <option value="selector">CSS 选择器 + JSON-LD</option>
+                    <option value="builtin">内置站点适配器</option>
+                    <option value="ai_extract">AI 结构化提取</option>
+                    <option value="rss">RSS / Atom 解析</option>
+                  </select>
+                </label>
+              </div>
+
+              {transport === 'extension' && parserMode === 'selector' && (
+                <div className="od-grid" style={{ '--od-cols': 2, '--od-gap': '10px' } as React.CSSProperties}>
+                  <label className="form-field">
+                    <span className="field-label">列表条目选择器</span>
+                    <input
+                      type="text"
+                      className="input-control mono-num"
+                      placeholder=".review-item"
+                      value={itemSelector}
+                      onChange={(e) => setItemSelector(e.target.value)}
+                    />
+                  </label>
+                  <label className="form-field">
+                    <span className="field-label">专辑标题选择器</span>
+                    <input
+                      type="text"
+                      className="input-control mono-num"
+                      placeholder=".album-title"
+                      value={titleSelector}
+                      onChange={(e) => setTitleSelector(e.target.value)}
+                    />
+                  </label>
+                  <label className="form-field">
+                    <span className="field-label">艺人选择器（可选）</span>
+                    <input
+                      type="text"
+                      className="input-control mono-num"
+                      placeholder=".artist-name"
+                      value={artistSelector}
+                      onChange={(e) => setArtistSelector(e.target.value)}
+                    />
+                  </label>
+                  <label className="form-field">
+                    <span className="field-label">评分选择器（可选）</span>
+                    <input
+                      type="text"
+                      className="input-control mono-num"
+                      placeholder=".score"
+                      value={scoreSelector}
+                      onChange={(e) => setScoreSelector(e.target.value)}
+                    />
+                  </label>
+                </div>
+              )}
+
+              {transport === 'extension' && (
+                <label className="form-field">
+                  <span className="field-label">测试 HTML（可选：粘贴页面源码预览提取结果）</span>
+                  <textarea
+                    rows={3}
+                    className="textarea-control mono-num"
+                    style={{ fontSize: 'var(--text-xs)' }}
+                    placeholder="粘贴页面源码试抓效果…"
+                    value={sampleHtml}
+                    onChange={(e) => setSampleHtml(e.target.value)}
+                  />
+                </label>
+              )}
+
+              <div>
+                <button type="button" className="btn btn-secondary btn-sm" disabled={!!busy} onClick={() => void testPreview()}>
+                  {busy === 'test' ? <LoaderCircle size={13} className="spin" /> : <FlaskConical size={13} />}
+                  <span>试抓预览</span>
+                </button>
+              </div>
+            </div>
+          </details>
 
           <div className="od-row" style={{ justifyContent: 'flex-end', gap: '8px' }}>
-            <button type="button" className="btn btn-secondary btn-sm" disabled={!!busy} onClick={() => void testPreview()}>
-              {busy === 'test' ? <LoaderCircle size={13} className="spin" /> : <FlaskConical size={13} />}
-              <span>试抓预览</span>
-            </button>
             <button type="submit" className="btn btn-primary btn-sm" disabled={!!busy}>
               {busy === 'add-custom' ? <LoaderCircle size={13} className="spin" /> : <Plus size={13} />}
               <span>保存到巡检列表</span>
@@ -476,7 +442,7 @@ export function PatrolPanel({ request, onTargetsUpdated }: Props) {
           {preview && (
             <div className="banner success od-stack" style={{ '--od-gap': '6px', margin: 0 } as React.CSSProperties}>
               <strong>
-                试抓识别 {preview.total} 张专辑（来源：{getWebSourceLabel(preview.sourceId)}）
+                识别到 {preview.total} 张专辑（{getWebSourceLabel(preview.sourceId)}）
               </strong>
               <ul style={{ margin: 0, paddingLeft: '18px', fontSize: 'var(--text-xs)' }}>
                 {preview.albums.slice(0, 5).map((a) => {
@@ -494,19 +460,99 @@ export function PatrolPanel({ request, onTargetsUpdated }: Props) {
         </form>
       )}
 
-      {renderGroup('NAS 无人值守 RSS 订阅（每日 08:15 自动巡检，每周项于周一 08:15）', rssTargets)}
-      {renderGroup('Chrome 扩展巡检页面（由浏览器按每日计划自动巡检；新添后可在扩展设置点「立即巡检一次」）', extTargets)}
+      <div className="source-toggle-grid">
+        {nonPresetTargets.map((t) => {
+          const isCustom = !['aoty', 'rym', 'pitchfork'].includes(t.sourceId) || t.transport === 'rss';
+          return (
+            <div key={t.id} className={`source-toggle-card ${t.enabled ? 'is-enabled' : ''}`}>
+              <div className="source-toggle-card-head">
+                <div className="od-cluster" style={{ '--od-gap': '6px', minWidth: 0 } as React.CSSProperties}>
+                  <strong style={{ fontSize: 'var(--text-xs)' }}>{t.label}</strong>
+                  <span className="badge badge-neutral" style={{ fontSize: '10px' }}>
+                    {getWebSourceLabel(t.sourceId)}
+                  </span>
+                  {t.lastState && (
+                    <span
+                      className={`badge ${t.lastState === 'ok' ? 'badge-pass' : t.lastState === 'challenge' ? 'badge-watch' : 'badge-excluded'}`}
+                      style={{ fontSize: '10px' }}
+                    >
+                      {STATE_TEXT[t.lastState]}
+                    </span>
+                  )}
+                </div>
 
-      {error && (
+                <div className="od-cluster" style={{ '--od-gap': '6px', flexShrink: 0 } as React.CSSProperties}>
+                  {isCustom && (
+                    <button
+                      type="button"
+                      className="banner-close"
+                      disabled={!!busy}
+                      aria-label={`移除 ${t.label}`}
+                      title="从巡检列表移除"
+                      onClick={() => void deleteTarget(t)}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  )}
+                  <input
+                    type="checkbox"
+                    className="toggle-input"
+                    checked={t.enabled}
+                    disabled={!!busy}
+                    aria-label={`启用 ${t.label}`}
+                    onChange={() => void toggleTarget(t)}
+                  />
+                </div>
+              </div>
+              <span className="field-hint mono-num" style={{ fontSize: '11px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={t.lastMessage || t.url}>
+                {t.lastMessage || t.url}
+              </span>
+            </div>
+          );
+        })}
+
+        {presets.map((p) => {
+          const existing = targetByUrl.get(p.target.url);
+          const enabled = Boolean(existing?.enabled);
+          return (
+            <div key={p.id} className={`source-toggle-card ${enabled ? 'is-enabled' : ''}`}>
+              <div className="source-toggle-card-head">
+                <div className="od-cluster" style={{ '--od-gap': '6px', minWidth: 0 } as React.CSSProperties}>
+                  <strong style={{ fontSize: 'var(--text-xs)' }}>{p.label}</strong>
+                  <span className="badge badge-neutral" style={{ fontSize: '10px' }}>
+                    {getWebSourceLabel(p.target.sourceId)}
+                  </span>
+                  {existing?.lastState && (
+                    <span
+                      className={`badge ${existing.lastState === 'ok' ? 'badge-pass' : existing.lastState === 'challenge' ? 'badge-watch' : 'badge-excluded'}`}
+                      style={{ fontSize: '10px' }}
+                    >
+                      {STATE_TEXT[existing.lastState]}
+                    </span>
+                  )}
+                </div>
+
+                <input
+                  type="checkbox"
+                  className="toggle-input"
+                  checked={enabled}
+                  disabled={!!busy}
+                  aria-label={`启用 ${p.label}`}
+                  onChange={() => void togglePresetOrTarget(p, existing)}
+                />
+              </div>
+              <span className="field-hint" style={{ fontSize: '11px', lineHeight: 1.45 }} title={existing?.lastMessage || p.description}>
+                {existing?.lastMessage || p.description}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+
+      {localError && (
         <p className="inline-note" role="alert" style={{ margin: 0 }}>
-          {error}
+          {localError}
         </p>
-      )}
-      {notice && (
-        <div className="banner success" role="status" style={{ margin: 0 }}>
-          <Check size={14} />
-          <span>{notice}</span>
-        </div>
       )}
     </div>
   );

@@ -7,6 +7,13 @@ import { ExtensionService } from '../server/extension.js';
 import { decide, defaultSettings } from '../server/policy.js';
 import { parseChart, parseCapturedPage } from '../server/sources/charts.js';
 import { parseCustomCapturedPage } from '../server/sources/custom-parser.js';
+import {
+  canonicalMatchTitle,
+  cleanAlbumTitle,
+  cleanArtistName,
+  isLikelyNonAlbumArticle,
+  normalizeGenres
+} from '../server/sources/normalize.js';
 import { assertSafePublicUrl, parseRssFeed } from '../server/sources/rss.js';
 import { Store } from '../server/store.js';
 
@@ -390,5 +397,131 @@ describe('SSRF guard, multi-site parsers, RSS patrol & extensible sources', () =
       await app.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('normalizes names/titles/genres, filters non-album junk, and parses live-shape HTML for Bandcamp, Stereogum, Quietus, Sputnik & Douban', () => {
+    expect(cleanArtistName('by “Danz CM”:')).toBe('Danz CM');
+    expect(cleanAlbumTitle('Album of the Day: “MO LÉAN” (Review)')).toBe('MO LÉAN');
+    expect(canonicalMatchTitle('Choke Enough (Deluxe Edition)')).toBe('chokeenough');
+    expect(normalizeGenres(['Album Of The Week', 'Danz CM', 'Synth-Pop', 'synth-pop', '2026', 'Art Pop'], 'Danz CM', 'The Interdimensional Music')).toEqual([
+      'Synth-Pop',
+      'Art Pop'
+    ]);
+    expect(isLikelyNonAlbumArticle('JR Moores', 'Feedbacker: Rock Music for November')).toBe(true);
+    expect(isLikelyNonAlbumArticle('Various', 'Underground Medicine #8')).toBe(true);
+    expect(isLikelyNonAlbumArticle('The The', 'The The Unveil Live Album')).toBe(true);
+    expect(isLikelyNonAlbumArticle('', 'Favourite Albums of 2026', 'https://thequietus.com/articles/favourite-albums-2026/')).toBe(true);
+    expect(isLikelyNonAlbumArticle('', 'RÓIS, “MO LÉAN”', 'https://daily.bandcamp.com/album-of-the-day/rois-mo-lean-review')).toBe(false);
+
+    // Bandcamp Daily AOTD real card + apostrophe inside double quotes + detail page
+    const bcHtml = `
+      <div class="list-article">
+        <a class="thumb aotd-image" href="/album-of-the-day/rois-mo-lean-review"><img src="https://f4.bcbits.com/img/001.jpg"></a>
+        <div class="article-info-text">ALBUM OF THE DAY · November 20, 2026</div>
+        <a class="title" href="/album-of-the-day/rois-mo-lean-review">RÓIS, “MO LÉAN”</a>
+        <p>Sean-nós lamentation collides with sub-bass dread and experimental electronics across an astonishing debut.</p>
+      </div>
+      <div class="list-article">
+        <a class="title" href="/album-of-the-day/don-t-look-back-review">FACS, “Don’t Look Back”</a>
+        <div class="article-info-text">ALBUM OF THE DAY · November 19, 2026</div>
+      </div>`;
+    const bcChart = parseCapturedPage('bandcamp_daily', bcHtml, 'https://daily.bandcamp.com/album-of-the-day');
+    expect(bcChart.albums).toHaveLength(2);
+    expect(bcChart.albums[0]).toMatchObject({
+      artist: 'RÓIS',
+      title: 'MO LÉAN',
+      releaseDate: '2026-11-20',
+      coverUrl: 'https://f4.bcbits.com/img/001.jpg',
+      sources: [expect.objectContaining({ source: 'bandcamp_daily', score: null, editorialPick: true })]
+    });
+    expect(bcChart.albums[1]).toMatchObject({ artist: 'FACS', title: 'Don’t Look Back' });
+
+    const bcDetailHtml = `
+      <html><head><meta property="og:image" content="https://f4.bcbits.com/img/full.jpg"></head>
+      <body>
+        <h1>RÓIS, “MO LÉAN”</h1>
+        <article><p>Recorded in Belfast with cavernous acoustic strings and jagged electronic percussion throughout its runtime.</p></article>
+        <a href="https://rois.bandcamp.com/album/mo-lean">Buy Album</a>
+      </body></html>`;
+    const bcDetail = parseCapturedPage('bandcamp_daily', bcDetailHtml, 'https://daily.bandcamp.com/album-of-the-day/rois-mo-lean-review');
+    expect(bcDetail.albums[0]).toMatchObject({
+      capturedLinks: { bandcamp: 'https://rois.bandcamp.com/album/mo-lean' },
+      sources: [expect.objectContaining({ detailCaptured: true })]
+    });
+
+    // Stereogum PostCard real HTML
+    const sgHtml = `
+      <div class="PostCard_stackedWrapper__abc">
+        <img src="https://static.stereogum.com/uploads/2026/11/danz.jpg" />
+        <div class="PostCard_dateWrapper__xyz"><span>November 17, 2026</span></div>
+        <h3 class="PostCard_title__123"><a href="/2026/11/album-of-the-week-danz-cm/">Album Of The Week: Danz CM <em>The Interdimensional Music</em></a></h3>
+        <div class="tags"><a>Album Of The Week</a><a>Danz CM</a><a>Synth-Pop</a></div>
+      </div>`;
+    const sg = parseCapturedPage('stereogum', sgHtml, 'https://stereogum.com/category/reviews/album-of-the-week/');
+    expect(sg.albums[0]).toMatchObject({
+      artist: 'Danz CM',
+      title: 'The Interdimensional Music',
+      releaseDate: '2026-11-17',
+      genres: ['Synth-Pop'],
+      sources: [expect.objectContaining({ source: 'stereogum', score: null, editorialPick: true })]
+    });
+
+    // The Quietus real headline (tagline stripped) & non-album columns filtered
+    const tqHtml = `
+      <article class="post-card">
+        <h2><a href="https://thequietus.com/quietus-reviews/album-of-the-week/richard-skelton-noon-review/">Worlds Apart: Noon by Richard Skelton &amp; Lawrence English</a></h2>
+        <time datetime="2026-11-14">November 14, 2026</time>
+      </article>
+      <article class="post-card">
+        <h2><a href="https://thequietus.com/quietus-reviews/underground-medicine-8/">Underground Medicine #8</a></h2>
+      </article>
+      <article class="post-card">
+        <h2><a href="https://thequietus.com/quietus-reviews/favourite-albums-2026/">Favourite Albums of 2026</a></h2>
+      </article>`;
+    const tq = parseCapturedPage('the_quietus', tqHtml, 'https://thequietus.com/columns/quietus-reviews/album-of-the-week/');
+    expect(tq.albums).toHaveLength(1);
+    expect(tq.albums[0]).toMatchObject({
+      artist: 'Richard Skelton & Lawrence English',
+      title: 'Noon',
+      releaseDate: '2026-11-14',
+      sources: [expect.objectContaining({ source: 'the_quietus', editorialPick: true })]
+    });
+
+    // Sputnikmusic real 2026 .ch-item card with relative cover URL
+    const spNewHtml = `
+      <div class="ch-item">
+        <a href="/album/544356/Neurosis-An-Undying-Love-for-a-Burning-World/">
+          <div class="ch-cover"><img src="/images/albums/544356.jpg-thumbl" /></div>
+          <div class="ch-name"><b>Neurosis</b><span>An Undying Love for a Burning World</span></div>
+          <div class="ch-votes"><b>4.23</b>468 votes</div>
+        </a>
+      </div>`;
+    const spNew = parseCapturedPage('sputnikmusic', spNewHtml, 'https://www.sputnikmusic.com/best/albums/2026/');
+    expect(spNew.albums[0]).toMatchObject({
+      artist: 'Neurosis',
+      title: 'An Undying Love for a Burning World',
+      coverUrl: 'https://www.sputnikmusic.com/images/albums/544356.jpg-thumbl',
+      sources: [expect.objectContaining({ source: 'sputnikmusic', score: 4.23, scale: 5, votes: 468 })]
+    });
+
+    // Douban /chart scoreless rank row retained for detail backfill
+    const dbChartHtml = `
+      <ul class="chart-list">
+        <li><span class="rank">1</span><p class="entry"><a href="https://music.douban.com/subject/39013477/">SUPERSTAR (EP)</a> / A2O SOUL</p></li>
+      </ul>`;
+    const dbRank = parseCapturedPage('douban', dbChartHtml, 'https://music.douban.com/chart');
+    expect(dbRank.albums[0]).toMatchObject({
+      artist: 'A2O SOUL',
+      title: 'SUPERSTAR (EP)',
+      format: 'EP',
+      sources: [
+        expect.objectContaining({
+          source: 'douban',
+          url: 'https://music.douban.com/subject/39013477/',
+          score: null,
+          editorialPick: true
+        })
+      ]
+    });
   });
 });

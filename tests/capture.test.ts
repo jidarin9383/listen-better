@@ -7,6 +7,7 @@ import { parseChart, parseCapturedPage } from '../server/sources/charts.js';
 import { saveCapture } from '../server/capture.js';
 import { Store } from '../server/store.js';
 import { decide, defaultSettings } from '../server/policy.js';
+import { autoCorroborateAlbums } from '../server/personal/corroborate.js';
 import { parseRym } from '../server/sources/parsers.js';
 
 const rymUrl='https://rateyourmusic.com/charts/top/album/2026/1/';
@@ -147,5 +148,96 @@ describe('current chart capture',()=>{
   const captured=parseCapturedPage('rym','<!doctype html><html><head><title>The Same Place by The Olivia Tremor Control (Album): Rate Your Music</title></head><body><div class="album_title">The Same Place</div><table class="album_info"><tr><th class="info_hdr">Artist</th><td><a class="artist">The Olivia Tremor Control</a></td></tr><tr><th class="info_hdr">Released</th><td>23 October 2026</td></tr><tr><th class="info_hdr">RYM Rating</th><td><span class="avg_rating">3.74</span> / 5.0 from <span class="num_ratings">3,000</span> ratings</td></tr><tr><th class="info_hdr">Descriptors</th><td>psychedelic, warm</td></tr></table></body></html>','https://rateyourmusic.com/release/album/the-olivia-tremor-control/the-same-place/');
   expect(captured.albums[0]).toMatchObject({artist:'The Olivia Tremor Control',title:'The Same Place',descriptors:['psychedelic','warm']});
   expect(captured.albums[0]?.sources[0]).toMatchObject({score:3.74,votes:3000,detailCaptured:true});
+ });
+ it('merges editorial picks with authoritative scored sources within 60 days, matches edition suffixes, and upgrades editorial dates',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'relay-editorial-merge-'));const store=new Store(dir);
+  try{
+   // 1. Editorial pick arrives with review post date (Nov 13) + Deluxe Edition suffix
+   const bcCapture={
+    source:'bandcamp_daily',
+    pageUrl:'https://daily.bandcamp.com/album-of-the-day',
+    observedAt:'2026-11-13T10:00:00Z',
+    warnings:[],
+    albums:[{
+     id:'bc-temp-id',
+     artist:'Stars',
+     title:'Moon (Deluxe Edition)',
+     releaseDate:'2026-11-13',
+     format:'LP' as const,
+     genres:['Album Of The Day','Indie Pop'],
+     excluded:false,
+     sources:[{
+      source:'bandcamp_daily',
+      url:'https://daily.bandcamp.com/album-of-the-day/stars-moon',
+      score:null,
+      scale:10,
+      votes:null,
+      editorialPick:true,
+      observedAt:'2026-11-13T10:00:00Z',
+      status:'ok' as const,
+      collectionMethod:'browser-capture' as const
+     }]
+    }]
+   };
+   expect(saveCapture(store,bcCapture)).toMatchObject({added:1,updated:0});
+
+   // 2. Authoritative AOTY arrives 14 days earlier (Oct 30) -> merges cleanly & upgrades releaseDate to Oct 30
+   const merged=saveCapture(store,parseChart('aoty',aotyChart,aotyUrl));
+   expect(merged).toMatchObject({added:0,updated:1});
+   expect(store.albums()).toHaveLength(1);
+   expect(store.albums()[0]).toMatchObject({releaseDate:'2026-10-30',genres:['Indie Pop']});
+   expect(store.albums()[0]?.sources).toHaveLength(2);
+
+   // 3. Standalone editorial-only album is corroborated against official catalog (iTunes)
+   saveCapture(store,{
+    source:'stereogum',
+    pageUrl:'https://stereogum.com/category/reviews/album-of-the-week/',
+    observedAt:'2026-11-18T10:00:00Z',
+    warnings:[],
+    albums:[{
+     id:'sg-1',
+     artist:'Danz CM',
+     title:'The Interdimensional Music',
+     releaseDate:'2026-11-17',
+     format:'Unknown' as const,
+     genres:['Synth-Pop'],
+     excluded:false,
+     sources:[{
+      source:'stereogum',
+      url:'https://stereogum.com/2026/11/danz-cm/',
+      score:null,
+      scale:10,
+      votes:null,
+      editorialPick:true,
+      observedAt:'2026-11-18T10:00:00Z',
+      status:'ok' as const,
+      collectionMethod:'browser-capture' as const
+     }]
+    }]
+   });
+
+   const stats=await autoCorroborateAlbums(store,{
+    catalogDelayMs:0,
+    maxWikidataUrls:0,
+    now:new Date('2026-11-20T12:00:00Z'),
+    fetchImpl:(async()=>new Response(JSON.stringify({
+     results:[{
+      artistName:'Danz CM',
+      collectionName:'The Interdimensional Music',
+      collectionType:'Album',
+      trackCount:11,
+      releaseDate:'2026-11-13T08:00:00Z',
+      artworkUrl100:'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg'
+     }]
+    }),{status:200})) as unknown as typeof fetch
+   });
+   expect(stats.datesOrFormatsFilled).toBe(1);
+   const corroborated=store.albums().find(a=>a.artist==='Danz CM');
+   expect(corroborated).toMatchObject({
+    releaseDate:'2026-11-13',
+    format:'LP',
+    coverUrl:'https://is1-ssl.mzstatic.com/image/thumb/300x300bb.jpg'
+   });
+  }finally{store.close();rmSync(dir,{recursive:true,force:true});}
  });
 });

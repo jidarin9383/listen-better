@@ -4,6 +4,8 @@ import type { TelegramSettings, TelegramStatus } from '../shared/types';
 
 interface Props {
   request<T>(path: string, body?: unknown, method?: string): Promise<T>;
+  notify?: (msg: string) => void;
+  reportError?: (msg: string) => void;
 }
 
 const WEEKDAYS = [
@@ -16,7 +18,7 @@ const WEEKDAYS = [
   { id: 0, label: '日' }
 ];
 
-export function TelegramPanel({ request }: Props) {
+export function TelegramPanel({ request, notify, reportError }: Props) {
   const [settings, setSettings] = useState<TelegramSettings | null>(null);
   const [status, setStatus] = useState<TelegramStatus | null>(null);
   const [botToken, setBotToken] = useState('');
@@ -24,8 +26,7 @@ export function TelegramPanel({ request }: Props) {
   const [checkMessage, setCheckMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState('');
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const [localError, setLocalError] = useState('');
 
   const load = useCallback(async () => {
     const res = await request<{ settings: TelegramSettings; status: TelegramStatus }>('/telegram');
@@ -34,19 +35,20 @@ export function TelegramPanel({ request }: Props) {
   }, [request]);
 
   useEffect(() => {
-    void load().catch(() => setError('Telegram 推送配置加载失败'));
+    void load().catch(() => setLocalError('Telegram 推送配置加载失败'));
   }, [load]);
 
   if (!settings) return null;
 
   async function act(key: string, fn: () => Promise<void>) {
     setBusy(key);
-    setError('');
-    setNotice('');
+    setLocalError('');
     try {
       await fn();
     } catch (e) {
-      setError(e instanceof Error ? e.message : '操作失败');
+      const msg = e instanceof Error ? e.message : '操作失败';
+      setLocalError(msg);
+      reportError?.(msg);
     } finally {
       setBusy('');
     }
@@ -75,7 +77,7 @@ export function TelegramPanel({ request }: Props) {
       setStatus(res.status);
       setBotToken('');
       setClearBotToken(false);
-      setNotice('Telegram 推送配置已保存。');
+      notify?.('Telegram 推送配置已保存。');
     });
   }
 
@@ -89,12 +91,15 @@ export function TelegramPanel({ request }: Props) {
     });
   };
 
+  const isConfigured = settings.enabled || Boolean(settings.hasBotToken) || Boolean(settings.chatId);
+  const hasNetworkCustom = Boolean(settings.proxyUrl) || settings.apiBaseUrl !== 'https://api.telegram.org';
+
   return (
     <section className="rules-section" aria-labelledby="telegram-heading">
       <div className="section-bar">
         <div className="od-cluster" style={{ '--od-gap': '10px' } as React.CSSProperties}>
           <h2 id="telegram-heading" className="cjk-heading" style={{ fontSize: 'var(--text-h2)' }}>
-            Telegram Bot 双向推送
+            Telegram Bot 推送
           </h2>
           <span
             className={`badge ${
@@ -111,7 +116,7 @@ export function TelegramPanel({ request }: Props) {
                 ? status.running
                   ? '轮询在线'
                   : '已绑定'
-                : '待配置绑定'}
+                : '待绑定'}
           </span>
         </div>
 
@@ -125,10 +130,6 @@ export function TelegramPanel({ request }: Props) {
           <span>{settings.enabled ? '已启用' : '已关闭'}</span>
         </label>
       </div>
-
-      <p style={{ fontSize: 'var(--text-sm)', color: 'var(--ink-secondary)', marginBottom: 'var(--sp-4)' }}>
-        将高匹配推荐专辑直接推送到 Telegram，点击消息按钮（喜欢 / 想听 / 不合口味 + 原因）会实时回传学习模型，使后续推荐越来越准。
-      </p>
 
       <form onSubmit={(e) => void save(e)} className="od-stack" style={{ '--od-gap': '16px' } as React.CSSProperties}>
         <div className="od-grid" style={{ '--od-cols': 2, '--od-gap': '16px' } as React.CSSProperties}>
@@ -171,7 +172,7 @@ export function TelegramPanel({ request }: Props) {
               className="input-control mono-num"
               value={settings.chatId}
               onChange={(e) => setSettings({ ...settings, chatId: e.target.value })}
-              placeholder="点击下方「生成绑定码」自动绑定，或手填数字 ID"
+              placeholder="点击「生成绑定码」自动绑定"
             />
           </label>
         </div>
@@ -196,7 +197,7 @@ export function TelegramPanel({ request }: Props) {
             }
           >
             {busy === 'check' ? <LoaderCircle size={13} className="spin" /> : <Bell size={13} />}
-            <span>测试 Bot 连接</span>
+            <span>测试连接</span>
           </button>
 
           <button
@@ -211,24 +212,26 @@ export function TelegramPanel({ request }: Props) {
             }
           >
             <KeyRound size={13} />
-            <span>生成一次性绑定码</span>
+            <span>生成绑定码</span>
           </button>
 
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={!!busy || !settings.hasBotToken || !settings.chatId}
-            onClick={() =>
-              void act('push-now', async () => {
-                const res = await request<{ sentCount: number; message: string }>('/telegram/push-now', {});
-                setNotice(res.message);
-                await load();
-              })
-            }
-          >
-            {busy === 'push-now' ? <LoaderCircle size={13} className="spin" /> : <Send size={13} />}
-            <span>立即试推精选</span>
-          </button>
+          {settings.hasBotToken && settings.chatId && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={!!busy}
+              onClick={() =>
+                void act('push-now', async () => {
+                  const res = await request<{ sentCount: number; message: string }>('/telegram/push-now', {});
+                  notify?.(res.message);
+                  await load();
+                })
+              }
+            >
+              {busy === 'push-now' ? <LoaderCircle size={13} className="spin" /> : <Send size={13} />}
+              <span>立即试推精选</span>
+            </button>
+          )}
         </div>
 
         {checkMessage && (
@@ -243,7 +246,7 @@ export function TelegramPanel({ request }: Props) {
         {status?.pendingBindCode && (
           <div className="token-code-box" role="status">
             <strong style={{ color: '#FFFFFF', fontSize: 'var(--text-sm)' }}>
-              10 分钟内有效：先保存并启用 Bot，然后在 Telegram 给你的 Bot 发送以下命令完成绑定：
+              10 分钟内有效：先保存配置，然后在 Telegram 给 Bot 发送：
             </strong>
             <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
               <span className="mono-num">
@@ -265,182 +268,184 @@ export function TelegramPanel({ request }: Props) {
           </div>
         )}
 
-        <div className="od-stack" style={{ '--od-gap': '12px', borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)' } as React.CSSProperties}>
-          <label className="toggle-wrap">
-            <input
-              type="checkbox"
-              className="toggle-input"
-              checked={settings.scheduledPush.enabled}
-              onChange={(e) =>
-                setSettings({
-                  ...settings,
-                  scheduledPush: { ...settings.scheduledPush, enabled: e.target.checked }
-                })
-              }
-            />
-            <span>定时推送精选推荐专辑</span>
-          </label>
-
-          {settings.scheduledPush.enabled && (
-            <div className="od-row" style={{ flexWrap: 'wrap', '--od-gap': '14px' } as React.CSSProperties}>
-              <label className="form-field" style={{ width: '90px' }}>
-                <span className="field-label">时（0–23）</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={23}
-                  className="input-control mono-num"
-                  value={settings.scheduledPush.hour}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      scheduledPush: { ...settings.scheduledPush, hour: Number(e.target.value) }
-                    })
-                  }
-                />
-              </label>
-              <label className="form-field" style={{ width: '90px' }}>
-                <span className="field-label">分（0–59）</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={59}
-                  className="input-control mono-num"
-                  value={settings.scheduledPush.minute}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      scheduledPush: { ...settings.scheduledPush, minute: Number(e.target.value) }
-                    })
-                  }
-                />
-              </label>
-              <label className="form-field" style={{ width: '110px' }}>
-                <span className="field-label">每次最多（张）</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={10}
-                  className="input-control mono-num"
-                  value={settings.scheduledPush.maxAlbums}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      scheduledPush: { ...settings.scheduledPush, maxAlbums: Number(e.target.value) }
-                    })
-                  }
-                />
-              </label>
-              <div className="form-field">
-                <span className="field-label">推送星期</span>
-                <div className="od-cluster" style={{ '--od-gap': '4px' } as React.CSSProperties}>
-                  {WEEKDAYS.map((d) => {
-                    const active = settings.scheduledPush.daysOfWeek.includes(d.id);
-                    return (
-                      <button
-                        key={d.id}
-                        type="button"
-                        className={`listen-pill ${active ? 'is-active' : ''}`}
-                        onClick={() => toggleWeekday(d.id)}
-                      >
-                        {d.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-          )}
-
-          <label className="toggle-wrap">
-            <input
-              type="checkbox"
-              className="toggle-input"
-              checked={settings.scheduledPush.waitForAiReview}
-              onChange={(e) =>
-                setSettings({
-                  ...settings,
-                  scheduledPush: { ...settings.scheduledPush, waitForAiReview: e.target.checked }
-                })
-              }
-            />
-            <span>优先等待 AI 原页乐评提炼就绪后再推送（超过 24 小时自动兜底发出）</span>
-          </label>
-
-          <div className="od-row" style={{ flexWrap: 'wrap', justifyContent: 'space-between', '--od-gap': '12px' } as React.CSSProperties}>
+        {isConfigured && (
+          <div className="od-stack" style={{ '--od-gap': '12px', borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)' } as React.CSSProperties}>
             <label className="toggle-wrap">
               <input
                 type="checkbox"
                 className="toggle-input"
-                checked={settings.instantPush.enabled}
+                checked={settings.scheduledPush.enabled}
                 onChange={(e) =>
                   setSettings({
                     ...settings,
-                    instantPush: { ...settings.instantPush, enabled: e.target.checked }
+                    scheduledPush: { ...settings.scheduledPush, enabled: e.target.checked }
                   })
                 }
               />
-              <span>新专辑刚通过巡检时即时推送</span>
+              <span>定时推送精选推荐</span>
             </label>
 
-            {settings.instantPush.enabled && (
-              <div className="od-row" style={{ '--od-gap': '6px', fontSize: 'var(--text-xs)' } as React.CSSProperties}>
-                <span className="field-hint">免打扰时段：</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={23}
-                  className="input-control mono-num"
-                  style={{ width: '64px', padding: '4px 8px' }}
-                  value={settings.instantPush.quietStartHour}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      instantPush: { ...settings.instantPush, quietStartHour: Number(e.target.value) }
-                    })
-                  }
-                />
-                <span>点至</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={23}
-                  className="input-control mono-num"
-                  style={{ width: '64px', padding: '4px 8px' }}
-                  value={settings.instantPush.quietEndHour}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      instantPush: { ...settings.instantPush, quietEndHour: Number(e.target.value) }
-                    })
-                  }
-                />
-                <span>点</span>
+            {settings.scheduledPush.enabled && (
+              <div className="od-row" style={{ flexWrap: 'wrap', '--od-gap': '14px' } as React.CSSProperties}>
+                <label className="form-field" style={{ width: '90px' }}>
+                  <span className="field-label">时（0–23）</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={23}
+                    className="input-control mono-num"
+                    value={settings.scheduledPush.hour}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        scheduledPush: { ...settings.scheduledPush, hour: Number(e.target.value) }
+                      })
+                    }
+                  />
+                </label>
+                <label className="form-field" style={{ width: '90px' }}>
+                  <span className="field-label">分（0–59）</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={59}
+                    className="input-control mono-num"
+                    value={settings.scheduledPush.minute}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        scheduledPush: { ...settings.scheduledPush, minute: Number(e.target.value) }
+                      })
+                    }
+                  />
+                </label>
+                <label className="form-field" style={{ width: '110px' }}>
+                  <span className="field-label">每次最多（张）</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    className="input-control mono-num"
+                    value={settings.scheduledPush.maxAlbums}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        scheduledPush: { ...settings.scheduledPush, maxAlbums: Number(e.target.value) }
+                      })
+                    }
+                  />
+                </label>
+                <div className="form-field">
+                  <span className="field-label">推送星期</span>
+                  <div className="od-cluster" style={{ '--od-gap': '4px' } as React.CSSProperties}>
+                    {WEEKDAYS.map((d) => {
+                      const active = settings.scheduledPush.daysOfWeek.includes(d.id);
+                      return (
+                        <button
+                          key={d.id}
+                          type="button"
+                          className={`listen-pill ${active ? 'is-active' : ''}`}
+                          onClick={() => toggleWeekday(d.id)}
+                        >
+                          {d.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
             )}
           </div>
+        )}
 
-          <label className="toggle-wrap">
-            <input
-              type="checkbox"
-              className="toggle-input"
-              checked={settings.challengeAlerts}
-              onChange={(e) => setSettings({ ...settings, challengeAlerts: e.target.checked })}
-            />
-            <span>Chrome 扩展遇到站点人机验证时推送提醒（每站 24 小时内最多提醒 1 次）</span>
-          </label>
-        </div>
-
-        <details className="ai-advanced-disclosure">
+        <details className="ai-advanced-disclosure" open={hasNetworkCustom}>
           <summary className="ai-advanced-summary">
             <span className="ai-advanced-summary-left">
               <ChevronRight size={14} className="ai-disclosure-chevron" aria-hidden="true" />
-              <span>网络代理与自定义 API 地址（可选）</span>
+              <span>高级推送与网络代理</span>
             </span>
-            <span className="ai-advanced-hint">{settings.proxyUrl || settings.apiBaseUrl}</span>
+            <span className="ai-advanced-hint">{settings.proxyUrl || '默认配置'}</span>
           </summary>
 
           <div className="ai-advanced-body">
+            <label className="toggle-wrap">
+              <input
+                type="checkbox"
+                className="toggle-input"
+                checked={settings.scheduledPush.waitForAiReview}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    scheduledPush: { ...settings.scheduledPush, waitForAiReview: e.target.checked }
+                  })
+                }
+              />
+              <span>等待 AI 乐评生成后再推送（超时 24 小时兜底）</span>
+            </label>
+
+            <div className="od-row" style={{ flexWrap: 'wrap', justifyContent: 'space-between', '--od-gap': '12px' } as React.CSSProperties}>
+              <label className="toggle-wrap">
+                <input
+                  type="checkbox"
+                  className="toggle-input"
+                  checked={settings.instantPush.enabled}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      instantPush: { ...settings.instantPush, enabled: e.target.checked }
+                    })
+                  }
+                />
+                <span>高契合新专即时推送</span>
+              </label>
+
+              {settings.instantPush.enabled && (
+                <div className="od-row" style={{ '--od-gap': '6px', fontSize: 'var(--text-xs)' } as React.CSSProperties}>
+                  <span className="field-hint">免打扰：</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={23}
+                    className="input-control mono-num"
+                    style={{ width: '64px', padding: '4px 8px' }}
+                    value={settings.instantPush.quietStartHour}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        instantPush: { ...settings.instantPush, quietStartHour: Number(e.target.value) }
+                      })
+                    }
+                  />
+                  <span>–</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={23}
+                    className="input-control mono-num"
+                    style={{ width: '64px', padding: '4px 8px' }}
+                    value={settings.instantPush.quietEndHour}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        instantPush: { ...settings.instantPush, quietEndHour: Number(e.target.value) }
+                      })
+                    }
+                  />
+                  <span>点</span>
+                </div>
+              )}
+            </div>
+
+            <label className="toggle-wrap">
+              <input
+                type="checkbox"
+                className="toggle-input"
+                checked={settings.challengeAlerts}
+                onChange={(e) => setSettings({ ...settings, challengeAlerts: e.target.checked })}
+              />
+              <span>站点需人机验证时推送提醒</span>
+            </label>
+
             <label className="form-field">
               <span className="field-label">HTTP(S) 代理地址</span>
               <input
@@ -474,16 +479,10 @@ export function TelegramPanel({ request }: Props) {
         </div>
       </form>
 
-      {error && (
+      {localError && (
         <p className="inline-note" role="alert">
-          {error}
+          {localError}
         </p>
-      )}
-      {notice && (
-        <div className="banner success" role="status" style={{ marginTop: 'var(--sp-3)', marginBottom: 0 }}>
-          <Check size={15} />
-          <span>{notice}</span>
-        </div>
       )}
     </section>
   );

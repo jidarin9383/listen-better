@@ -6,6 +6,7 @@ import { getAiApiKey, getAiSettings, type LlmClient } from '../ai/client.js';
 import { albumId } from '../policy.js';
 import type { Store } from '../store.js';
 import { parseCapturedPage } from './charts.js';
+import { cleanCapturedAlbum } from './normalize.js';
 import { CaptureError, cleanImageUrl, extractStreamingLinks, isChallenge, parseReleaseDate } from './parsers.js';
 import { customSourceIdForUrl, getSourceDefinition, matchBuiltInSourceByUrl } from './registry.js';
 import { parseRssFeed } from './rss.js';
@@ -405,7 +406,7 @@ export async function parseCustomCapturedPage(
   // Tier 1: Built-in adapter match
   if (!options?.parserMode || options.parserMode === 'builtin') {
     const matched = matchBuiltInSourceByUrl(parsedUrl.href);
-    if (matched) {
+    if (matched && matched.kind !== 'rss') {
       const def = getSourceDefinition(matched.sourceId);
       if (def?.transport === 'extension') {
         return parseCapturedPage(matched.sourceId, html, parsedUrl.href);
@@ -431,12 +432,13 @@ export async function parseCustomCapturedPage(
   // Tier 2a: Explicit CSS selector configuration
   if (options?.selectorConfig?.itemSelector && options?.selectorConfig?.titleSelector) {
     const res = parseBySelectors($, parsedUrl.href, sourceId, options.selectorConfig, observedAt);
-    if (res.albums.length > 0) {
+    const cleaned = res.albums.map(cleanCapturedAlbum).filter((a): a is Album => a !== null);
+    if (cleaned.length > 0) {
       return {
         source: sourceId,
         pageUrl: parsedUrl.href,
         observedAt,
-        albums: res.albums,
+        albums: cleaned,
         warnings: res.warnings
       };
     }
@@ -448,7 +450,9 @@ export async function parseCustomCapturedPage(
 
   // Tier 2b: Schema.org JSON-LD (MusicAlbum / Review)
   if (jsonLdScripts.length > 0) {
-    const jsonLdAlbums = parseJsonLdAlbums(jsonLdScripts, parsedUrl.href, sourceId, observedAt);
+    const jsonLdAlbums = parseJsonLdAlbums(jsonLdScripts, parsedUrl.href, sourceId, observedAt)
+      .map(cleanCapturedAlbum)
+      .filter((a): a is Album => a !== null);
     if (jsonLdAlbums.length > 0) {
       return {
         source: sourceId,
@@ -533,12 +537,13 @@ export async function parseCustomCapturedPage(
       });
     }
 
-    if (albums.length > 0) {
+    const cleanedAiAlbums = albums.map(cleanCapturedAlbum).filter((a): a is Album => a !== null);
+    if (cleanedAiAlbums.length > 0) {
       return {
         source: sourceId,
         pageUrl: parsedUrl.href,
         observedAt,
-        albums,
+        albums: cleanedAiAlbums,
         warnings: ['已通过 AI 结构化提取完成识别']
       };
     }

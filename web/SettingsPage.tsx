@@ -6,7 +6,7 @@ import { AiPanel } from './AiPanel';
 import { CapturePanel } from './CapturePanel';
 import { ExtensionPanel } from './ExtensionPanel';
 import { TelegramPanel } from './TelegramPanel';
-import { EXTRA_WEB_SOURCES, getWebSourceMeta, getWebSourceName } from './sourceMeta';
+import { getWebSourceMeta, getWebSourceName } from './sourceMeta';
 import type { SettingsTab } from './ForYouPage';
 
 interface Props {
@@ -178,7 +178,6 @@ export function SettingsPage({
       <div className="view-header">
         <div className="view-title-group">
           <h1 className="view-title">设置</h1>
-          <p className="view-subtitle">配好连接、口味来源与规则后，日常会自动为你更新。</p>
         </div>
       </div>
 
@@ -443,8 +442,8 @@ export function SettingsPage({
             </details>
           </section>
 
-          <ExtensionPanel request={request} onChanged={onDataUpdated} />
-          <TelegramPanel request={request} />
+          <ExtensionPanel request={request} onChanged={onDataUpdated} notify={notify} reportError={reportError} />
+          <TelegramPanel request={request} notify={notify} reportError={reportError} />
         </div>
       )}
 
@@ -548,14 +547,14 @@ export function SettingsPage({
 
               <div className="learning-metrics-grid">
                 <div className="learning-metric-box">
-                  <span className="field-hint">明确样本（喜欢 / 不合口味）</span>
+                  <span className="field-hint">已标注专辑（喜欢 / 不合口味）</span>
                   <strong className="mono-num">
                     {profile.learning.likedSamples} / {profile.learning.dislikedSamples}
                     {profile.learning.skippedSamples > 0 ? ` · 跳过 ${profile.learning.skippedSamples}` : ''}
                   </strong>
                 </div>
                 <div className="learning-metric-box">
-                  <span className="field-hint">本地排序回测准确率</span>
+                  <span className="field-hint">推荐命中参考率</span>
                   <strong className="mono-num">
                     {profile.learning.backtestHitRate !== null
                       ? `${Math.round(profile.learning.backtestHitRate * 100)}%`
@@ -563,34 +562,38 @@ export function SettingsPage({
                   </strong>
                 </div>
                 <div className="learning-metric-box">
-                  <span className="field-hint">特征权重（艺人 / 流派 / 质感 / 避雷）</span>
-                  <strong className="mono-num">
-                    {profile.learning.weights.wArtist.toFixed(2)} / {profile.learning.weights.wGenre.toFixed(2)} /{' '}
-                    {profile.learning.weights.wDescriptor.toFixed(2)} / {profile.learning.weights.wNegativePenalty.toFixed(2)}
-                  </strong>
-                </div>
-                <div className="learning-metric-box">
-                  <span className="field-hint">探索位动态比例</span>
+                  <span className="field-hint">探索推荐占比</span>
                   <strong className="mono-num">{Math.round(profile.learning.weights.explorationRatio * 100)}%</strong>
                 </div>
               </div>
 
-              {Object.keys(profile.learning.weights.sourceTrust).length > 0 && (
-                <div className="od-stack" style={{ '--od-gap': '6px', marginTop: 'var(--sp-4)' } as React.CSSProperties}>
-                  <span className="field-hint">各来源站个人契合度校准</span>
+              <details style={{ marginTop: 'var(--sp-3)' }}>
+                <summary style={{ cursor: 'pointer', fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--ink-secondary)' }}>
+                  查看算法权重详情
+                </summary>
+                <div className="od-stack" style={{ '--od-gap': '10px', marginTop: 'var(--sp-3)' } as React.CSSProperties}>
                   <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
-                    {Object.entries(profile.learning.weights.sourceTrust).map(([src, trust]) => (
-                      <span className="clean-genre-chip mono-num" key={src}>
-                        {(sourceNames as Record<string, string>)[src] ?? src}: ×{trust.toFixed(2)}
-                      </span>
-                    ))}
+                    <span className="clean-genre-chip mono-num">艺人权重 {profile.learning.weights.wArtist.toFixed(2)}</span>
+                    <span className="clean-genre-chip mono-num">流派权重 {profile.learning.weights.wGenre.toFixed(2)}</span>
+                    <span className="clean-genre-chip mono-num">听感权重 {profile.learning.weights.wDescriptor.toFixed(2)}</span>
+                    <span className="clean-genre-chip mono-num">避雷惩罚 {profile.learning.weights.wNegativePenalty.toFixed(2)}</span>
                   </div>
+                  {Object.keys(profile.learning.weights.sourceTrust).length > 0 && (
+                    <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
+                      <span className="field-hint" style={{ fontSize: 'var(--text-xs)' }}>站点契合度校准：</span>
+                      {Object.entries(profile.learning.weights.sourceTrust).map(([src, trust]) => (
+                        <span className="clean-genre-chip mono-num" key={src}>
+                          {getWebSourceName(src)}: ×{trust.toFixed(2)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              )}
+              </details>
 
               {(profile.topDescriptors?.length ?? 0) > 0 && (
                 <div className="od-stack" style={{ '--od-gap': '6px', marginTop: 'var(--sp-4)' } as React.CSSProperties}>
-                  <span className="field-hint">偏爱声音质感（Descriptors）</span>
+                  <span className="field-hint">偏爱听感质感</span>
                   <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
                     {profile.topDescriptors!.slice(0, 12).map((d) => (
                       <span className="sonic-chip" key={d.key}>
@@ -942,91 +945,99 @@ export function SettingsPage({
             </div>
 
             <div style={{ marginTop: 'var(--sp-5)', marginBottom: 'var(--sp-5)', paddingTop: 'var(--sp-4)', borderTop: '1px solid var(--line-subtle)' }}>
-              <h3 className="cjk-heading" style={{ fontSize: 'var(--text-base)', marginBottom: '6px' }}>
-                扩展来源与策展站点策略
-              </h3>
-              <p className="field-hint" style={{ marginBottom: 'var(--sp-3)' }}>
-                新增的评分站点与 RSS 编辑媒体的参与方式：编辑类媒体默认仅作为专辑发现与 AI 乐评背景依据，需显式开启才计入跨站入选票数。
-              </p>
-              <div className="rule-source-grid">
-                {[
-                  ...EXTRA_WEB_SOURCES.map((s) => s.id),
-                  ...Object.keys(rulesDraft.extraSources ?? {}).filter((id) => !getWebSourceMeta(id))
-                ].map((sourceId) => {
-                  const meta = getWebSourceMeta(sourceId);
-                  const cur = rulesDraft.extraSources?.[sourceId] ?? {
-                    enabled: false,
-                    ...(meta?.role === 'scored'
-                      ? { scoreThreshold: meta.defaultScore ?? 8, negativeThreshold: meta.defaultNegative ?? 0 }
-                      : { countTowardSelection: false })
-                  };
-                  const updateExtra = (patch: Partial<NonNullable<Settings['extraSources']>[string]>) =>
-                    setRulesDraft({
-                      ...rulesDraft,
-                      extraSources: {
-                        ...(rulesDraft.extraSources ?? {}),
-                        [sourceId]: { ...cur, ...patch }
-                      }
-                    });
-                  const isEditorial = meta?.role === 'editorial' || (!meta && cur.scoreThreshold === undefined);
-                  const maxScale = meta?.scale ?? 10;
-                  return (
-                    <div className="rule-source-box" key={sourceId}>
-                      <div className="od-row" style={{ justifyContent: 'space-between', gap: '8px' }}>
-                        <strong>{getWebSourceName(sourceId)}</strong>
-                        <label className="toggle-wrap">
-                          <input
-                            type="checkbox"
-                            className="toggle-input"
-                            checked={cur.enabled}
-                            onChange={(e) => updateExtra({ enabled: e.target.checked })}
-                          />
-                          <span>启用</span>
-                        </label>
-                      </div>
-
-                      {isEditorial ? (
-                        <label className="toggle-wrap" style={{ marginTop: '8px' }}>
-                          <input
-                            type="checkbox"
-                            className="toggle-input"
-                            checked={Boolean(cur.countTowardSelection)}
-                            onChange={(e) => updateExtra({ countTowardSelection: e.target.checked })}
-                          />
-                          <span style={{ fontSize: 'var(--text-xs)' }}>计入跨站入选票数</span>
-                        </label>
-                      ) : (
-                        <>
-                          <label className="form-field">
-                            <span className="field-label">入选分数 ≥（满分 {maxScale}）</span>
-                            <input
-                              type="number"
-                              className="input-control mono-num"
-                              min={0}
-                              max={maxScale}
-                              step={maxScale === 100 ? 1 : 0.1}
-                              value={cur.scoreThreshold ?? meta?.defaultScore ?? 8}
-                              onChange={(e) => updateExtra({ scoreThreshold: Number(e.target.value) })}
-                            />
-                          </label>
-                          <label className="form-field">
-                            <span className="field-label">分歧警告线 &lt;（0 关闭）</span>
-                            <input
-                              type="number"
-                              className="input-control mono-num"
-                              min={0}
-                              max={maxScale}
-                              step={maxScale === 100 ? 1 : 0.1}
-                              value={cur.negativeThreshold ?? meta?.defaultNegative ?? 0}
-                              onChange={(e) => updateExtra({ negativeThreshold: Number(e.target.value) })}
-                            />
-                          </label>
-                        </>
-                      )}
-                    </div>
-                  );
-                })}
+              <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', marginBottom: 'var(--sp-3)', gap: '8px' }}>
+                <h3 className="cjk-heading" style={{ fontSize: 'var(--text-base)' }}>
+                  已开启的扩展站点门槛
+                </h3>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => onTabChange('connect')}>
+                  管理巡检站点 <ChevronRight size={13} />
+                </button>
               </div>
+              {(() => {
+                const enabledExtraIds = Object.entries(rulesDraft.extraSources ?? {})
+                  .filter(([, cfg]) => cfg.enabled)
+                  .map(([id]) => id);
+                if (!enabledExtraIds.length) {
+                  return (
+                    <p className="field-hint" style={{ margin: 0 }}>
+                      当前仅使用 AOTY / RYM / Pitchfork。若需加入 Bandcamp Daily、Stereogum、The Quietus、Sputnikmusic 或豆瓣音乐，请在「连接与同步 → 巡检站点与榜单」中开启。
+                    </p>
+                  );
+                }
+                return (
+                  <div className="rule-source-grid">
+                    {enabledExtraIds.map((sourceId) => {
+                      const meta = getWebSourceMeta(sourceId);
+                      const cur = rulesDraft.extraSources?.[sourceId] ?? { enabled: true };
+                      const updateExtra = (patch: Partial<NonNullable<Settings['extraSources']>[string]>) =>
+                        setRulesDraft({
+                          ...rulesDraft,
+                          extraSources: {
+                            ...(rulesDraft.extraSources ?? {}),
+                            [sourceId]: { ...cur, ...patch }
+                          }
+                        });
+                      const isEditorial = meta?.role === 'editorial' || (!meta && cur.scoreThreshold === undefined);
+                      const maxScale = meta?.scale ?? 10;
+                      return (
+                        <div className="rule-source-box" key={sourceId}>
+                          <div className="od-row" style={{ justifyContent: 'space-between', gap: '8px' }}>
+                            <strong>{getWebSourceName(sourceId)}</strong>
+                            <label className="toggle-wrap">
+                              <input
+                                type="checkbox"
+                                className="toggle-input"
+                                checked={cur.enabled}
+                                onChange={(e) => updateExtra({ enabled: e.target.checked })}
+                              />
+                              <span>启用</span>
+                            </label>
+                          </div>
+
+                          {isEditorial ? (
+                            <label className="toggle-wrap" style={{ marginTop: '8px' }}>
+                              <input
+                                type="checkbox"
+                                className="toggle-input"
+                                checked={Boolean(cur.countTowardSelection)}
+                                onChange={(e) => updateExtra({ countTowardSelection: e.target.checked })}
+                              />
+                              <span style={{ fontSize: 'var(--text-xs)' }}>计入跨站入选票数</span>
+                            </label>
+                          ) : (
+                            <>
+                              <label className="form-field">
+                                <span className="field-label">入选分数 ≥（满分 {maxScale}）</span>
+                                <input
+                                  type="number"
+                                  className="input-control mono-num"
+                                  min={0}
+                                  max={maxScale}
+                                  step={maxScale === 100 ? 1 : 0.1}
+                                  value={cur.scoreThreshold ?? meta?.defaultScore ?? 8}
+                                  onChange={(e) => updateExtra({ scoreThreshold: Number(e.target.value) })}
+                                />
+                              </label>
+                              <label className="form-field">
+                                <span className="field-label">分歧警告线 &lt;（0 关闭）</span>
+                                <input
+                                  type="number"
+                                  className="input-control mono-num"
+                                  min={0}
+                                  max={maxScale}
+                                  step={maxScale === 100 ? 1 : 0.1}
+                                  value={cur.negativeThreshold ?? meta?.defaultNegative ?? 0}
+                                  onChange={(e) => updateExtra({ negativeThreshold: Number(e.target.value) })}
+                                />
+                              </label>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="od-grid" style={{ '--od-cols': 2, '--od-gap': '16px', marginBottom: 'var(--sp-4)' } as React.CSSProperties}>

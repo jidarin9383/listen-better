@@ -156,6 +156,72 @@ export class PatrolService {
     }
   }
 
+  migrateLegacyBuiltInRssTargets(): number {
+    const raw = this.store.getValue(PATROL_TARGETS_KEY);
+    if (!raw) return 0;
+    const targets = this.listTargets();
+    const rssReplacements: Record<string, { url: string; sourceId: string; label: string }> = {
+      'https://daily.bandcamp.com/feed': {
+        url: 'https://daily.bandcamp.com/album-of-the-day',
+        sourceId: 'bandcamp_daily',
+        label: 'Bandcamp Daily 每日专辑'
+      },
+      'https://stereogum.com/category/reviews/album-of-the-week/feed': {
+        url: 'https://stereogum.com/category/reviews/album-of-the-week/',
+        sourceId: 'stereogum',
+        label: 'Stereogum 本周专辑'
+      },
+      'https://thequietus.com/feed': {
+        url: 'https://thequietus.com/columns/quietus-reviews/album-of-the-week/',
+        sourceId: 'the_quietus',
+        label: 'The Quietus 本周推荐'
+      }
+    };
+
+    let changed = 0;
+    const existingUrls = new Set(targets.map((t) => t.url));
+    const next: PatrolTarget[] = [];
+
+    for (const t of targets) {
+      const normalizedUrl = t.url.trim().replace(/\/+$/, '');
+      const repl = rssReplacements[normalizedUrl];
+      if (repl) {
+        changed++;
+        if (existingUrls.has(repl.url)) {
+          continue; // Drop duplicate legacy RSS entry when HTML target already exists
+        }
+        existingUrls.add(repl.url);
+        next.push({
+          ...t,
+          url: repl.url,
+          sourceId: repl.sourceId,
+          label: repl.label,
+          transport: 'extension',
+          parserMode: 'builtin',
+          lastState: undefined,
+          lastMessage: undefined
+        });
+        continue;
+      }
+      if (t.sourceId === 'anydecentmusic' && t.enabled) {
+        changed++;
+        next.push({
+          ...t,
+          enabled: false,
+          lastState: 'error',
+          lastMessage: 'AnyDecentMusic 站点 TLS 证书已过期，已自动停用'
+        });
+        continue;
+      }
+      next.push(t);
+    }
+
+    if (changed > 0) {
+      this.saveTargets(next);
+    }
+    return changed;
+  }
+
   getPresets(): PatrolPreset[] {
     return BUILTIN_PATROL_PRESETS;
   }
@@ -257,7 +323,7 @@ export class PatrolService {
         transport: 'extension',
         enabled: true,
         cadence: 'daily',
-        parserMode: matched ? 'builtin' : 'selector'
+        parserMode: matched && matched.kind !== 'rss' ? 'builtin' : 'selector'
       };
     });
 
@@ -289,7 +355,13 @@ export class PatrolService {
     const sourceId = input.sourceId?.trim() || matched?.sourceId || customSourceIdForUrl(resolved);
     const parserMode =
       input.parserMode ??
-      (input.transport === 'rss' ? 'rss' : matched ? 'builtin' : input.selectorConfig?.itemSelector ? 'selector' : 'ai_extract');
+      (input.transport === 'rss'
+        ? 'rss'
+        : matched && matched.kind !== 'rss'
+          ? 'builtin'
+          : input.selectorConfig?.itemSelector
+            ? 'selector'
+            : 'ai_extract');
 
     const existingIdx = input.id ? targets.findIndex((t) => t.id === input.id) : -1;
     const enabled = input.enabled ?? true;

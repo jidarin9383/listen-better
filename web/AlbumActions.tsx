@@ -9,6 +9,9 @@ const SOURCE_ORIGINS: Record<string, string> = {
   aoty: 'https://www.albumoftheyear.org',
   rym: 'https://rateyourmusic.com',
   pitchfork: 'https://pitchfork.com',
+  bandcamp_daily: 'https://daily.bandcamp.com',
+  stereogum: 'https://stereogum.com',
+  the_quietus: 'https://thequietus.com',
   sputnikmusic: 'https://www.sputnikmusic.com',
   anydecentmusic: 'https://anydecentmusic.com',
   douban: 'https://music.douban.com'
@@ -18,6 +21,9 @@ const SOURCE_DETAIL_PATTERNS: Record<string, RegExp> = {
   rym: /^\/release\/(?:album|ep|comp|single|mixtape|unauth|video|djmix|additional)\/[^/]+\/[^/]+\/?$/,
   aoty: /^\/album\/\d+[^/]*\.php$/,
   pitchfork: /^\/reviews\/albums\/[^/]+\/?$/,
+  bandcamp_daily: /^\/album-of-the-day\/[^/]+\/?$/,
+  stereogum: /^\/\d{4}\/\d{2}(?:\/\d{2})?\/[^/]+\/?$|^\/\d+\/[^/]+\/reviews\/album-of-the-week\/?$/,
+  the_quietus: /^\/(?:columns\/)?quietus-reviews\/(?:album-of-the-week\/)?(?!album-of-the-week\/?$)[^/]+\/?$/,
   sputnikmusic: /^\/(?:review|album)\/\d+\//i,
   anydecentmusic: /^\/album\/[^/]+/i,
   douban: /^\/subject\/\d+\/?$/
@@ -32,9 +38,10 @@ export function isCanonicalDetailUrl(source: SourceName, url?: string | null): b
     if (expectedOrigin) {
       const actualHost = parsed.hostname.toLowerCase();
       const expectedHost = new URL(expectedOrigin).hostname.toLowerCase();
-      const admMatch =
-        source === 'anydecentmusic' && (actualHost === 'anydecentmusic.com' || actualHost === 'www.anydecentmusic.com');
-      if (!admMatch && actualHost !== expectedHost) return false;
+      const wwwAliasMatch =
+        ['anydecentmusic', 'stereogum', 'the_quietus'].includes(source) &&
+        (actualHost === expectedHost || actualHost === `www.${expectedHost}` || `www.${actualHost}` === expectedHost);
+      if (!wwwAliasMatch && actualHost !== expectedHost) return false;
       const pattern = SOURCE_DETAIL_PATTERNS[source];
       return pattern ? pattern.test(parsed.pathname) : false;
     }
@@ -54,6 +61,10 @@ export function buildClientSearchUrl(source: SourceName, artist: string, title: 
   if (source === 'sputnikmusic') return `${SOURCE_ORIGINS.sputnikmusic}/search_results.php?search_in=Bands&search_text=${q}`;
   if (source === 'anydecentmusic') return `${SOURCE_ORIGINS.anydecentmusic}/search-results.aspx?find=${q}`;
   if (source === 'douban') return `${SOURCE_ORIGINS.douban}/subject_search?search_text=${q}`;
+  const origin = SOURCE_ORIGINS[source];
+  if (origin) {
+    return `https://www.google.com/search?q=${encodeURIComponent(`site:${new URL(origin).hostname} "${artist}" "${title}"`)}`;
+  }
   return `https://www.google.com/search?q=${encodeURIComponent(`${artist} ${title}`)}`;
 }
 
@@ -182,6 +193,105 @@ export function SourceReviewLinks({
   return (
     <div className={`source-review-bar ${compact ? 'is-compact' : ''}`} aria-label="来源评分">
       {items}
+    </div>
+  );
+}
+
+export function CrossSourceSpec({ album }: { album: Album }) {
+  const coreOrder: Record<string, number> = { aoty: 0, rym: 1, pitchfork: 2 };
+  const okSources = album.sources
+    .filter((s) => s.status === 'ok')
+    .sort((a, b) => (coreOrder[a.source] ?? 9) - (coreOrder[b.source] ?? 9) || a.source.localeCompare(b.source));
+
+  const highSet = new Set(album.decision?.status === 'disagreement' ? album.decision.qualifyingSources ?? [] : []);
+  const lowSet = new Set(album.decision?.status === 'disagreement' ? album.decision.negativeSources ?? [] : []);
+  const presentSet = new Set(okSources.map((s) => s.source));
+  const missingCore = (['aoty', 'rym', 'pitchfork'] as const).filter((id) => !presentSet.has(id));
+
+  return (
+    <div className="od-field" style={{ '--od-gap': '8px' } as React.CSSProperties}>
+      <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+        <span className="field-hint">跨站口碑规格（统一换算为 0–100 分位直观对比）</span>
+        <span className="mono-num field-hint">
+          {album.format !== 'Unknown' ? album.format : '专辑'} · 已收录 {okSources.length} 站
+        </span>
+      </div>
+
+      {okSources.length > 0 && (
+        <div className="cross-source-list">
+          {okSources.map((obs) => {
+            const label = getWebSourceLabel(obs.source);
+            const pct =
+              obs.score !== null && obs.scale > 0
+                ? Math.max(0, Math.min(100, Math.round((obs.score / obs.scale) * 100)))
+                : null;
+            const tone = lowSet.has(obs.source) ? 'is-low' : highSet.has(obs.source) ? 'is-high' : '';
+            const href =
+              isCanonicalDetailUrl(obs.source, obs.url) || obs.editorialPick
+                ? obs.url
+                : buildClientSearchUrl(obs.source, album.artist, album.title);
+            const votesLabel =
+              obs.votesDisplay ||
+              (obs.votes !== null ? `${obs.votes} 评分` : obs.criticVotes ? `${obs.criticVotes} 乐评` : '编辑精选');
+
+            return (
+              <div className="cross-source-row" key={obs.source}>
+                <strong style={{ whiteSpace: 'nowrap' }}>{label}</strong>
+                {pct !== null ? (
+                  <div className="cross-source-bar" title={`换算 ${pct}/100`}>
+                    <div className={`cross-source-fill ${tone}`} style={{ width: `${pct}%` }} />
+                  </div>
+                ) : (
+                  <span className="badge badge-neutral" style={{ justifySelf: 'start', fontSize: '10px' }}>
+                    编辑精选
+                  </span>
+                )}
+                <span className="mono-num" style={{ whiteSpace: 'nowrap' }}>
+                  {obs.score !== null ? (
+                    <>
+                      <strong>{obs.score}</strong>/{obs.scale}
+                      {obs.bestNewMusic ? ' · BNM' : ''}
+                      <span className="field-hint"> · {votesLabel}</span>
+                    </>
+                  ) : (
+                    <span className="field-hint">{votesLabel}</span>
+                  )}
+                </span>
+                <a
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="banner-close"
+                  title={`前往 ${label}`}
+                  aria-label={`前往 ${label}`}
+                >
+                  <ExternalLink size={13} />
+                </a>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {missingCore.length > 0 && (
+        <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
+          <span className="field-hint" style={{ fontSize: '11px' }}>
+            补充核验：
+          </span>
+          {missingCore.map((src) => (
+            <a
+              key={src}
+              className="source-review-pill is-fallback"
+              href={buildClientSearchUrl(src, album.artist, album.title)}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <span>搜 {getWebSourceLabel(src)}</span>
+              <ExternalLink size={10} />
+            </a>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

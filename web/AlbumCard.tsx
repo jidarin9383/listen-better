@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronUp, EyeOff, RotateCcw, Sparkles, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, EyeOff, FastForward, RotateCcw, Sparkles, X } from 'lucide-react';
 import type { FeedbackReaction, FeedbackReasonTag } from '../shared/personal';
 import { sanitizeReviewSnippets } from '../shared/review-evidence';
 import type { Album, ListeningStatus } from '../shared/types';
-import { AlbumAiReviewBlock, ListenPlatformBar, SourceReviewLinks } from './AlbumActions';
+import { AlbumAiReviewBlock, CrossSourceSpec, ListenPlatformBar, SourceReviewLinks } from './AlbumActions';
 
 export interface StatusUpdateOptions {
   reaction?: FeedbackReaction;
@@ -29,8 +29,7 @@ const FEEDBACK_BUTTONS: { id: ListeningStatus; label: string; reaction?: Feedbac
   { id: 'liked', label: '喜欢', reaction: 'liked' },
   { id: 'saved', label: '想听' },
   { id: 'listened', label: '已听' },
-  { id: 'disliked', label: '不合口味', reaction: 'disliked' },
-  { id: 'skipped', label: '跳过' }
+  { id: 'disliked', label: '不合口味', reaction: 'disliked' }
 ];
 
 const REASON_TAGS: { id: FeedbackReasonTag; label: string }[] = [
@@ -87,6 +86,10 @@ export function AlbumCard({
     sanitizeReviewSnippets(s.reviewSnippets, s.source).map((r) => ({ source: s.source, ...r }))
   );
   const hasAiShort = Boolean(album.aiReview?.evidenceLevel === 'full' && album.aiReview?.shortReview);
+  const editorialSummary = !hasAiShort
+    ? album.sources.find((s) => s.editorialSummary)?.editorialSummary
+    : undefined;
+  const quoteText = reason || editorialSummary;
 
   const handleFeedbackClick = (fb: (typeof FEEDBACK_BUTTONS)[number]) => {
     const active = currentStatus === fb.id;
@@ -159,25 +162,27 @@ export function AlbumCard({
         </div>
       )}
 
-      {reason && (
-        <div className={hasAiShort ? 'match-reason-strip' : 'clean-ai-quote od-clamp-2'}>
-          {hasAiShort && <Sparkles size={12} style={{ flexShrink: 0, color: 'var(--accent)' }} />}
-          <span>{reason}</span>
-        </div>
+      {hasAiShort ? (
+        <>
+          {reason && (
+            <div className="match-eyebrow">
+              <Sparkles size={11} style={{ flexShrink: 0, color: 'var(--accent)' }} />
+              <span>{reason}</span>
+            </div>
+          )}
+          <AlbumAiReviewBlock album={album} aiEnabled={aiEnabled} mode="short" compact />
+        </>
+      ) : (
+        quoteText && <p className="clean-ai-quote od-clamp-2">{quoteText}</p>
       )}
-
-      {hasAiShort && <AlbumAiReviewBlock album={album} aiEnabled={aiEnabled} mode="short" compact />}
 
       <div className="clean-card-links-row">
         <SourceReviewLinks album={album} compact />
         <ListenPlatformBar album={album} compact />
       </div>
 
-      {showReasonPicker && currentStatus === 'disliked' && (
+      {showReasonPicker && currentStatus === 'disliked' && !album.excluded && (
         <div className="dislike-reason-bar" role="group" aria-label="补充不合口味原因（可选）">
-          <span className="field-hint" style={{ fontSize: '0.72rem' }}>
-            帮助模型更精准避雷：
-          </span>
           <div className="od-cluster" style={{ '--od-gap': '5px', flex: '1 1 auto' } as React.CSSProperties}>
             {REASON_TAGS.map((rt) => {
               const active = selectedReasons.includes(rt.id);
@@ -194,59 +199,85 @@ export function AlbumCard({
               );
             })}
           </div>
-          <button
-            type="button"
-            className="banner-close"
-            aria-label="收起原因选择"
-            onClick={() => setShowReasonPicker(false)}
-          >
-            <X size={13} />
-          </button>
+
+          <div className="album-feedback-actions">
+            <button
+              type="button"
+              className="listen-pill"
+              disabled={busyKey === `status-${album.id}`}
+              title="本次跳过（不计入避雷）"
+              onClick={() => {
+                setShowReasonPicker(false);
+                setSelectedReasons([]);
+                onStatus(album, 'skipped', { recommendationSetId, slotType });
+              }}
+            >
+              <FastForward size={11} />
+              <span>仅跳过</span>
+            </button>
+            <button
+              type="button"
+              className="listen-pill"
+              disabled={busyKey === `exclude-${album.id}`}
+              title="从推荐和资料库列表永久隐藏"
+              onClick={() => {
+                setShowReasonPicker(false);
+                setSelectedReasons([]);
+                onToggleExclude(album);
+              }}
+            >
+              <EyeOff size={11} />
+              <span>永久隐藏</span>
+            </button>
+            <button
+              type="button"
+              className="banner-close"
+              aria-label="收起原因选择"
+              onClick={() => setShowReasonPicker(false)}
+            >
+              <X size={13} />
+            </button>
+          </div>
         </div>
       )}
 
       <div className="clean-card-footer">
         <div className="listen-pills" role="group" aria-label="收听反馈">
-          {FEEDBACK_BUTTONS.map((fb) => {
-            const active = currentStatus === fb.id;
-            return (
-              <button
-                key={fb.id}
-                type="button"
-                className={`listen-pill ${active ? 'is-active' : ''} ${fb.id === 'disliked' ? 'is-negative-pill' : ''}`.trim()}
-                disabled={busyKey === `status-${album.id}`}
-                onClick={() => handleFeedbackClick(fb)}
-              >
-                {fb.label}
-              </button>
-            );
-          })}
-          <button
-            type="button"
-            className="listen-pill"
-            disabled={busyKey === `exclude-${album.id}` || busyKey === `status-${album.id}`}
-            title={isHidden ? '恢复到推荐与新专列表' : '仅从列表隐藏（不影响推荐算法口味）'}
-            aria-label={isHidden ? '恢复专辑' : '仅隐藏专辑'}
-            onClick={() => {
-              setShowReasonPicker(false);
-              if (album.excluded) {
-                onToggleExclude(album);
-              } else if (currentStatus === 'disliked' || currentStatus === 'skipped') {
-                onStatus(album, 'unheard', { recommendationSetId, slotType });
-              } else {
-                onToggleExclude(album);
-              }
-            }}
-          >
-            {isHidden ? (
+          {album.excluded || currentStatus === 'skipped' ? (
+            <button
+              type="button"
+              className="listen-pill"
+              disabled={busyKey === `exclude-${album.id}` || busyKey === `status-${album.id}`}
+              onClick={() => {
+                setShowReasonPicker(false);
+                if (album.excluded) {
+                  onToggleExclude(album);
+                } else {
+                  onStatus(album, 'unheard', { recommendationSetId, slotType });
+                }
+              }}
+            >
               <span className="od-row" style={{ '--od-gap': '4px' } as React.CSSProperties}>
                 <RotateCcw size={11} />
-                <span>恢复</span>
+                <span>{album.excluded ? '恢复显示' : '恢复（曾跳过）'}</span>
               </span>
-            ) : (
-              <EyeOff size={12} />
-            )}
-          </button>
+            </button>
+          ) : (
+            FEEDBACK_BUTTONS.map((fb) => {
+              const active = currentStatus === fb.id;
+              return (
+                <button
+                  key={fb.id}
+                  type="button"
+                  className={`listen-pill ${active ? 'is-active' : ''} ${fb.id === 'disliked' ? 'is-negative-pill' : ''}`.trim()}
+                  disabled={busyKey === `status-${album.id}`}
+                  onClick={() => handleFeedbackClick(fb)}
+                >
+                  {fb.label}
+                </button>
+              );
+            })
+          )}
         </div>
 
         <button
@@ -262,10 +293,7 @@ export function AlbumCard({
 
       {expanded && (
         <div className="clean-card-drawer">
-          <div className="od-field" style={{ '--od-gap': '6px' } as React.CSSProperties}>
-            <span className="field-hint">乐评原页与跨站跳转</span>
-            <SourceReviewLinks album={album} showSearchFallback />
-          </div>
+          <CrossSourceSpec album={album} />
 
           <AlbumAiReviewBlock
             album={album}

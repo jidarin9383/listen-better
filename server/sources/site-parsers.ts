@@ -1,12 +1,14 @@
 import { load } from 'cheerio';
 import { sanitizeReviewSnippet } from '../../shared/review-evidence.js';
-import type { Album, ChartCapture, ReviewSnippet } from '../../shared/types.js';
+import type { Album, CapturedStreamingLinks, ChartCapture, ReviewSnippet } from '../../shared/types.js';
 import { albumId } from '../policy.js';
+import { cleanAlbumTitle, cleanCapturedAlbum, isLikelyNonAlbumArticle } from './normalize.js';
 import {
   CaptureError,
   cleanImageUrl,
   extractStreamingLinks,
   isChallenge,
+  normalizeBandcampUrl,
   origins,
   parseReleaseDate,
   parseVotes
@@ -19,6 +21,17 @@ const TURNSTILE_SELECTOR =
 const CHALLENGE_ERROR = '当前页面仍需要验证，请在独立浏览器中完成后再收录';
 
 const clean = (value: string): string => value.replace(/\s+/g, ' ').trim();
+
+function resolveAssetUrl(raw: string | undefined | null, origin: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || /^data:/i.test(trimmed)) return undefined;
+  try {
+    return cleanImageUrl(new URL(trimmed, origin).href);
+  } catch {
+    return cleanImageUrl(trimmed);
+  }
+}
 
 function safePathname(href: string | undefined, origin: string): string {
   if (!href) return '';
@@ -96,7 +109,9 @@ export function parseSputnikChart(html: string, pageUrl: string): ChartCapture {
   const warnings: string[] = [];
   const byUrl = new Map<string, Album>();
 
-  const rows = $('tr.alt1, tr.alt2, table.best tr, .review-row, .album-row, li.album-item, div.review_row').toArray();
+  const chRows = $('.ch-item').toArray();
+  const legacyRows = $('tr.alt1, tr.alt2, table.best tr, .review-row, .album-row, li.album-item, div.review_row').toArray();
+  const rows = chRows.length > 0 ? chRows : legacyRows;
   const candidates =
     rows.length > 0
       ? rows
@@ -112,19 +127,22 @@ export function parseSputnikChart(html: string, pageUrl: string): ChartCapture {
   for (const el of candidates.slice(0, 60)) {
     const row = $(el);
     try {
-      const link = row
-        .find('a[href]')
-        .filter((_, node) => /^\/(?:review|album)\/\d+\//i.test(safePathname($(node).attr('href'), page.origin)))
-        .first();
-      const href = link.attr('href');
+      const link = row.is('a[href]')
+        ? row
+        : row
+            .find('a[href]')
+            .filter((_, node) => /^\/(?:review|album)\/\d+\//i.test(safePathname($(node).attr('href'), page.origin)))
+            .first();
+      const fallbackClosest = link.length ? link : row.closest('a[href]');
+      const href = (fallbackClosest.length ? fallbackClosest : row.find('a[href]').first()).attr('href');
       if (!href) continue;
 
       const targetUrl = canonicalSiteUrl(href, ['www.sputnikmusic.com', 'sputnikmusic.com'], page.origin);
       targetUrl.search = '';
       if (byUrl.has(targetUrl.href)) continue;
 
-      let artist = clean(row.find('.artist, .band, td.artist b, b a[href*="/bands/"]').first().text());
-      let title = clean(row.find('.title, .album, .release, font.album').first().text());
+      let artist = clean(row.find('.ch-name b, .artist, .band, td.artist b, b a[href*="/bands/"]').first().text());
+      let title = clean(row.find('.ch-name span, .title, .album, .release, font.album').first().text());
 
       if (!artist || !title) {
         const split = splitArtistTitle(link.text());
@@ -144,7 +162,7 @@ export function parseSputnikChart(html: string, pageUrl: string): ChartCapture {
       }
 
       const rawScoreText =
-        clean(row.find('.score, .rating, .avg, [data-score], font[color]').first().text()) ||
+        clean(row.find('.ch-votes b, .score, .rating, .avg, [data-score], font[color]').first().text()) ||
         row.find('[data-score]').attr('data-score') ||
         '';
       let score = boundedScore(rawScoreText, 5);
@@ -155,7 +173,14 @@ export function parseSputnikChart(html: string, pageUrl: string): ChartCapture {
 
       if (!artist || !title || score === null) continue;
 
-      const votesText = clean(row.find('.votes, .ratings').text() || row.text());
+      const chVotesEl = row.find('.ch-votes').first();
+      let votesText = clean(row.find('.votes, .ratings').text() || '');
+      if (!votesText && chVotesEl.length) {
+        const chVotesClone = chVotesEl.clone();
+        chVotesClone.find('b, strong').remove();
+        votesText = clean(chVotesClone.text());
+      }
+      if (!votesText) votesText = clean(row.text());
       const votesMatch = /(\d[\d,]*)\s*(?:ratings?|votes?)/i.exec(votesText);
       const votes = votesMatch ? parseVotes(votesMatch[1]!) : null;
 
@@ -168,13 +193,13 @@ export function parseSputnikChart(html: string, pageUrl: string): ChartCapture {
             .filter(Boolean)
         )
       ];
-      const coverEl = row.find('img').first();
-      const coverUrl = cleanImageUrl(coverEl.attr('data-src') || coverEl.attr('src'));
+      const coverEl = row.find('.ch-cover img, img').first();
+      const coverUrl = resolveAssetUrl(coverEl.attr('data-src') || coverEl.attr('src'), page.origin);
       const releaseDate = parseReleaseDate(clean(row.find('.date, .release-date, .year').text() || row.text()));
       const capturedLinks = extractStreamingLinks($, row);
       const format = inferFormat(`${title} ${clean(row.text())}`);
 
-      byUrl.set(targetUrl.href, {
+      const cleaned = cleanCapturedAlbum({
         id: albumId(artist, title),
         artist,
         title,
@@ -200,6 +225,7 @@ export function parseSputnikChart(html: string, pageUrl: string): ChartCapture {
           }
         ]
       });
+      if (cleaned) byUrl.set(targetUrl.href, cleaned);
     } catch {
       warnings.push('一个 Sputnikmusic 条目未能可靠识别，已跳过');
     }
@@ -597,10 +623,14 @@ export function parseDoubanChart(html: string, pageUrl: string): ChartCapture {
   const warnings: string[] = [];
   const byUrl = new Map<string, Album>();
 
-  const rows = $('tr.item, li.subject-item, .article table tr, .item').toArray();
+  const scoredRows = $('tr.item, li.subject-item, .article table tr').toArray();
+  const entryContainers = $('p.entry')
+    .toArray()
+    .map((el) => $(el).closest('li, tr, .item')[0] ?? el);
+  const combinedNodes = [...new Set([...scoredRows, ...entryContainers])];
   const candidates =
-    rows.length > 0
-      ? rows
+    combinedNodes.length > 0
+      ? combinedNodes
       : $('a[href*="/subject/"]')
           .map((_, el) => $(el).closest('tr, li, .item, div')[0] ?? el)
           .toArray();
@@ -613,7 +643,7 @@ export function parseDoubanChart(html: string, pageUrl: string): ChartCapture {
     const row = $(el);
     try {
       const link = row
-        .find('.pl2 a, h2 a, a[href*="/subject/"]')
+        .find('.pl2 a, h2 a, p.entry a, a[href*="/subject/"]')
         .filter((_, node) => /\/subject\/\d+\/?$/i.test(safePathname($(node).attr('href'), page.origin)))
         .first();
       const href = link.attr('href');
@@ -623,14 +653,13 @@ export function parseDoubanChart(html: string, pageUrl: string): ChartCapture {
       targetUrl.search = '';
       if (byUrl.has(targetUrl.href)) continue;
 
-      // Remove secondary subtitle span if nested weirdly, keep anchor text clean
       const linkClone = link.clone();
       linkClone.find('span').remove();
       let title = clean(linkClone.text()) || clean(link.text());
       let artist = clean(row.find('.artist').first().text());
       let releaseDate = '';
       let genres: string[] = [];
-      let format: Album['format'] = 'LP';
+      let format: Album['format'] = /\bEP\b/i.test(title) ? 'EP' : 'LP';
 
       const pubText = clean(row.find('.pub, p.pl').first().text());
       if (pubText) {
@@ -639,6 +668,17 @@ export function parseDoubanChart(html: string, pageUrl: string): ChartCapture {
         releaseDate = parsed.releaseDate;
         genres = parsed.genres;
         format = parsed.format;
+      }
+
+      const entryEl = row.find('p.entry').first().length
+        ? row.find('p.entry').first()
+        : row.is('p.entry')
+          ? row
+          : $();
+      if (!artist && entryEl.length) {
+        const entryClone = entryEl.clone();
+        entryClone.find('a[href*="/subject/"]').first().remove();
+        artist = clean(entryClone.text()).replace(/^[\s/—–\-:：]+/, '').trim();
       }
 
       if (!artist && title) {
@@ -651,16 +691,17 @@ export function parseDoubanChart(html: string, pageUrl: string): ChartCapture {
 
       const scoreText = clean(row.find('.rating_nums, .rating_num, .score').first().text());
       const score = boundedScore(scoreText, 10);
-      if (!artist || !title || score === null) continue;
+      const isRankEntry = entryEl.length > 0;
+      if (!artist || !title || (score === null && !isRankEntry)) continue;
 
       const starText = clean(row.find('.star .pl, .pl').text());
       const votesMatch = /(\d[\d,]*)\s*人评价/.exec(starText);
       const votes = votesMatch ? Number(votesMatch[1]!.replace(/,/g, '')) : null;
 
       const coverEl = row.find('img').first();
-      const coverUrl = cleanImageUrl(coverEl.attr('data-src') || coverEl.attr('src'));
+      const coverUrl = resolveAssetUrl(coverEl.attr('data-src') || coverEl.attr('src'), page.origin);
 
-      byUrl.set(targetUrl.href, {
+      const cleaned = cleanCapturedAlbum({
         id: albumId(artist, title),
         artist,
         title,
@@ -677,6 +718,7 @@ export function parseDoubanChart(html: string, pageUrl: string): ChartCapture {
             scale: 10,
             votes,
             ...(votes !== null ? { votesDisplay: `${votes}人评价` } : {}),
+            ...(score === null ? { editorialPick: true } : {}),
             votesApproximate: false,
             observedAt,
             status: 'ok',
@@ -685,6 +727,7 @@ export function parseDoubanChart(html: string, pageUrl: string): ChartCapture {
           }
         ]
       });
+      if (cleaned) byUrl.set(targetUrl.href, cleaned);
     } catch {
       warnings.push('一个豆瓣音乐条目未能可靠识别，已跳过');
     }
@@ -802,6 +845,710 @@ export function parseDoubanDetail(html: string, pageUrl: string): ChartCapture {
     pageUrl: canonicalUrl.href,
     observedAt,
     albums: [album],
+    warnings: []
+  };
+}
+
+
+/* ---------------- Editorial Music Sites (Bandcamp Daily / Stereogum / The Quietus) ---------------- */
+
+const EDITORIAL_PREFIX_RE =
+  /^(?:album\s+of\s+the\s+(?:day|week)|reissue\s+of\s+the\s+week|(?:lead\s+|premature\s+evaluation|album\s+)?reviews?|premature\s+evaluation)\s*[:：\-–—]\s*/i;
+
+function stripEditorialPrefixOnly(raw: string): string {
+  let s = clean(raw);
+  let prev = '';
+  while (s !== prev) {
+    prev = s;
+    s = s.replace(EDITORIAL_PREFIX_RE, '').trim();
+  }
+  return s;
+}
+
+function splitEditorialIdentity(raw: string, allowPossessive: boolean): { artist: string; title: string } | null {
+  const headline = stripEditorialPrefixOnly(raw);
+  if (!headline) return null;
+
+  const doubleQuoted = /^(.+?)(?:[,:：]|\s+)?\s*[“"]([^”"]{2,140})[”"](?:\s*(?:\(|\[|\||—|–|-).*)?$/.exec(headline);
+  if (doubleQuoted) {
+    const artist = clean(doubleQuoted[1]!).replace(/[,:：\-–—]+$/, '').trim();
+    const title = clean(doubleQuoted[2]!);
+    if (artist && title) return { artist, title };
+  }
+
+  const singleQuoted = /^(.+?)(?:[,:：]|\s+)?\s*[‘']([^’']{2,140})[’'](?:\s*(?:\(|\[|\||—|–|-).*)?$/.exec(headline);
+  if (singleQuoted) {
+    const artist = clean(singleQuoted[1]!).replace(/[,:：\-–—]+$/, '').trim();
+    const title = clean(singleQuoted[2]!);
+    if (artist && title) return { artist, title };
+  }
+
+  const dashed = splitArtistTitle(headline);
+  if (dashed) return dashed;
+
+  if (allowPossessive) {
+    const poss = /^(.+?)[’']s\s+(.{2,120})$/.exec(headline);
+    if (poss) {
+      return { artist: clean(poss[1]!), title: clean(poss[2]!) };
+    }
+  }
+
+  const byMatch = /^(.{2,120}?)\s+by\s+(.{2,100})$/i.exec(headline);
+  if (byMatch) {
+    return { artist: clean(byMatch[2]!), title: clean(byMatch[1]!) };
+  }
+
+  return null;
+}
+
+function extractEmHeadingIdentity(
+  $: ReturnType<typeof load>,
+  node: ReturnType<ReturnType<typeof load>>
+): { artist: string; title: string } | null {
+  const em = node.find('em, i').last();
+  const emTitle = clean(em.text());
+  if (!emTitle || emTitle.length > 140) return null;
+  const clone = node.clone();
+  clone.find('em, i').last().remove();
+  const rawBefore = stripEditorialPrefixOnly(clean(clone.text())).replace(/[,:：\-–—]+$/, '').trim();
+  if (rawBefore && rawBefore.length <= 120) {
+    return { artist: rawBefore, title: emTitle };
+  }
+  return null;
+}
+
+function buildEditorialSnippets(
+  $: ReturnType<typeof load>,
+  selectors: string,
+  publication: string,
+  sourceId: string
+): { editorialSummary?: string; reviewSnippets: ReviewSnippet[] } {
+  const paragraphs = $(selectors)
+    .toArray()
+    .map((p) => clean($(p).text()))
+    .filter((txt) => txt.length >= 35 && !/^(?:subscribe|sign up|follow us|copyright|all rights reserved)/i.test(txt));
+
+  const reviewSnippets: ReviewSnippet[] = [];
+  for (const text of paragraphs.slice(0, 3)) {
+    const sn = sanitizeReviewSnippet({ publication, text: text.slice(0, 360), kind: 'critic' }, sourceId);
+    if (sn) reviewSnippets.push(sn);
+  }
+  const summaryRaw = paragraphs[0] ?? '';
+  const editorialSummary = summaryRaw ? summaryRaw.slice(0, 260) : undefined;
+  return { ...(editorialSummary ? { editorialSummary } : {}), reviewSnippets };
+}
+
+/* ---------------- Bandcamp Daily (Album of the Day) ---------------- */
+
+export function parseBandcampDailyChart(html: string, pageUrl: string): ChartCapture {
+  const baseOrigin = origins.bandcamp_daily!;
+  const page = canonicalSiteUrl(pageUrl, ['daily.bandcamp.com'], baseOrigin);
+  const $ = load(html);
+  $('script,style,noscript').remove();
+  assertSiteNotChallenge($);
+
+  const observedAt = new Date().toISOString();
+  const warnings: string[] = [];
+  const byUrl = new Map<string, Album>();
+
+  const cardRows = $('article, .list-article, .aotd-article').toArray();
+  const candidates =
+    cardRows.length > 0
+      ? cardRows
+      : $('a.title[href*="/album-of-the-day/"], a[href*="/album-of-the-day/"]')
+          .filter((_, el) => /^\/album-of-the-day\/[^/]+\/?$/i.test(safePathname($(el).attr('href'), page.origin)))
+          .map((_, el) => $(el).closest('article, .list-article, li, div')[0] ?? el)
+          .toArray();
+
+  if (candidates.length > 60) {
+    warnings.push('本次只收录当前页面的前 60 个条目');
+  }
+
+  for (const el of candidates.slice(0, 60)) {
+    const row = $(el);
+    try {
+      const link = row
+        .find('a.title[href*="/album-of-the-day/"], a[href*="/album-of-the-day/"]')
+        .filter((_, node) => /^\/album-of-the-day\/[^/]+\/?$/i.test(safePathname($(node).attr('href'), page.origin)))
+        .first();
+      const titleAnchor = link.length ? link : row.is('a[href*="/album-of-the-day/"]') ? row : $();
+      const href = titleAnchor.attr('href');
+      if (!href) continue;
+
+      const targetUrl = canonicalSiteUrl(href, ['daily.bandcamp.com'], page.origin);
+      targetUrl.search = '';
+      if (byUrl.has(targetUrl.href)) continue;
+
+      const headline = clean(
+        row.find('a.title, h2, h3').first().text() || titleAnchor.text()
+      );
+      if (!headline || isLikelyNonAlbumArticle('', headline, targetUrl.href)) continue;
+
+      const parsed = splitEditorialIdentity(headline, false);
+      if (!parsed) continue;
+
+      const dateText = clean(row.find('.article-info-text, time, .date').first().text())
+        .replace(/^album\s+of\s+the\s+day\s*[·|•\-–—]?\s*/i, '');
+      const releaseDate = parseReleaseDate(dateText);
+      const coverEl = row.find('a.thumb img, .aotd-image img, img').first();
+      const coverUrl = resolveAssetUrl(coverEl.attr('data-src') || coverEl.attr('src'), page.origin);
+
+      const summaryCandidate = clean(
+        row.find('.article-info-text + p, .teaser, .excerpt, p').first().text()
+      );
+      const editorialSummary = summaryCandidate.length >= 20 ? summaryCandidate.slice(0, 260) : undefined;
+      const snippet = editorialSummary
+        ? sanitizeReviewSnippet({ publication: 'Bandcamp Daily', text: summaryCandidate.slice(0, 360), kind: 'critic' }, 'bandcamp_daily')
+        : null;
+
+      const genres = row
+        .find('.tag, .genre, a[href*="/genres/"]')
+        .toArray()
+        .map((n) => clean($(n).text()))
+        .filter(Boolean);
+      const capturedLinks = extractStreamingLinks($, row);
+
+      const cleaned = cleanCapturedAlbum({
+        id: albumId(parsed.artist, parsed.title),
+        artist: parsed.artist,
+        title: parsed.title,
+        releaseDate,
+        format: /\breissue\b/i.test(headline) ? 'Reissue' : /\bEP\b/i.test(parsed.title) ? 'EP' : 'LP',
+        ...(coverUrl ? { coverUrl } : {}),
+        genres,
+        ...(capturedLinks ? { capturedLinks } : {}),
+        excluded: false,
+        sources: [
+          {
+            source: 'bandcamp_daily',
+            url: targetUrl.href,
+            score: null,
+            scale: 10,
+            votes: null,
+            editorialPick: true,
+            ...(editorialSummary ? { editorialSummary } : {}),
+            ...(snippet ? { reviewSnippets: [snippet] } : {}),
+            observedAt,
+            status: 'ok',
+            collectionMethod: 'browser-capture',
+            sourcePageUrl: page.href
+          }
+        ]
+      });
+      if (cleaned) byUrl.set(targetUrl.href, cleaned);
+    } catch {
+      warnings.push('一个 Bandcamp Daily 条目未能可靠识别，已跳过');
+    }
+  }
+
+  if (!byUrl.size) {
+    if (hasTurnstileWidget($)) throw new CaptureError(CHALLENGE_ERROR);
+    throw new CaptureError('未在 Bandcamp Daily 页面识别到有效专辑推荐，请确认页面加载完成后重试');
+  }
+
+  return {
+    source: 'bandcamp_daily',
+    pageUrl: page.href,
+    observedAt,
+    albums: [...byUrl.values()],
+    warnings
+  };
+}
+
+export function parseBandcampDailyDetail(html: string, pageUrl: string): ChartCapture {
+  const baseOrigin = origins.bandcamp_daily!;
+  const canonicalUrl = canonicalSiteUrl(pageUrl, ['daily.bandcamp.com'], baseOrigin);
+  canonicalUrl.search = '';
+  const $ = load(html);
+  $('script,style,noscript').remove();
+  assertSiteNotChallenge($);
+
+  const headline = clean(
+    $('h1, .article-title').first().text() || $('meta[property="og:title"]').attr('content') || ''
+  );
+  const parsed = headline ? splitEditorialIdentity(headline, false) : null;
+  if (!parsed || isLikelyNonAlbumArticle(parsed.artist, headline, canonicalUrl.href)) {
+    if (hasTurnstileWidget($)) throw new CaptureError(CHALLENGE_ERROR);
+    throw new CaptureError('当前 Bandcamp Daily 页面未识别到有效专辑信息，请确认页面加载完成后重试');
+  }
+
+  const releaseDate = parseReleaseDate(
+    clean($('time[datetime]').first().attr('datetime') || $('.article-info-text, .credits, time, .date').first().text())
+  );
+  const coverUrl = resolveAssetUrl(
+    $('.mpalbumart img, article img, .hero img').first().attr('src') || $('meta[property="og:image"]').attr('content'),
+    canonicalUrl.origin
+  );
+  const genres = $('a[href*="/genres/"], .tag, .genre')
+    .toArray()
+    .map((n) => clean($(n).text()))
+    .filter(Boolean);
+
+  let capturedLinks: CapturedStreamingLinks | undefined = extractStreamingLinks($);
+  $('a[href*=".bandcamp.com/album/"]').each((_, node) => {
+    if (capturedLinks?.bandcamp) return;
+    const bc = normalizeBandcampUrl($(node).attr('href'));
+    if (bc) capturedLinks = { ...(capturedLinks ?? {}), bandcamp: bc };
+  });
+
+  const { editorialSummary, reviewSnippets } = buildEditorialSnippets(
+    $,
+    '#p-daily-article p, .article-body p, article p, main p',
+    'Bandcamp Daily',
+    'bandcamp_daily'
+  );
+  const observedAt = new Date().toISOString();
+
+  const cleaned = cleanCapturedAlbum({
+    id: albumId(parsed.artist, parsed.title),
+    artist: parsed.artist,
+    title: parsed.title,
+    releaseDate,
+    format: /\breissue\b/i.test(headline) ? 'Reissue' : /\bEP\b/i.test(parsed.title) ? 'EP' : 'LP',
+    ...(coverUrl ? { coverUrl } : {}),
+    genres,
+    ...(capturedLinks ? { capturedLinks } : {}),
+    excluded: false,
+    sources: [
+      {
+        source: 'bandcamp_daily',
+        url: canonicalUrl.href,
+        score: null,
+        scale: 10,
+        votes: null,
+        editorialPick: true,
+        ...(editorialSummary ? { editorialSummary } : {}),
+        ...(reviewSnippets.length ? { reviewSnippets } : {}),
+        observedAt,
+        status: 'ok',
+        collectionMethod: 'browser-capture',
+        sourcePageUrl: canonicalUrl.href,
+        detailCaptured: true
+      }
+    ]
+  });
+
+  if (!cleaned) {
+    throw new CaptureError('当前 Bandcamp Daily 页面属于非专辑栏目，已跳过收录');
+  }
+
+  return {
+    source: 'bandcamp_daily',
+    pageUrl: canonicalUrl.href,
+    observedAt,
+    albums: [cleaned],
+    warnings: []
+  };
+}
+
+/* ---------------- Stereogum (Album of the Week) ---------------- */
+
+export function parseStereogumChart(html: string, pageUrl: string): ChartCapture {
+  const baseOrigin = origins.stereogum!;
+  const page = canonicalSiteUrl(pageUrl, ['stereogum.com', 'www.stereogum.com'], baseOrigin);
+  const $ = load(html);
+  $('script,style,noscript').remove();
+  assertSiteNotChallenge($);
+
+  const observedAt = new Date().toISOString();
+  const warnings: string[] = [];
+  const byUrl = new Map<string, Album>();
+
+  const cardRows = $('[class*="PostCard_stackedWrapper"], [class*="PostCard_"], article, .article-card').toArray();
+  const candidates =
+    cardRows.length > 0
+      ? cardRows
+      : $('main h2, main h3, h3 a[href]')
+          .map((_, el) => $(el).closest('article, li, div')[0] ?? el)
+          .toArray();
+
+  if (candidates.length > 60) {
+    warnings.push('本次只收录当前页面的前 60 个条目');
+  }
+
+  for (const el of candidates.slice(0, 60)) {
+    const row = $(el);
+    try {
+      const heading = row.find('h3[class*="PostCard_title"], h2, h3').first();
+      const link = (
+        heading.find('a[href]').first().length
+          ? heading.find('a[href]').first()
+          : heading.closest('a[href]').length
+            ? heading.closest('a[href]')
+            : row.find('a[href]').first()
+      );
+      const href = link.attr('href');
+      if (!href) continue;
+
+      const targetUrl = canonicalSiteUrl(href, ['stereogum.com', 'www.stereogum.com'], page.origin);
+      targetUrl.search = '';
+      if (targetUrl.pathname.startsWith('/category/')) continue;
+      if (byUrl.has(targetUrl.href)) continue;
+
+      const headingEl = heading.length ? heading : link;
+      const rawHeadline = clean(headingEl.text());
+      if (!rawHeadline || isLikelyNonAlbumArticle('', rawHeadline, targetUrl.href)) continue;
+
+      const hadEditorialPrefix = EDITORIAL_PREFIX_RE.test(rawHeadline);
+      const parsed =
+        extractEmHeadingIdentity($, headingEl) ??
+        splitEditorialIdentity(rawHeadline, hadEditorialPrefix);
+      if (!parsed) continue;
+
+      const dateText = clean(
+        row.find('[class*="dateWrapper"] span, time, .date').first().attr('datetime') ||
+          row.find('[class*="dateWrapper"] span, time, .date').first().text()
+      );
+      const releaseDate = parseReleaseDate(dateText);
+      const coverEl = row.find('img').first();
+      const coverUrl = resolveAssetUrl(coverEl.attr('data-src') || coverEl.attr('src'), page.origin);
+      const summaryText = clean(row.find('p[class*="excerpt"], p[class*="dek"], .excerpt, p').first().text());
+      const editorialSummary = summaryText.length >= 20 ? summaryText.slice(0, 260) : undefined;
+      const snippet = editorialSummary
+        ? sanitizeReviewSnippet({ publication: 'Stereogum', text: summaryText.slice(0, 360), kind: 'critic' }, 'stereogum')
+        : null;
+      const genres = row
+        .find('.tags a, .category a')
+        .toArray()
+        .map((n) => clean($(n).text()))
+        .filter(Boolean);
+      const capturedLinks = extractStreamingLinks($, row);
+
+      const cleaned = cleanCapturedAlbum({
+        id: albumId(parsed.artist, parsed.title),
+        artist: parsed.artist,
+        title: parsed.title,
+        releaseDate,
+        format: /\breissue\b/i.test(rawHeadline) ? 'Reissue' : /\bEP\b/i.test(parsed.title) ? 'EP' : 'LP',
+        ...(coverUrl ? { coverUrl } : {}),
+        genres,
+        ...(capturedLinks ? { capturedLinks } : {}),
+        excluded: false,
+        sources: [
+          {
+            source: 'stereogum',
+            url: targetUrl.href,
+            score: null,
+            scale: 10,
+            votes: null,
+            editorialPick: true,
+            ...(editorialSummary ? { editorialSummary } : {}),
+            ...(snippet ? { reviewSnippets: [snippet] } : {}),
+            observedAt,
+            status: 'ok',
+            collectionMethod: 'browser-capture',
+            sourcePageUrl: page.href
+          }
+        ]
+      });
+      if (cleaned) byUrl.set(targetUrl.href, cleaned);
+    } catch {
+      warnings.push('一个 Stereogum 条目未能可靠识别，已跳过');
+    }
+  }
+
+  if (!byUrl.size) {
+    if (hasTurnstileWidget($)) throw new CaptureError(CHALLENGE_ERROR);
+    throw new CaptureError('未在 Stereogum 页面识别到有效专辑推荐，请确认页面加载完成后重试');
+  }
+
+  return {
+    source: 'stereogum',
+    pageUrl: page.href,
+    observedAt,
+    albums: [...byUrl.values()],
+    warnings
+  };
+}
+
+export function parseStereogumDetail(html: string, pageUrl: string): ChartCapture {
+  const baseOrigin = origins.stereogum!;
+  const canonicalUrl = canonicalSiteUrl(pageUrl, ['stereogum.com', 'www.stereogum.com'], baseOrigin);
+  canonicalUrl.search = '';
+  const $ = load(html);
+  $('script,style,noscript').remove();
+  assertSiteNotChallenge($);
+
+  const headingEl = $('h1').first();
+  const rawHeadline = clean(headingEl.text() || $('meta[property="og:title"]').attr('content') || '');
+  const hadEditorialPrefix = EDITORIAL_PREFIX_RE.test(rawHeadline);
+  const parsed =
+    (headingEl.length ? extractEmHeadingIdentity($, headingEl) : null) ??
+    splitEditorialIdentity(rawHeadline, hadEditorialPrefix);
+
+  if (!parsed || isLikelyNonAlbumArticle(parsed.artist, rawHeadline, canonicalUrl.href)) {
+    if (hasTurnstileWidget($)) throw new CaptureError(CHALLENGE_ERROR);
+    throw new CaptureError('当前 Stereogum 页面未识别到有效专辑信息，请确认页面加载完成后重试');
+  }
+
+  const releaseDate = parseReleaseDate(
+    clean($('time[datetime]').first().attr('datetime') || $('[class*="dateWrapper"] span, time, .date').first().text())
+  );
+  const coverUrl = resolveAssetUrl(
+    $('article img, [class*="ArticleHero"] img').first().attr('src') || $('meta[property="og:image"]').attr('content'),
+    canonicalUrl.origin
+  );
+  const genres = $('.tags a, a[href*="/tag/"]')
+    .toArray()
+    .map((n) => clean($(n).text()))
+    .filter(Boolean);
+  const capturedLinks = extractStreamingLinks($);
+  const { editorialSummary, reviewSnippets } = buildEditorialSnippets(
+    $,
+    '[class*="ArticleBody"] p, .article-content p, article p',
+    'Stereogum',
+    'stereogum'
+  );
+  const observedAt = new Date().toISOString();
+
+  const cleaned = cleanCapturedAlbum({
+    id: albumId(parsed.artist, parsed.title),
+    artist: parsed.artist,
+    title: parsed.title,
+    releaseDate,
+    format: /\breissue\b/i.test(rawHeadline) ? 'Reissue' : /\bEP\b/i.test(parsed.title) ? 'EP' : 'LP',
+    ...(coverUrl ? { coverUrl } : {}),
+    genres,
+    ...(capturedLinks ? { capturedLinks } : {}),
+    excluded: false,
+    sources: [
+      {
+        source: 'stereogum',
+        url: canonicalUrl.href,
+        score: null,
+        scale: 10,
+        votes: null,
+        editorialPick: true,
+        ...(editorialSummary ? { editorialSummary } : {}),
+        ...(reviewSnippets.length ? { reviewSnippets } : {}),
+        observedAt,
+        status: 'ok',
+        collectionMethod: 'browser-capture',
+        sourcePageUrl: canonicalUrl.href,
+        detailCaptured: true
+      }
+    ]
+  });
+
+  if (!cleaned) {
+    throw new CaptureError('当前 Stereogum 页面属于非专辑新闻或栏目，已跳过收录');
+  }
+
+  return {
+    source: 'stereogum',
+    pageUrl: canonicalUrl.href,
+    observedAt,
+    albums: [cleaned],
+    warnings: []
+  };
+}
+
+/* ---------------- The Quietus (Album of the Week & Reviews) ---------------- */
+
+function parseQuietusHeadline(raw: string): { artist: string; title: string } | null {
+  const headline = clean(raw);
+  if (!headline) return null;
+
+  const colonIdx = headline.lastIndexOf(': ');
+  if (colonIdx > 0) {
+    const right = clean(headline.slice(colonIdx + 2));
+    const byMatch = /^(.{1,120}?)\s+by\s+(.{1,100})$/i.exec(right);
+    if (byMatch) {
+      return {
+        title: cleanAlbumTitle(byMatch[1]!),
+        artist: clean(byMatch[2]!)
+      };
+    }
+  }
+
+  const directBy = /^(.{1,120}?)\s+by\s+(.{1,100})$/i.exec(stripEditorialPrefixOnly(headline));
+  if (directBy) {
+    return {
+      title: cleanAlbumTitle(directBy[1]!),
+      artist: clean(directBy[2]!)
+    };
+  }
+
+  return splitEditorialIdentity(headline, EDITORIAL_PREFIX_RE.test(headline));
+}
+
+export function parseQuietusChart(html: string, pageUrl: string): ChartCapture {
+  const baseOrigin = origins.the_quietus!;
+  const page = canonicalSiteUrl(pageUrl, ['thequietus.com', 'www.thequietus.com'], baseOrigin);
+  const $ = load(html);
+  $('script,style,noscript').remove();
+  assertSiteNotChallenge($);
+
+  const observedAt = new Date().toISOString();
+  const warnings: string[] = [];
+  const byUrl = new Map<string, Album>();
+
+  const cardRows = $('article, .post-card, .review-card, .entry').toArray();
+  const candidates =
+    cardRows.length > 0
+      ? cardRows
+      : $('a[href*="/quietus-reviews/"]')
+          .filter((_, el) => {
+            const p = safePathname($(el).attr('href'), page.origin);
+            return /^\/(?:columns\/)?quietus-reviews\/(?:album-of-the-week\/)?[^/]+\/?$/.test(p) &&
+              !/^\/columns\/quietus-reviews\/album-of-the-week\/?$/.test(p);
+          })
+          .map((_, el) => $(el).closest('article, li, div')[0] ?? el)
+          .toArray();
+
+  if (candidates.length > 60) {
+    warnings.push('本次只收录当前页面的前 60 个条目');
+  }
+
+  for (const el of candidates.slice(0, 60)) {
+    const row = $(el);
+    try {
+      const link = row
+        .find('h2 a[href], h3 a[href], a[href*="/quietus-reviews/"]')
+        .filter((_, node) => !/^\/columns\/quietus-reviews\/album-of-the-week\/?$/.test(safePathname($(node).attr('href'), page.origin)))
+        .first();
+      const targetAnchor = link.length ? link : row.is('a[href]') ? row : row.find('a[href]').first();
+      const href = targetAnchor.attr('href');
+      if (!href) continue;
+
+      const targetUrl = canonicalSiteUrl(href, ['thequietus.com', 'www.thequietus.com'], page.origin);
+      targetUrl.search = '';
+      if (byUrl.has(targetUrl.href)) continue;
+
+      const rawHeadline = clean(row.find('h2, h3').first().text() || targetAnchor.text());
+      if (!rawHeadline || isLikelyNonAlbumArticle('', rawHeadline, targetUrl.href)) continue;
+
+      const parsed = parseQuietusHeadline(rawHeadline);
+      if (!parsed || isLikelyNonAlbumArticle(parsed.artist, rawHeadline, targetUrl.href)) continue;
+
+      const releaseDate = parseReleaseDate(
+        clean(row.find('time').first().attr('datetime') || row.find('time, .date').first().text())
+      );
+      const coverEl = row.find('img').first();
+      const coverUrl = resolveAssetUrl(coverEl.attr('data-src') || coverEl.attr('src'), page.origin);
+      const summaryText = clean(row.find('.excerpt, p').first().text());
+      const editorialSummary = summaryText.length >= 20 ? summaryText.slice(0, 260) : undefined;
+      const snippet = editorialSummary
+        ? sanitizeReviewSnippet({ publication: 'The Quietus', text: summaryText.slice(0, 360), kind: 'critic' }, 'the_quietus')
+        : null;
+      const capturedLinks = extractStreamingLinks($, row);
+
+      const cleaned = cleanCapturedAlbum({
+        id: albumId(parsed.artist, parsed.title),
+        artist: parsed.artist,
+        title: parsed.title,
+        releaseDate,
+        format: /\breissue\b/i.test(rawHeadline) ? 'Reissue' : /\bEP\b/i.test(parsed.title) ? 'EP' : 'LP',
+        ...(coverUrl ? { coverUrl } : {}),
+        genres: [],
+        ...(capturedLinks ? { capturedLinks } : {}),
+        excluded: false,
+        sources: [
+          {
+            source: 'the_quietus',
+            url: targetUrl.href,
+            score: null,
+            scale: 10,
+            votes: null,
+            editorialPick: true,
+            ...(editorialSummary ? { editorialSummary } : {}),
+            ...(snippet ? { reviewSnippets: [snippet] } : {}),
+            observedAt,
+            status: 'ok',
+            collectionMethod: 'browser-capture',
+            sourcePageUrl: page.href
+          }
+        ]
+      });
+      if (cleaned) byUrl.set(targetUrl.href, cleaned);
+    } catch {
+      warnings.push('一个 The Quietus 条目未能可靠识别，已跳过');
+    }
+  }
+
+  if (!byUrl.size) {
+    if (hasTurnstileWidget($)) throw new CaptureError(CHALLENGE_ERROR);
+    throw new CaptureError('未在 The Quietus 页面识别到有效专辑推荐，请确认页面加载完成后重试');
+  }
+
+  return {
+    source: 'the_quietus',
+    pageUrl: page.href,
+    observedAt,
+    albums: [...byUrl.values()],
+    warnings
+  };
+}
+
+export function parseQuietusDetail(html: string, pageUrl: string): ChartCapture {
+  const baseOrigin = origins.the_quietus!;
+  const canonicalUrl = canonicalSiteUrl(pageUrl, ['thequietus.com', 'www.thequietus.com'], baseOrigin);
+  canonicalUrl.search = '';
+  const $ = load(html);
+  $('script,style,noscript').remove();
+  assertSiteNotChallenge($);
+
+  const rawHeadline = clean($('h1').first().text() || $('meta[property="og:title"]').attr('content') || '');
+  const parsed = rawHeadline ? parseQuietusHeadline(rawHeadline) : null;
+  if (!parsed || isLikelyNonAlbumArticle(parsed.artist, rawHeadline, canonicalUrl.href)) {
+    if (hasTurnstileWidget($)) throw new CaptureError(CHALLENGE_ERROR);
+    throw new CaptureError('当前 The Quietus 页面未识别到有效专辑信息，请确认页面加载完成后重试');
+  }
+
+  const releaseDate = parseReleaseDate(
+    clean($('time[datetime]').first().attr('datetime') || $('time, .date').first().text())
+  );
+  const coverUrl = resolveAssetUrl(
+    $('article img, .post-thumbnail img').first().attr('src') || $('meta[property="og:image"]').attr('content'),
+    canonicalUrl.origin
+  );
+  const capturedLinks = extractStreamingLinks($);
+  const { editorialSummary, reviewSnippets } = buildEditorialSnippets(
+    $,
+    'article p, .entry-content p, main p',
+    'The Quietus',
+    'the_quietus'
+  );
+  const observedAt = new Date().toISOString();
+
+  const cleaned = cleanCapturedAlbum({
+    id: albumId(parsed.artist, parsed.title),
+    artist: parsed.artist,
+    title: parsed.title,
+    releaseDate,
+    format: /\breissue\b/i.test(rawHeadline) ? 'Reissue' : /\bEP\b/i.test(parsed.title) ? 'EP' : 'LP',
+    ...(coverUrl ? { coverUrl } : {}),
+    genres: [],
+    ...(capturedLinks ? { capturedLinks } : {}),
+    excluded: false,
+    sources: [
+      {
+        source: 'the_quietus',
+        url: canonicalUrl.href,
+        score: null,
+        scale: 10,
+        votes: null,
+        editorialPick: true,
+        ...(editorialSummary ? { editorialSummary } : {}),
+        ...(reviewSnippets.length ? { reviewSnippets } : {}),
+        observedAt,
+        status: 'ok',
+        collectionMethod: 'browser-capture',
+        sourcePageUrl: canonicalUrl.href,
+        detailCaptured: true
+      }
+    ]
+  });
+
+  if (!cleaned) {
+    throw new CaptureError('当前 The Quietus 页面属于非专辑栏目或综述，已跳过收录');
+  }
+
+  return {
+    source: 'the_quietus',
+    pageUrl: canonicalUrl.href,
+    observedAt,
+    albums: [cleaned],
     warnings: []
   };
 }

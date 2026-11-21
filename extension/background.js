@@ -30,6 +30,9 @@ const sourceOf = (url) => {
     if (host.endsWith('rateyourmusic.com')) return 'rym';
     if (host.endsWith('albumoftheyear.org')) return 'aoty';
     if (host.endsWith('pitchfork.com')) return 'pitchfork';
+    if (host === 'daily.bandcamp.com') return 'bandcamp_daily';
+    if (host.endsWith('stereogum.com')) return 'stereogum';
+    if (host.endsWith('thequietus.com')) return 'the_quietus';
     if (host.endsWith('sputnikmusic.com')) return 'sputnikmusic';
     if (host.endsWith('anydecentmusic.com')) return 'anydecentmusic';
     if (host === 'music.douban.com') return 'douban';
