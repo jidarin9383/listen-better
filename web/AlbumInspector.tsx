@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, EyeOff, FastForward, RotateCcw, Sparkles, X } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Sheet, SheetClose, SheetHeader, SheetPanel, SheetPopup, SheetTitle } from '@/components/ui/sheet';
 import { formatSourceScore } from '../shared/format';
 import type { FeedbackReasonTag } from '../shared/personal';
 import { sanitizeReviewSnippets } from '../shared/review-evidence';
@@ -121,225 +124,235 @@ export function AlbumInspector({
   };
 
   return (
-    <div className="album-inspector-backdrop" onClick={onClose}>
-      <aside
-        className="album-inspector-panel"
-        role="dialog"
-        aria-modal="true"
+    <Sheet open onOpenChange={(open) => { if (!open) onClose(); }}>
+      <SheetPopup
+        side="right"
+        showCloseButton={false}
         aria-label={`${album.artist}《${album.title}》详情`}
-        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-[540px] border-l border-border bg-background shadow-2xl sm:max-w-[540px]"
       >
-        <div className="album-inspector-header">
-          <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
+        <SheetHeader className="flex-row items-center justify-between gap-3 border-b border-border bg-card px-5 py-3.5 sm:px-6">
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="outline"
+              size="icon-sm"
               disabled={index <= 0}
               aria-label="上一张专辑"
               onClick={onPrev}
             >
-              <ChevronLeft size={14} />
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
+              <ChevronLeft className="size-4" />
+            </Button>
+            <Button
+              variant="outline"
+              size="icon-sm"
               disabled={index >= total - 1}
               aria-label="下一张专辑"
               onClick={onNext}
             >
-              <ChevronRight size={14} />
-            </button>
-            <span className="mono-num field-hint" style={{ fontSize: 'var(--text-xs)', marginLeft: '4px' }}>
+              <ChevronRight className="size-4" />
+            </Button>
+            <span className="mono-num ml-1.5 text-xs text-muted-foreground">
               {index + 1} / {total}
             </span>
           </div>
 
-          <button type="button" className="banner-close" aria-label="关闭详情面板" onClick={onClose}>
-            <X size={16} />
-          </button>
-        </div>
+          <SheetClose
+            render={
+              <Button variant="ghost" size="icon-sm" aria-label="关闭详情面板" />
+            }
+          >
+            <X className="size-4" />
+          </SheetClose>
+        </SheetHeader>
 
-        <div className="album-inspector-body">
-          <div className="od-row-top" style={{ '--od-gap': '16px' } as React.CSSProperties}>
-            <div className="sleeve-box" style={{ width: '104px', height: '104px', flexShrink: 0 }}>
-              <img
-                loading="lazy"
-                referrerPolicy="no-referrer"
-                className="cover-img-fill"
-                src={coverSrc}
-                alt={`${album.artist}《${album.title}》封面`}
-              />
-            </div>
-
-            <div className="clean-card-meta" style={{ flex: '1 1 auto' }}>
-              <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
-                {slotType === 'exploration' && <span className="badge badge-split">探索</span>}
-                {album.admittedMonth && <span className="badge badge-pass mono-num">歌单 {album.admittedMonth}</span>}
-                {album.decision?.status === 'disagreement' && !album.excluded && <span className="badge badge-watch">评分分歧</span>}
+        <SheetPanel className="p-5 sm:p-6">
+          <div className="flex flex-col gap-4">
+            <div className="flex items-start gap-4">
+              <div className="sleeve-box" style={{ width: '104px', height: '104px', flexShrink: 0 }}>
+                <img
+                  loading="lazy"
+                  referrerPolicy="no-referrer"
+                  className="cover-img-fill"
+                  src={coverSrc}
+                  alt={`${album.artist}《${album.title}》封面`}
+                />
               </div>
-              <h2 className="serif-title" style={{ fontSize: '1.45rem', lineHeight: 1.2 }}>
-                {album.title}
-              </h2>
-              <div className="clean-card-artist" style={{ whiteSpace: 'normal' }}>
-                <span>{album.artist}</span>
-                {album.releaseDate && <span className="mono-num"> · {album.releaseDate}</span>}
+
+              <div className="clean-card-meta flex-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {slotType === 'exploration' && <span className="badge badge-split">探索</span>}
+                  {album.admittedMonth && <span className="badge badge-pass mono-num">歌单 {album.admittedMonth}</span>}
+                  {album.decision?.status === 'disagreement' && !album.excluded && <span className="badge badge-watch">评分分歧</span>}
+                </div>
+                <SheetTitle className="serif-title text-[1.45rem] font-medium leading-tight text-foreground">
+                  {album.title}
+                </SheetTitle>
+                <div className="clean-card-artist" style={{ whiteSpace: 'normal' }}>
+                  <span>{album.artist}</span>
+                  {album.releaseDate && <span className="mono-num"> · {album.releaseDate}</span>}
+                </div>
+                {album.genres.length > 0 && (
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {album.genres.map((g) => (
+                      <span className="clean-genre-chip" key={g}>
+                        {g}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
-              {album.genres.length > 0 && (
-                <div className="od-cluster" style={{ '--od-gap': '4px', marginTop: '4px' } as React.CSSProperties}>
-                  {album.genres.map((g) => (
-                    <span className="clean-genre-chip" key={g}>
-                      {g}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {album.decision?.status === 'disagreement' && !album.excluded && (
-            <div className="disagreement-callout" role="note">
-              <span className="disagreement-kicker">评分分歧</span>
-              <span>{album.decision.reasons[0] || '各来源评分存在明显高低差异'}</span>
-            </div>
-          )}
-
-          {hasAiShort ? (
-            <div className="od-stack" style={{ '--od-gap': '6px' } as React.CSSProperties}>
-              {reason && (
-                <div className="match-eyebrow">
-                  <Sparkles size={11} style={{ flexShrink: 0, color: 'var(--accent)' }} />
-                  <span>{reason}</span>
-                </div>
-              )}
-              <AlbumAiReviewBlock album={album} aiEnabled={aiEnabled} mode="short" />
-            </div>
-          ) : (
-            quoteText && <p className="clean-ai-quote">{quoteText}</p>
-          )}
-
-          <div className="clean-card-links-row">
-            <SourceReviewLinks album={album} compact />
-            <ListenPlatformBar album={album} compact={false} />
-          </div>
-
-          <div className="od-stack" style={{ '--od-gap': '8px', paddingBlock: '10px', borderTop: '1px solid var(--line-subtle)', borderBottom: '1px solid var(--line-subtle)' } as React.CSSProperties}>
-            <div className="listen-pills" role="group" aria-label="收听反馈">
-              {album.excluded || currentStatus === 'skipped' ? (
-                <button
-                  type="button"
-                  className="listen-pill"
-                  disabled={busyKey === `exclude-${album.id}` || busyKey === `status-${album.id}`}
-                  onClick={() => {
-                    if (album.excluded) onToggleExclude(album);
-                    else onStatus(album, 'unheard', { recommendationSetId, slotType });
-                  }}
-                >
-                  <span className="od-row" style={{ '--od-gap': '4px' } as React.CSSProperties}>
-                    <RotateCcw size={11} />
-                    <span>{album.excluded ? '恢复显示' : '恢复（曾跳过）'}</span>
-                  </span>
-                </button>
-              ) : (
-                FEEDBACK_BUTTONS.map((fb) => {
-                  const active = currentStatus === fb.id;
-                  return (
-                    <button
-                      key={fb.id}
-                      type="button"
-                      className={`listen-pill ${active ? 'is-active' : ''} ${fb.id === 'disliked' ? 'is-negative-pill' : ''}`.trim()}
-                      disabled={busyKey === `status-${album.id}`}
-                      onClick={() => handleFeedbackClick(fb)}
-                    >
-                      {fb.label}
-                    </button>
-                  );
-                })
-              )}
             </div>
 
-            {showReasonPicker && currentStatus === 'disliked' && !album.excluded && (
-              <div className="dislike-reason-bar">
-                <div className="od-cluster" style={{ '--od-gap': '5px', flex: '1 1 auto' } as React.CSSProperties}>
-                  {REASON_TAGS.map((rt) => {
-                    const active = selectedReasons.includes(rt.id);
-                    return (
-                      <button
-                        key={rt.id}
-                        type="button"
-                        className={`reason-chip-btn ${active ? 'is-active' : ''}`}
-                        disabled={busyKey === `status-${album.id}`}
-                        onClick={() => toggleReasonTag(rt.id)}
-                      >
-                        {rt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="album-feedback-actions">
-                  <button
-                    type="button"
-                    className="listen-pill"
-                    onClick={() => {
-                      setShowReasonPicker(false);
-                      onStatus(album, 'skipped', { recommendationSetId, slotType });
-                    }}
-                  >
-                    <FastForward size={11} />
-                    <span>仅跳过</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="listen-pill"
-                    onClick={() => {
-                      setShowReasonPicker(false);
-                      onToggleExclude(album);
-                    }}
-                  >
-                    <EyeOff size={11} />
-                    <span>永久隐藏</span>
-                  </button>
-                </div>
+            {album.decision?.status === 'disagreement' && !album.excluded && (
+              <div className="disagreement-callout" role="note">
+                <span className="disagreement-kicker">评分分歧</span>
+                <span>{album.decision.reasons[0] || '各来源评分存在明显高低差异'}</span>
               </div>
             )}
-          </div>
 
-          <CrossSourceSpec album={album} />
-
-          <AlbumAiReviewBlock
-            album={album}
-            aiEnabled={aiEnabled}
-            mode="full"
-            request={request}
-            onAlbumUpdated={onAlbumUpdated}
-          />
-
-          {snippets.length > 0 && (
-            <details className="scraped-quotes-details">
-              <summary className="scraped-quotes-summary">
-                <span>原网页评论摘录（{snippets.length} 条）</span>
-                <span className="field-hint">展开 / 收起</span>
-              </summary>
-              <div className="scraped-quotes-body">
-                {snippets.slice(0, 8).map((sn, i) => (
-                  <div className="quote-excerpt-item" key={i}>
-                    <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', '--od-gap': '6px' } as React.CSSProperties}>
-                      <span className="badge badge-excluded">
-                        {sn.source.toUpperCase()} · {sn.kind === 'critic' ? sn.publication || '媒体' : sn.author || '听众'}
-                      </span>
-                      {sn.score != null && (
-                        <span className="mono-num field-hint">
-                          评分 {formatSourceScore(sn.score, sn.score > 10 ? 100 : 10)}
-                        </span>
-                      )}
-                    </div>
-                    <p style={{ fontSize: 'var(--text-xs)', color: 'var(--ink-primary)', lineHeight: 1.62 }}>{sn.text}</p>
+            {hasAiShort ? (
+              <div className="flex flex-col gap-1.5">
+                {reason && (
+                  <div className="match-eyebrow">
+                    <Sparkles size={11} style={{ flexShrink: 0, color: 'var(--accent)' }} />
+                    <span>{reason}</span>
                   </div>
-                ))}
+                )}
+                <AlbumAiReviewBlock album={album} aiEnabled={aiEnabled} mode="short" />
               </div>
-            </details>
-          )}
-        </div>
-      </aside>
-    </div>
+            ) : (
+              quoteText && <p className="clean-ai-quote">{quoteText}</p>
+            )}
+
+            <div className="clean-card-links-row">
+              <SourceReviewLinks album={album} compact />
+              <ListenPlatformBar album={album} compact={false} />
+            </div>
+
+            <div className="flex flex-col gap-2 border-y border-border py-2.5">
+              <div className="listen-pills" role="group" aria-label="收听反馈">
+                {album.excluded || currentStatus === 'skipped' ? (
+                  <button
+                    type="button"
+                    className="listen-pill"
+                    disabled={busyKey === `exclude-${album.id}` || busyKey === `status-${album.id}`}
+                    onClick={() => {
+                      if (album.excluded) onToggleExclude(album);
+                      else onStatus(album, 'unheard', { recommendationSetId, slotType });
+                    }}
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      <RotateCcw size={11} />
+                      <span>{album.excluded ? '恢复显示' : '恢复（曾跳过）'}</span>
+                    </span>
+                  </button>
+                ) : (
+                  FEEDBACK_BUTTONS.map((fb) => {
+                    const active = currentStatus === fb.id;
+                    return (
+                      <button
+                        key={fb.id}
+                        type="button"
+                        className={`listen-pill ${active ? 'is-active' : ''} ${fb.id === 'disliked' ? 'is-negative-pill' : ''}`.trim()}
+                        disabled={busyKey === `status-${album.id}`}
+                        onClick={() => handleFeedbackClick(fb)}
+                      >
+                        {fb.label}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              {showReasonPicker && currentStatus === 'disliked' && !album.excluded && (
+                <div className="dislike-reason-bar">
+                  <div className="flex flex-1 flex-wrap gap-1.5">
+                    {REASON_TAGS.map((rt) => {
+                      const active = selectedReasons.includes(rt.id);
+                      return (
+                        <button
+                          key={rt.id}
+                          type="button"
+                          className={`reason-chip-btn ${active ? 'is-active' : ''}`}
+                          disabled={busyKey === `status-${album.id}`}
+                          onClick={() => toggleReasonTag(rt.id)}
+                        >
+                          {rt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="album-feedback-actions">
+                    <button
+                      type="button"
+                      className="listen-pill"
+                      onClick={() => {
+                        setShowReasonPicker(false);
+                        onStatus(album, 'skipped', { recommendationSetId, slotType });
+                      }}
+                    >
+                      <FastForward size={11} />
+                      <span>仅跳过</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="listen-pill"
+                      onClick={() => {
+                        setShowReasonPicker(false);
+                        onToggleExclude(album);
+                      }}
+                    >
+                      <EyeOff size={11} />
+                      <span>永久隐藏</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <CrossSourceSpec album={album} />
+
+            <AlbumAiReviewBlock
+              album={album}
+              aiEnabled={aiEnabled}
+              mode="full"
+              request={request}
+              onAlbumUpdated={onAlbumUpdated}
+            />
+
+            {snippets.length > 0 && (
+              <Collapsible className="scraped-quotes-details overflow-hidden">
+                <CollapsibleTrigger className="scraped-quotes-summary group flex w-full cursor-pointer items-center justify-between text-left">
+                  <span className="inline-flex items-center gap-1.5">
+                    <ChevronRight className="size-3.5 transition-transform duration-200 group-data-panel-open:rotate-90" />
+                    <span>原网页评论摘录（{snippets.length} 条）</span>
+                  </span>
+                  <span className="text-xs font-normal text-muted-foreground">展开 / 收起</span>
+                </CollapsibleTrigger>
+                <CollapsiblePanel>
+                  <div className="scraped-quotes-body">
+                    {snippets.slice(0, 8).map((sn, i) => (
+                      <div className="quote-excerpt-item" key={i}>
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="badge badge-excluded">
+                            {sn.source.toUpperCase()} · {sn.kind === 'critic' ? sn.publication || '媒体' : sn.author || '听众'}
+                          </span>
+                          {sn.score != null && (
+                            <span className="mono-num text-xs text-muted-foreground">
+                              评分 {formatSourceScore(sn.score, sn.score > 10 ? 100 : 10)}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs leading-relaxed text-foreground">{sn.text}</p>
+                      </div>
+                    ))}
+                  </div>
+                </CollapsiblePanel>
+              </Collapsible>
+            )}
+          </div>
+        </SheetPanel>
+      </SheetPopup>
+    </Sheet>
   );
 }

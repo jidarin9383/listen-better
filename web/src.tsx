@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   ArrowDownToLine,
   ArrowRight,
-  Check,
   ChevronLeft,
   ChevronRight,
   Disc3,
@@ -20,6 +19,9 @@ import {
   Sparkles,
   X
 } from 'lucide-react';
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { ToastProvider, toastManager } from '@/components/ui/toast';
 import type { PersonalOverview } from '../shared/personal';
 import type {
   AiSettings,
@@ -137,11 +139,42 @@ function App() {
   const [monthlyDraft, setMonthlyDraft] = useState<MonthlyAiDraft | null>(null);
 
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [mobileMenu, setMobileMenu] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(false);
+
+  const authenticatedRef = useRef(false);
+  authenticatedRef.current = Boolean(session?.authenticated);
+  const errorToastIdRef = useRef<string | null>(null);
+
+  const notify = useCallback((msg: string) => {
+    if (!msg) return;
+    toastManager.add({ title: msg, type: 'success', timeout: 3500 });
+  }, []);
+
+  const reportError = useCallback((msg: string) => {
+    if (!msg) {
+      setError('');
+      if (errorToastIdRef.current) {
+        toastManager.close(errorToastIdRef.current);
+        errorToastIdRef.current = null;
+      }
+      return;
+    }
+    if (!authenticatedRef.current) {
+      setError(msg);
+      return;
+    }
+    if (errorToastIdRef.current) {
+      toastManager.close(errorToastIdRef.current);
+    }
+    errorToastIdRef.current = toastManager.add({
+      title: msg,
+      type: 'error',
+      timeout: 6000
+    });
+  }, []);
 
   const navigate = useCallback((nextPage: NavPage, nextTab?: SettingsTab) => {
     setPage(nextPage);
@@ -182,27 +215,21 @@ function App() {
       setAiSettings(aiRes.settings);
       setMonthlyDraft(draftRes.draft);
     } catch (e) {
-      setError((e as Error).message);
+      reportError((e as Error).message);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [reportError]);
 
   const updateAlbumInState = useCallback((updated: Album) => {
     setAlbums((current) => current.map((a) => (a.id === updated.id ? updated : a)));
   }, []);
 
   useEffect(() => {
-    if (!notice) return;
-    const t = window.setTimeout(() => setNotice(''), 3500);
-    return () => window.clearTimeout(t);
-  }, [notice]);
-
-  useEffect(() => {
     api<{ authenticated: boolean; setupRequired: boolean }>('/session')
       .then(setSession)
-      .catch((e) => setError((e as Error).message));
-  }, []);
+      .catch((e) => reportError((e as Error).message));
+  }, [reportError]);
 
   useEffect(() => {
     if (!session?.authenticated) return;
@@ -236,33 +263,33 @@ function App() {
         if (!activeRun(next)) {
           void load();
           if (next.mode === 'auto_sync' && next.status === 'succeeded') {
-            setNotice(next.message || '当月歌单已同步。');
+            notify(next.message || '当月歌单已同步。');
           }
         }
       } catch (e) {
-        setError((e as Error).message);
+        reportError((e as Error).message);
       }
     }, 2500);
     return () => clearInterval(timer);
-  }, [running?.id, load]);
+  }, [running?.id, load, notify, reportError]);
 
   useEffect(() => {
     if (connection?.loginState !== 'waiting') return;
     const timer = window.setInterval(() => {
       api<ConnectionStatus>('/connection/check', {})
         .then(setConnection)
-        .catch((e) => setError((e as Error).message));
+        .catch((e) => reportError((e as Error).message));
     }, 3000);
     return () => clearInterval(timer);
-  }, [connection?.loginState]);
+  }, [connection?.loginState, reportError]);
 
   const runAction = async (key: string, fn: () => Promise<void>) => {
     setBusy(key);
-    setError('');
+    reportError('');
     try {
       await fn();
     } catch (e) {
-      setError((e as Error).message);
+      reportError((e as Error).message);
     } finally {
       setBusy(null);
     }
@@ -299,7 +326,7 @@ function App() {
         excluded: true
       });
       setAlbums(res.albums);
-      setNotice(`已隐藏 ${res.updatedCount} 张专辑，可在「已隐藏」列表中随时恢复。`);
+      notify(`已隐藏 ${res.updatedCount} 张专辑，可在「已隐藏」列表中随时恢复。`);
       void loadPersonal();
     });
   };
@@ -308,7 +335,7 @@ function App() {
     void runAction('auto_sync', async () => {
       const run = await api<Run>('/runs', { mode: 'auto_sync' });
       setRuns((current) => [run, ...current.filter((r) => r.id !== run.id)]);
-      setNotice('已开始同步当月网易云歌单，请稍候…');
+      notify('已开始同步当月网易云歌单，请稍候…');
       if (!activeRun(run)) await load();
     });
   };
@@ -317,7 +344,7 @@ function App() {
     void runAction('preview-monthly-ai', async () => {
       const res = await api<{ draft: MonthlyAiDraft }>('/playlists/preview-ai', {});
       setMonthlyDraft(res.draft);
-      setNotice('已生成本月 AI 选单把关与连贯简介预览（尚未写入网易云）。');
+      notify('已生成本月 AI 选单把关与连贯简介预览（尚未写入网易云）。');
     });
   };
 
@@ -589,10 +616,10 @@ function App() {
                   onDataUpdated={load}
                   setConnection={setConnection}
                   notify={(msg) => {
-                    setError('');
-                    setNotice(msg);
+                    reportError('');
+                    notify(msg);
                   }}
-                  reportError={setError}
+                  reportError={reportError}
                 />
               )}
             </>
@@ -604,28 +631,6 @@ function App() {
           </footer>
         </main>
       </div>
-
-      {(error || notice) && (
-        <div className="toast-stack" aria-live="polite">
-          {error && (
-            <div className="toast-pill is-error" role="alert">
-              <span style={{ flex: '1 1 auto' }}>{error}</span>
-              <button type="button" className="banner-close" aria-label="关闭错误提示" onClick={() => setError('')}>
-                <X size={15} />
-              </button>
-            </div>
-          )}
-          {notice && (
-            <div className="toast-pill is-success" role="status">
-              <Check size={15} />
-              <span style={{ flex: '1 1 auto' }}>{notice}</span>
-              <button type="button" className="banner-close" aria-label="关闭提示" onClick={() => setNotice('')}>
-                <X size={15} />
-              </button>
-            </div>
-          )}
-        </div>
-      )}
     </div>
   );
 }
@@ -986,44 +991,65 @@ function AlbumsPage({
 
         <div className="albums-toolbar-sub">
           <div className="albums-filter-row">
-            <select
-              className="select-control albums-filter-select"
-              aria-label="按来源筛选"
+            <Select
               value={sourceFilter}
-              onChange={(e) => setSourceFilter(e.target.value)}
+              onValueChange={(value) => {
+                if (value) setSourceFilter(value);
+              }}
             >
-              <option value="all">全部来源</option>
-              {availableSources.map((src) => (
-                <option key={src} value={src}>
-                  来源：{sourceDisplayLabel(src)}
-                </option>
-              ))}
-            </select>
+              <SelectTrigger size="sm" aria-label="按来源筛选" className="w-auto min-w-[124px] bg-card font-medium">
+                <SelectValue>
+                  {sourceFilter === 'all' ? '全部来源' : `来源：${sourceDisplayLabel(sourceFilter)}`}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                <SelectItem value="all">全部来源</SelectItem>
+                {availableSources.map((src) => (
+                  <SelectItem key={src} value={src}>
+                    来源：{sourceDisplayLabel(src)}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
 
-            <select
-              className="select-control albums-filter-select"
-              aria-label="按流派筛选"
+            <Select
               value={genreFilter}
-              onChange={(e) => setGenreFilter(e.target.value)}
+              onValueChange={(value) => {
+                if (value) setGenreFilter(value);
+              }}
             >
-              <option value="all">全部流派</option>
-              {availableGenres.map((genre) => (
-                <option key={genre} value={genre}>
-                  {genre}
-                </option>
-              ))}
-            </select>
+              <SelectTrigger size="sm" aria-label="按流派筛选" className="w-auto min-w-[132px] max-w-[220px] bg-card font-medium">
+                <SelectValue>
+                  {genreFilter === 'all' ? '全部流派' : genreFilter}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                <SelectItem value="all">全部流派</SelectItem>
+                {availableGenres.map((genre) => (
+                  <SelectItem key={genre} value={genre}>
+                    {genre}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
 
-            <select
-              className="select-control albums-filter-select"
-              aria-label="排序方式"
+            <Select
               value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as 'releaseDate' | 'topScore' | 'sourceCount')}
+              onValueChange={(value) => {
+                if (value) setSortBy(value as 'releaseDate' | 'topScore' | 'sourceCount');
+              }}
             >
-              <option value="releaseDate">按发行日期</option>
-              <option value="topScore">按最高评分</option>
-              <option value="sourceCount">按来源数量</option>
-            </select>
+              <SelectTrigger size="sm" aria-label="排序方式" className="w-auto min-w-[124px] bg-card font-medium">
+                <SelectValue>
+                  {sortBy === 'releaseDate' ? '按发行日期' : sortBy === 'topScore' ? '按最高评分' : '按来源数量'}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                <SelectItem value="releaseDate">按发行日期</SelectItem>
+                <SelectItem value="topScore">按最高评分</SelectItem>
+                <SelectItem value="sourceCount">按来源数量</SelectItem>
+              </SelectPopup>
+            </Select>
 
             {hasExtraFilters && (
               <button
@@ -1257,47 +1283,46 @@ function PlaylistsPage({
       </div>
 
       <section className="compact-rules-bar" aria-label="月度歌单规则摘要">
-        <details>
-          <summary
-            className="od-row"
-            style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', cursor: 'pointer', listStyle: 'none' }}
-          >
+        <Collapsible>
+          <CollapsibleTrigger className="group flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 text-left">
             <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
               <span className="badge badge-neutral">{formatEngineBadge(aiSettings)}</span>
               <span className="field-hint mono-num">每月上限 {maxAlbums} 张 · 近 {settings?.lookbackDays ?? 90} 天</span>
               <span className="field-hint">{aiCurated ? 'AI 二次把关已开启' : '纯评分排入'}</span>
             </div>
-            <span className="od-row field-hint" style={{ '--od-gap': '4px', fontSize: 'var(--text-xs)' } as React.CSSProperties}>
-              <ChevronRight size={13} className="ai-disclosure-chevron" />
+            <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+              <ChevronRight size={13} className="transition-transform duration-200 group-data-panel-open:rotate-90" />
               <span>入单规则说明</span>
             </span>
-          </summary>
+          </CollapsibleTrigger>
 
-          <div className="monthly-rules-grid" style={{ marginTop: 'var(--sp-3)', paddingTop: 'var(--sp-3)', borderTop: '1px solid var(--line-subtle)' }}>
-            <div className="monthly-rule-step">
-              <span className="monthly-rule-num">01 · 口碑初筛</span>
-              <p className="monthly-rule-desc">从已开启站点筛选近 {settings?.lookbackDays ?? 90} 天内无评分分歧的入选新专。</p>
+          <CollapsiblePanel>
+            <div className="monthly-rules-grid" style={{ marginTop: 'var(--sp-3)', paddingTop: 'var(--sp-3)', borderTop: '1px solid var(--line-subtle)' }}>
+              <div className="monthly-rule-step">
+                <span className="monthly-rule-num">01 · 口碑初筛</span>
+                <p className="monthly-rule-desc">从已开启站点筛选近 {settings?.lookbackDays ?? 90} 天内无评分分歧的入选新专。</p>
+              </div>
+              <div className="monthly-rule-step">
+                <span className="monthly-rule-num">02 · AI 入单把关</span>
+                <p className="monthly-rule-desc">
+                  {aiCurated
+                    ? `结合品味画像筛选，单月最多精选 ${maxAlbums} 张风格契合作品。`
+                    : `按综合评分排入前 ${maxAlbums} 张。`}
+                </p>
+              </div>
+              <div className="monthly-rule-step">
+                <span className="monthly-rule-num">03 · 完整匹配与去重</span>
+                <p className="monthly-rule-desc">仅写入网易云唯一匹配完整专辑，自动跳过已隐藏与往月收录专辑。</p>
+              </div>
+              <div className="monthly-rule-step">
+                <span className="monthly-rule-num">04 · 连贯简介生成</span>
+                <p className="monthly-rule-desc">
+                  {aiDesc ? 'AI 梳理本月主题脉络撰写连贯短评导语。' : '使用客观评分摘要作为歌单简介。'}
+                </p>
+              </div>
             </div>
-            <div className="monthly-rule-step">
-              <span className="monthly-rule-num">02 · AI 入单把关</span>
-              <p className="monthly-rule-desc">
-                {aiCurated
-                  ? `结合品味画像筛选，单月最多精选 ${maxAlbums} 张风格契合作品。`
-                  : `按综合评分排入前 ${maxAlbums} 张。`}
-              </p>
-            </div>
-            <div className="monthly-rule-step">
-              <span className="monthly-rule-num">03 · 完整匹配与去重</span>
-              <p className="monthly-rule-desc">仅写入网易云唯一匹配完整专辑，自动跳过已隐藏与往月收录专辑。</p>
-            </div>
-            <div className="monthly-rule-step">
-              <span className="monthly-rule-num">04 · 连贯简介生成</span>
-              <p className="monthly-rule-desc">
-                {aiDesc ? 'AI 梳理本月主题脉络撰写连贯短评导语。' : '使用客观评分摘要作为歌单简介。'}
-              </p>
-            </div>
-          </div>
-        </details>
+          </CollapsiblePanel>
+        </Collapsible>
       </section>
 
       {draft && (
@@ -1425,6 +1450,8 @@ function PlaylistsPage({
 
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    <ToastProvider position="bottom-right">
+      <App />
+    </ToastProvider>
   </React.StrictMode>
 );

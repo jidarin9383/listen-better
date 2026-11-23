@@ -1,1 +1,19 @@
-{"compilerOptions":{"target":"ES2023","lib":["ES2023","DOM","DOM.Iterable"],"module":"ESNext","moduleResolution":"Bundler","strict":true,"esModuleInterop":true,"skipLibCheck":true,"resolveJsonModule":true,"jsx":"react-jsx","noUncheckedIndexedAccess":true,"types":["node","vite/client"]},"include":["server","shared","web","tests","vite.config.ts"]}
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "jsx": "react-jsx",
+    "noUncheckedIndexedAccess": true,
+    "types": ["node", "vite/client"],
+    "paths": {
+      "@/*": ["./web/*"]
+    }
+  },
+  "include": ["server", "shared", "web", "tests", "vite.config.ts"]
+}

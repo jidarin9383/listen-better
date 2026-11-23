@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronUp, EyeOff, FastForward, RotateCcw, Sparkles, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, ChevronUp, EyeOff, FastForward, RotateCcw, Sparkles, X } from 'lucide-react';
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { formatSourceScore } from '../shared/format';
 import type { FeedbackReaction, FeedbackReasonTag } from '../shared/personal';
 import { sanitizeReviewSnippets } from '../shared/review-evidence';
@@ -321,29 +322,34 @@ export function AlbumCard({
           />
 
           {snippets.length > 0 && (
-            <details className="scraped-quotes-details">
-              <summary className="scraped-quotes-summary">
-                <span>原网页评论摘录（{snippets.length} 条）</span>
-                <span className="field-hint">展开</span>
-              </summary>
-              <div className="scraped-quotes-body">
-                {snippets.slice(0, 6).map((sn, i) => (
-                  <div className="quote-excerpt-item" key={i}>
-                    <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', '--od-gap': '6px' } as React.CSSProperties}>
-                      <span className="badge badge-excluded">
-                        {sn.source.toUpperCase()} · {sn.kind === 'critic' ? sn.publication || '媒体' : sn.author || '听众'}
-                      </span>
-                      {sn.score != null && (
-                        <span className="mono-num field-hint">
-                          评分 {formatSourceScore(sn.score, sn.score > 10 ? 100 : 10)}
+            <Collapsible className="scraped-quotes-details overflow-hidden">
+              <CollapsibleTrigger className="scraped-quotes-summary group flex w-full cursor-pointer items-center justify-between text-left">
+                <span className="inline-flex items-center gap-1.5">
+                  <ChevronRight className="size-3.5 transition-transform duration-200 group-data-panel-open:rotate-90" />
+                  <span>原网页评论摘录（{snippets.length} 条）</span>
+                </span>
+                <span className="text-xs font-normal text-muted-foreground">展开 / 收起</span>
+              </CollapsibleTrigger>
+              <CollapsiblePanel>
+                <div className="scraped-quotes-body">
+                  {snippets.slice(0, 6).map((sn, i) => (
+                    <div className="quote-excerpt-item" key={i}>
+                      <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', '--od-gap': '6px' } as React.CSSProperties}>
+                        <span className="badge badge-excluded">
+                          {sn.source.toUpperCase()} · {sn.kind === 'critic' ? sn.publication || '媒体' : sn.author || '听众'}
                         </span>
-                      )}
+                        {sn.score != null && (
+                          <span className="mono-num field-hint">
+                            评分 {formatSourceScore(sn.score, sn.score > 10 ? 100 : 10)}
+                          </span>
+                        )}
+                      </div>
+                      <p style={{ fontSize: 'var(--text-xs)', color: 'var(--ink-primary)', lineHeight: 1.62 }}>{sn.text}</p>
                     </div>
-                    <p style={{ fontSize: 'var(--text-xs)', color: 'var(--ink-primary)', lineHeight: 1.62 }}>{sn.text}</p>
-                  </div>
-                ))}
-              </div>
-            </details>
+                  ))}
+                </div>
+              </CollapsiblePanel>
+            </Collapsible>
           )}
         </div>
       )}

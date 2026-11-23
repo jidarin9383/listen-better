@@ -1,5 +1,9 @@
 import { useEffect, useState } from 'react';
 import { ArrowDownToLine, Check, ChevronRight, Headphones, LoaderCircle, Plus, Radio, RotateCcw, Sparkles, Upload, X } from 'lucide-react';
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Switch } from '@/components/ui/switch';
+import { Tabs, TabsList, TabsTab } from '@/components/ui/tabs';
 import type { AvoidanceKind, ImportBatchSummary, ImportSource, PersonalOverview } from '../shared/personal';
 import type { AiSettings, ConnectionStatus, CoreSourceName, Run, RunMode, Settings } from '../shared/types';
 import { AiPanel } from './AiPanel';
@@ -156,6 +160,11 @@ export function SettingsPage({
   const [accountAlias, setAccountAlias] = useState('');
   const [fileName, setFileName] = useState('netease-favorites.txt');
   const [content, setContent] = useState('');
+  const [pasteOpen, setPasteOpen] = useState(false);
+
+  useEffect(() => {
+    if (content) setPasteOpen(true);
+  }, [content]);
 
   async function runLocal(key: string, fn: () => Promise<void>) {
     setLocalBusy(key);
@@ -181,20 +190,21 @@ export function SettingsPage({
         </div>
       </div>
 
-      <div className="settings-subtabs" role="tablist" aria-label="设置分类">
-        {SETTINGS_TABS.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            role="tab"
-            aria-selected={tab === item.id}
-            className={`seg-tab ${tab === item.id ? 'is-active' : ''}`}
-            onClick={() => onTabChange(item.id)}
-          >
-            {item.label}
-          </button>
-        ))}
-      </div>
+      <Tabs
+        value={tab}
+        onValueChange={(next) => {
+          if (next) onTabChange(next as SettingsTab);
+        }}
+        className="mb-6"
+      >
+        <TabsList aria-label="设置分类" className="max-w-full flex-wrap border border-border bg-muted/80">
+          {SETTINGS_TABS.map((item) => (
+            <TabsTab key={item.id} value={item.id} className="px-3.5 text-sm font-medium">
+              {item.label}
+            </TabsTab>
+          ))}
+        </TabsList>
+      </Tabs>
 
       {/* 1. CONNECT & AUTO SYNC */}
       {tab === 'connect' && (
@@ -272,22 +282,18 @@ export function SettingsPage({
 
             {settings && (
               <div style={{ marginBottom: 'var(--sp-4)' }}>
-                <label className="toggle-wrap">
-                  <input
-                    type="checkbox"
-                    className="toggle-input"
-                    checked={settings.autoSyncPlaylist ?? true}
-                    disabled={!!localBusy}
-                    onChange={(e) => {
-                      const next = { ...settings, autoSyncPlaylist: e.target.checked };
-                      void runLocal('auto-sync-toggle', async () => {
-                        await onSaveSettings(next);
-                        notify(e.target.checked ? '已开启自动同步歌单。' : '已暂停自动同步歌单。');
-                      });
-                    }}
-                  />
-                  <span>有新入选专辑时，自动同步写入当月网易云歌单</span>
-                </label>
+                <ToggleSwitchRow
+                  checked={settings.autoSyncPlaylist ?? true}
+                  disabled={!!localBusy}
+                  onCheckedChange={(checked) => {
+                    const next = { ...settings, autoSyncPlaylist: checked };
+                    void runLocal('auto-sync-toggle', async () => {
+                      await onSaveSettings(next);
+                      notify(checked ? '已开启自动同步歌单。' : '已暂停自动同步歌单。');
+                    });
+                  }}
+                  label="有新入选专辑时，自动同步写入当月网易云歌单"
+                />
               </div>
             )}
 
@@ -316,130 +322,127 @@ export function SettingsPage({
               </div>
             )}
 
-            <details
+            <Collapsible
+              defaultOpen={!connection?.configured}
               style={{ borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)' }}
-              open={!connection?.configured}
             >
-              <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 'var(--text-sm)' }}>
-                歌单命名与开发者凭据
-                <span className="field-hint" style={{ fontWeight: 400, marginLeft: '8px' }}>
-                  {connection?.configured ? '已配置' : '首次连接网易云需填写'}
+              <CollapsibleTrigger className="group flex w-full cursor-pointer items-center justify-between text-left text-sm font-semibold text-foreground">
+                <span className="inline-flex items-center gap-1.5">
+                  <ChevronRight className="size-3.5 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
+                  <span>歌单命名与开发者凭据</span>
+                  <span className="field-hint ml-1.5 font-normal">
+                    {connection?.configured ? '已配置' : '首次连接网易云需填写'}
+                  </span>
                 </span>
-              </summary>
+              </CollapsibleTrigger>
 
-              <div className="od-stack" style={{ '--od-gap': '16px', marginTop: 'var(--sp-4)' } as React.CSSProperties}>
-                {settings && (
+              <CollapsiblePanel>
+                <div className="od-stack" style={{ '--od-gap': '16px', marginTop: 'var(--sp-4)' } as React.CSSProperties}>
+                  {settings && (
+                    <form
+                      className="od-stack"
+                      style={{ '--od-gap': '12px' } as React.CSSProperties}
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void runLocal('save-pattern', async () => {
+                          await onSaveSettings({
+                            ...settings,
+                            playlist: {
+                              ...settings.playlist,
+                              namePattern: playlistPattern,
+                              maxAlbumsPerMonth: playlistMax,
+                              aiCurated: playlistAiCurated,
+                              aiDescription: playlistAiDesc
+                            }
+                          });
+                          notify('月度歌单命名与 AI 规则已更新。');
+                        });
+                      }}
+                    >
+                      <div className="od-row" style={{ '--od-gap': '10px', flexWrap: 'wrap', alignItems: 'flex-end' } as React.CSSProperties}>
+                        <label className="form-field" style={{ flex: '1 1 240px' }}>
+                          <span className="field-label">月度歌单名称模板（需包含 YYYY-MM）</span>
+                          <input
+                            required
+                            className="input-control"
+                            value={playlistPattern}
+                            onChange={(e) => setPlaylistPattern(e.target.value)}
+                          />
+                        </label>
+                        <label className="form-field" style={{ width: '130px' }}>
+                          <span className="field-label">单月入单上限（张）</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={50}
+                            required
+                            className="input-control mono-num"
+                            value={playlistMax}
+                            onChange={(e) => setPlaylistMax(Number(e.target.value))}
+                          />
+                        </label>
+                        <button type="submit" className="btn btn-secondary btn-sm" disabled={localBusy === 'save-pattern'}>
+                          保存歌单设置
+                        </button>
+                      </div>
+                      <div className="od-cluster" style={{ '--od-gap': '16px' } as React.CSSProperties}>
+                        <ToggleSwitchRow
+                          checked={playlistAiCurated}
+                          onCheckedChange={setPlaylistAiCurated}
+                          label="由 AI 对达标新专做月度入单把关（避免强塞风格碰撞专辑）"
+                        />
+                        <ToggleSwitchRow
+                          checked={playlistAiDesc}
+                          onCheckedChange={setPlaylistAiDesc}
+                          label="由 AI 撰写连贯的月度歌单导语（替代流水账罗列）"
+                        />
+                      </div>
+                    </form>
+                  )}
+
                   <form
-                    className="od-stack"
-                    style={{ '--od-gap': '12px' } as React.CSSProperties}
+                    style={{ borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)' }}
                     onSubmit={(e) => {
                       e.preventDefault();
-                      void runLocal('save-pattern', async () => {
-                        await onSaveSettings({
-                          ...settings,
-                          playlist: {
-                            ...settings.playlist,
-                            namePattern: playlistPattern,
-                            maxAlbumsPerMonth: playlistMax,
-                            aiCurated: playlistAiCurated,
-                            aiDescription: playlistAiDesc
-                          }
-                        });
-                        notify('月度歌单命名与 AI 规则已更新。');
+                      void runLocal('configure-ncm', async () => {
+                        setConnection(await request<ConnectionStatus>('/connection/configure', { appId, privateKey }));
+                        setPrivateKey('');
+                        setAppId('');
+                        notify('开发者凭据已保存。');
                       });
                     }}
                   >
-                    <div className="od-row" style={{ '--od-gap': '10px', flexWrap: 'wrap', alignItems: 'flex-end' } as React.CSSProperties}>
-                      <label className="form-field" style={{ flex: '1 1 240px' }}>
-                        <span className="field-label">月度歌单名称模板（需包含 YYYY-MM）</span>
+                    <div className="od-grid" style={{ '--od-cols': 2, '--od-gap': '16px', marginBottom: 'var(--sp-4)' } as React.CSSProperties}>
+                      <label className="form-field">
+                        <span className="field-label">App ID</span>
                         <input
-                          required
-                          className="input-control"
-                          value={playlistPattern}
-                          onChange={(e) => setPlaylistPattern(e.target.value)}
-                        />
-                      </label>
-                      <label className="form-field" style={{ width: '130px' }}>
-                        <span className="field-label">单月入单上限（张）</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={50}
                           required
                           className="input-control mono-num"
-                          value={playlistMax}
-                          onChange={(e) => setPlaylistMax(Number(e.target.value))}
+                          value={appId}
+                          onChange={(e) => setAppId(e.target.value)}
+                          autoComplete="off"
                         />
                       </label>
-                      <button type="submit" className="btn btn-secondary btn-sm" disabled={localBusy === 'save-pattern'}>
-                        保存歌单设置
-                      </button>
-                    </div>
-                    <div className="od-cluster" style={{ '--od-gap': '16px' } as React.CSSProperties}>
-                      <label className="toggle-wrap">
-                        <input
-                          type="checkbox"
-                          className="toggle-input"
-                          checked={playlistAiCurated}
-                          onChange={(e) => setPlaylistAiCurated(e.target.checked)}
+                      <label className="form-field">
+                        <span className="field-label">私钥</span>
+                        <textarea
+                          required
+                          className="textarea-control mono-num"
+                          value={privateKey}
+                          onChange={(e) => setPrivateKey(e.target.value)}
+                          placeholder="粘贴开发者私钥"
+                          rows={3}
+                          autoComplete="off"
                         />
-                        <span>由 AI 对达标新专做月度入单把关（避免强塞风格碰撞专辑）</span>
-                      </label>
-                      <label className="toggle-wrap">
-                        <input
-                          type="checkbox"
-                          className="toggle-input"
-                          checked={playlistAiDesc}
-                          onChange={(e) => setPlaylistAiDesc(e.target.checked)}
-                        />
-                        <span>由 AI 撰写连贯的月度歌单导语（替代流水账罗列）</span>
                       </label>
                     </div>
+                    <button type="submit" className="btn btn-secondary btn-sm" disabled={localBusy === 'configure-ncm'}>
+                      保存凭据
+                    </button>
                   </form>
-                )}
-
-                <form
-                  style={{ borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)' }}
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void runLocal('configure-ncm', async () => {
-                      setConnection(await request<ConnectionStatus>('/connection/configure', { appId, privateKey }));
-                      setPrivateKey('');
-                      setAppId('');
-                      notify('开发者凭据已保存。');
-                    });
-                  }}
-                >
-                  <div className="od-grid" style={{ '--od-cols': 2, '--od-gap': '16px', marginBottom: 'var(--sp-4)' } as React.CSSProperties}>
-                    <label className="form-field">
-                      <span className="field-label">App ID</span>
-                      <input
-                        required
-                        className="input-control mono-num"
-                        value={appId}
-                        onChange={(e) => setAppId(e.target.value)}
-                        autoComplete="off"
-                      />
-                    </label>
-                    <label className="form-field">
-                      <span className="field-label">私钥</span>
-                      <textarea
-                        required
-                        className="textarea-control mono-num"
-                        value={privateKey}
-                        onChange={(e) => setPrivateKey(e.target.value)}
-                        placeholder="粘贴开发者私钥"
-                        rows={3}
-                        autoComplete="off"
-                      />
-                    </label>
-                  </div>
-                  <button type="submit" className="btn btn-secondary btn-sm" disabled={localBusy === 'configure-ncm'}>
-                    保存凭据
-                  </button>
-                </form>
-              </div>
-            </details>
+                </div>
+              </CollapsiblePanel>
+            </Collapsible>
           </section>
 
           <ExtensionPanel request={request} onChanged={onDataUpdated} notify={notify} reportError={reportError} />
@@ -567,29 +570,32 @@ export function SettingsPage({
                 </div>
               </div>
 
-              <details style={{ marginTop: 'var(--sp-3)' }}>
-                <summary style={{ cursor: 'pointer', fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                  查看算法权重详情
-                </summary>
-                <div className="od-stack" style={{ '--od-gap': '10px', marginTop: 'var(--sp-3)' } as React.CSSProperties}>
-                  <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
-                    <span className="clean-genre-chip mono-num">艺人权重 {profile.learning.weights.wArtist.toFixed(2)}</span>
-                    <span className="clean-genre-chip mono-num">流派权重 {profile.learning.weights.wGenre.toFixed(2)}</span>
-                    <span className="clean-genre-chip mono-num">听感权重 {profile.learning.weights.wDescriptor.toFixed(2)}</span>
-                    <span className="clean-genre-chip mono-num">避雷惩罚 {profile.learning.weights.wNegativePenalty.toFixed(2)}</span>
-                  </div>
-                  {Object.keys(profile.learning.weights.sourceTrust).length > 0 && (
+              <Collapsible style={{ marginTop: 'var(--sp-3)' }}>
+                <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-secondary-foreground hover:text-foreground">
+                  <ChevronRight className="size-3.5 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
+                  <span>查看算法权重详情</span>
+                </CollapsibleTrigger>
+                <CollapsiblePanel>
+                  <div className="od-stack" style={{ '--od-gap': '10px', marginTop: 'var(--sp-3)' } as React.CSSProperties}>
                     <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
-                      <span className="field-hint" style={{ fontSize: 'var(--text-xs)' }}>站点契合度校准：</span>
-                      {Object.entries(profile.learning.weights.sourceTrust).map(([src, trust]) => (
-                        <span className="clean-genre-chip mono-num" key={src}>
-                          {getWebSourceName(src)}: ×{trust.toFixed(2)}
-                        </span>
-                      ))}
+                      <span className="clean-genre-chip mono-num">艺人权重 {profile.learning.weights.wArtist.toFixed(2)}</span>
+                      <span className="clean-genre-chip mono-num">流派权重 {profile.learning.weights.wGenre.toFixed(2)}</span>
+                      <span className="clean-genre-chip mono-num">听感权重 {profile.learning.weights.wDescriptor.toFixed(2)}</span>
+                      <span className="clean-genre-chip mono-num">避雷惩罚 {profile.learning.weights.wNegativePenalty.toFixed(2)}</span>
                     </div>
-                  )}
-                </div>
-              </details>
+                    {Object.keys(profile.learning.weights.sourceTrust).length > 0 && (
+                      <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
+                        <span className="field-hint" style={{ fontSize: 'var(--text-xs)' }}>站点契合度校准：</span>
+                        {Object.entries(profile.learning.weights.sourceTrust).map(([src, trust]) => (
+                          <span className="clean-genre-chip mono-num" key={src}>
+                            {getWebSourceName(src)}: ×{trust.toFixed(2)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </CollapsiblePanel>
+              </Collapsible>
 
               {(profile.topDescriptors?.length ?? 0) > 0 && (
                 <div className="od-stack" style={{ '--od-gap': '6px', marginTop: 'var(--sp-4)' } as React.CSSProperties}>
@@ -722,27 +728,32 @@ export function SettingsPage({
               }}
             >
               <div className="od-grid" style={{ '--od-cols': 2, '--od-gap': '16px' } as React.CSSProperties}>
-                <label className="form-field">
+                <div className="form-field">
                   <span className="field-label">来源格式</span>
-                  <select
-                    className="select-control"
+                  <Select
                     value={importSource}
-                    onChange={(e) => {
-                      const s = e.target.value as ImportSource;
+                    onValueChange={(value) => {
+                      if (!value) return;
+                      const s = value as ImportSource;
                       setImportSource(s);
                       if (!content.trim() || /-import$|-favorites\.txt$/.test(fileName)) {
                         setFileName(`${s}-import`);
                       }
                     }}
                   >
-                    {importSourceOptions.map((o) => (
-                      <option key={o.id} value={o.id}>
-                        {o.label}
-                      </option>
-                    ))}
-                  </select>
+                    <SelectTrigger aria-label="来源格式" className="bg-card">
+                      <SelectValue>{activeImportMeta.label}</SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      {importSourceOptions.map((o) => (
+                        <SelectItem key={o.id} value={o.id}>
+                          {o.label}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
                   <small className="field-hint">{activeImportMeta.hint}</small>
-                </label>
+                </div>
 
                 <div className="dropzone-box">
                   <strong>选择本地导出文件</strong>
@@ -772,30 +783,33 @@ export function SettingsPage({
                 </div>
               </div>
 
-              <details open={Boolean(content)}>
-                <summary style={{ cursor: 'pointer', fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                  或直接粘贴导出文本 / 歌单列表
-                </summary>
-                <div className="od-stack" style={{ '--od-gap': '12px', marginTop: 'var(--sp-3)' } as React.CSSProperties}>
-                  <textarea
-                    rows={4}
-                    className="textarea-control mono-num"
-                    style={{ fontSize: 'var(--text-xs)' }}
-                    placeholder={activeImportMeta.placeholder}
-                    value={content}
-                    onChange={(e) => setContent(e.target.value)}
-                  />
-                  <label className="form-field" style={{ maxWidth: '280px' }}>
-                    <span className="field-label">账号别名（多账号去重时填写，可留空）</span>
-                    <input
-                      className="input-control"
-                      placeholder="default"
-                      value={accountAlias}
-                      onChange={(e) => setAccountAlias(e.target.value)}
+              <Collapsible open={pasteOpen} onOpenChange={setPasteOpen}>
+                <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-secondary-foreground hover:text-foreground">
+                  <ChevronRight className="size-3.5 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
+                  <span>或直接粘贴导出文本 / 歌单列表</span>
+                </CollapsibleTrigger>
+                <CollapsiblePanel>
+                  <div className="od-stack" style={{ '--od-gap': '12px', marginTop: 'var(--sp-3)' } as React.CSSProperties}>
+                    <textarea
+                      rows={4}
+                      className="textarea-control mono-num"
+                      style={{ fontSize: 'var(--text-xs)' }}
+                      placeholder={activeImportMeta.placeholder}
+                      value={content}
+                      onChange={(e) => setContent(e.target.value)}
                     />
-                  </label>
-                </div>
-              </details>
+                    <label className="form-field" style={{ maxWidth: '280px' }}>
+                      <span className="field-label">账号别名（多账号去重时填写，可留空）</span>
+                      <input
+                        className="input-control"
+                        placeholder="default"
+                        value={accountAlias}
+                        onChange={(e) => setAccountAlias(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                </CollapsiblePanel>
+              </Collapsible>
 
               <div className="od-row" style={{ justifyContent: 'flex-end' }}>
                 <button type="submit" className="btn btn-primary btn-sm" disabled={!!localBusy || !content.trim()}>
@@ -806,25 +820,28 @@ export function SettingsPage({
             </form>
 
             {(personal?.batches.length ?? 0) > 0 && (
-              <details style={{ borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)', marginTop: 'var(--sp-4)' }}>
-                <summary style={{ cursor: 'pointer', fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                  已导入批次（{personal!.batches.length} 批）
-                </summary>
-                <div className="od-stack" style={{ '--od-gap': '8px', marginTop: 'var(--sp-3)' } as React.CSSProperties}>
-                  {personal!.batches.map((b) => (
-                    <div
-                      key={b.id}
-                      className="od-row"
-                      style={{ justifyContent: 'space-between', flexWrap: 'wrap', padding: '8px 12px', background: 'var(--bg-canvas)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--line-subtle)', fontSize: 'var(--text-xs)' }}
-                    >
-                      <span className="mono-num">
-                        {b.fileName} · {fmtTime(b.createdAt)}
-                      </span>
-                      <span className="field-hint">新增 {b.acceptedCount} 条</span>
-                    </div>
-                  ))}
-                </div>
-              </details>
+              <Collapsible style={{ borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)', marginTop: 'var(--sp-4)' }}>
+                <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-secondary-foreground hover:text-foreground">
+                  <ChevronRight className="size-3.5 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
+                  <span>已导入批次（{personal!.batches.length} 批）</span>
+                </CollapsibleTrigger>
+                <CollapsiblePanel>
+                  <div className="od-stack" style={{ '--od-gap': '8px', marginTop: 'var(--sp-3)' } as React.CSSProperties}>
+                    {personal!.batches.map((b) => (
+                      <div
+                        key={b.id}
+                        className="od-row"
+                        style={{ justifyContent: 'space-between', flexWrap: 'wrap', padding: '8px 12px', background: 'var(--bg-canvas)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--line-subtle)', fontSize: 'var(--text-xs)' }}
+                      >
+                        <span className="mono-num">
+                          {b.fileName} · {fmtTime(b.createdAt)}
+                        </span>
+                        <span className="field-hint">新增 {b.acceptedCount} 条</span>
+                      </div>
+                    ))}
+                  </div>
+                </CollapsiblePanel>
+              </Collapsible>
             )}
           </section>
         </div>
@@ -849,15 +866,11 @@ export function SettingsPage({
             </div>
 
             <div style={{ marginBottom: 'var(--sp-5)' }}>
-              <label className="toggle-wrap">
-                <input
-                  type="checkbox"
-                  className="toggle-input"
-                  checked={rulesDraft.allowSingleSourceAcclaim ?? true}
-                  onChange={(e) => setRulesDraft({ ...rulesDraft, allowSingleSourceAcclaim: e.target.checked })}
-                />
-                <span>单站高口碑直接入选（Pitchfork BNM / ≥ 8.3，RYM ≥ 3.7，AOTY ≥ 82）</span>
-              </label>
+              <ToggleSwitchRow
+                checked={rulesDraft.allowSingleSourceAcclaim ?? true}
+                onCheckedChange={(checked) => setRulesDraft({ ...rulesDraft, allowSingleSourceAcclaim: checked })}
+                label="单站高口碑直接入选（Pitchfork BNM / ≥ 8.3，RYM ≥ 3.7，AOTY ≥ 82）"
+              />
             </div>
 
             <div className="rule-source-grid">
@@ -872,20 +885,16 @@ export function SettingsPage({
                   <div className="rule-source-box" key={source}>
                     <div className="od-row" style={{ justifyContent: 'space-between' }}>
                       <strong>{sourceNames[source]}</strong>
-                      <label className="toggle-wrap">
-                        <input
-                          type="checkbox"
-                          className="toggle-input"
-                          checked={rulesDraft.sources[source]}
-                          onChange={(e) =>
-                            setRulesDraft({
-                              ...rulesDraft,
-                              sources: { ...rulesDraft.sources, [source]: e.target.checked }
-                            })
-                          }
-                        />
-                        <span>启用</span>
-                      </label>
+                      <ToggleSwitchRow
+                        checked={rulesDraft.sources[source]}
+                        onCheckedChange={(checked) =>
+                          setRulesDraft({
+                            ...rulesDraft,
+                            sources: { ...rulesDraft.sources, [source]: checked }
+                          })
+                        }
+                        label="启用"
+                      />
                     </div>
 
                     <label className="form-field">
@@ -915,15 +924,12 @@ export function SettingsPage({
                         />
                       </label>
                     ) : (
-                      <label className="toggle-wrap" style={{ paddingBlock: '6px' }}>
-                        <input
-                          type="checkbox"
-                          className="toggle-input"
-                          checked={rulesDraft.thresholds.pitchfork.allowBnm}
-                          onChange={(e) => updateThreshold('allowBnm', e.target.checked)}
-                        />
-                        <span>直接入选 Best New Music</span>
-                      </label>
+                      <ToggleSwitchRow
+                        checked={rulesDraft.thresholds.pitchfork.allowBnm}
+                        onCheckedChange={(checked) => updateThreshold('allowBnm', checked)}
+                        label="直接入选 Best New Music"
+                        className="py-1.5"
+                      />
                     )}
 
                     <label className="form-field">
@@ -983,27 +989,20 @@ export function SettingsPage({
                         <div className="rule-source-box" key={sourceId}>
                           <div className="od-row" style={{ justifyContent: 'space-between', gap: '8px' }}>
                             <strong>{getWebSourceName(sourceId)}</strong>
-                            <label className="toggle-wrap">
-                              <input
-                                type="checkbox"
-                                className="toggle-input"
-                                checked={cur.enabled}
-                                onChange={(e) => updateExtra({ enabled: e.target.checked })}
-                              />
-                              <span>启用</span>
-                            </label>
+                            <ToggleSwitchRow
+                              checked={cur.enabled}
+                              onCheckedChange={(checked) => updateExtra({ enabled: checked })}
+                              label="启用"
+                            />
                           </div>
 
                           {isEditorial ? (
-                            <label className="toggle-wrap" style={{ marginTop: '8px' }}>
-                              <input
-                                type="checkbox"
-                                className="toggle-input"
-                                checked={Boolean(cur.countTowardSelection)}
-                                onChange={(e) => updateExtra({ countTowardSelection: e.target.checked })}
-                              />
-                              <span style={{ fontSize: 'var(--text-xs)' }}>计入跨站入选票数</span>
-                            </label>
+                            <ToggleSwitchRow
+                              checked={Boolean(cur.countTowardSelection)}
+                              onCheckedChange={(checked) => updateExtra({ countTowardSelection: checked })}
+                              label="计入跨站入选票数"
+                              className="mt-2 text-xs"
+                            />
                           ) : (
                             <>
                               <label className="form-field">
@@ -1055,60 +1054,59 @@ export function SettingsPage({
               </label>
             </div>
 
-            <details style={{ borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)', marginBottom: 'var(--sp-4)' }}>
-              <summary style={{ cursor: 'pointer', fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                更多细项参数
-              </summary>
-              <div className="od-stack" style={{ '--od-gap': '14px', marginTop: 'var(--sp-4)' } as React.CSSProperties}>
-                <label className="toggle-wrap">
-                  <input
-                    type="checkbox"
-                    className="toggle-input"
+            <Collapsible style={{ borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)', marginBottom: 'var(--sp-4)' }}>
+              <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-secondary-foreground hover:text-foreground">
+                <ChevronRight className="size-3.5 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
+                <span>更多细项参数</span>
+              </CollapsibleTrigger>
+              <CollapsiblePanel>
+                <div className="od-stack" style={{ '--od-gap': '14px', marginTop: 'var(--sp-4)' } as React.CSSProperties}>
+                  <ToggleSwitchRow
                     checked={rulesDraft.allowApproximateVotes ?? true}
-                    onChange={(e) => setRulesDraft({ ...rulesDraft, allowApproximateVotes: e.target.checked })}
+                    onCheckedChange={(checked) => setRulesDraft({ ...rulesDraft, allowApproximateVotes: checked })}
+                    label="计入估算票数（如 RYM 榜单中的 6k 票）"
                   />
-                  <span>计入估算票数（如 RYM 榜单中的 6k 票）</span>
-                </label>
-                <div className="od-grid" style={{ '--od-cols': 3, '--od-gap': '16px' } as React.CSSProperties}>
-                  <label className="form-field">
-                    <span className="field-label">跨站共识最少达标数</span>
-                    <input
-                      type="number"
-                      className="input-control mono-num"
-                      min={1}
-                      max={3}
-                      required
-                      value={rulesDraft.minSources}
-                      onChange={(e) => setRulesDraft({ ...rulesDraft, minSources: Number(e.target.value) })}
-                    />
-                  </label>
-                  <label className="form-field">
-                    <span className="field-label">发行沉淀天数</span>
-                    <input
-                      type="number"
-                      className="input-control mono-num"
-                      min={0}
-                      max={365}
-                      required
-                      value={rulesDraft.minimumAgeDays}
-                      onChange={(e) => setRulesDraft({ ...rulesDraft, minimumAgeDays: Number(e.target.value) })}
-                    />
-                  </label>
-                  <label className="form-field">
-                    <span className="field-label">抓取限流间隔（毫秒）</span>
-                    <input
-                      type="number"
-                      className="input-control mono-num"
-                      min={6000}
-                      step={100}
-                      required
-                      value={rulesDraft.requestDelayMs}
-                      onChange={(e) => setRulesDraft({ ...rulesDraft, requestDelayMs: Number(e.target.value) })}
-                    />
-                  </label>
+                  <div className="od-grid" style={{ '--od-cols': 3, '--od-gap': '16px' } as React.CSSProperties}>
+                    <label className="form-field">
+                      <span className="field-label">跨站共识最少达标数</span>
+                      <input
+                        type="number"
+                        className="input-control mono-num"
+                        min={1}
+                        max={3}
+                        required
+                        value={rulesDraft.minSources}
+                        onChange={(e) => setRulesDraft({ ...rulesDraft, minSources: Number(e.target.value) })}
+                      />
+                    </label>
+                    <label className="form-field">
+                      <span className="field-label">发行沉淀天数</span>
+                      <input
+                        type="number"
+                        className="input-control mono-num"
+                        min={0}
+                        max={365}
+                        required
+                        value={rulesDraft.minimumAgeDays}
+                        onChange={(e) => setRulesDraft({ ...rulesDraft, minimumAgeDays: Number(e.target.value) })}
+                      />
+                    </label>
+                    <label className="form-field">
+                      <span className="field-label">抓取限流间隔（毫秒）</span>
+                      <input
+                        type="number"
+                        className="input-control mono-num"
+                        min={6000}
+                        step={100}
+                        required
+                        value={rulesDraft.requestDelayMs}
+                        onChange={(e) => setRulesDraft({ ...rulesDraft, requestDelayMs: Number(e.target.value) })}
+                      />
+                    </label>
+                  </div>
                 </div>
-              </div>
-            </details>
+              </CollapsiblePanel>
+            </Collapsible>
 
             <div className="od-row" style={{ justifyContent: 'flex-end' }}>
               <button type="submit" className="btn btn-primary" disabled={localBusy === 'save-rules'}>
@@ -1125,78 +1123,106 @@ export function SettingsPage({
         <div className="od-stack" style={{ '--od-gap': '16px' } as React.CSSProperties}>
           <AiPanel request={request} onSaved={onAiSaved} />
 
-          <details className="manual-records-disclosure">
-            <summary className="manual-records-summary">
+          <Collapsible className="manual-records-disclosure overflow-hidden">
+            <CollapsibleTrigger className="manual-records-summary group flex w-full cursor-pointer items-center justify-between text-left">
               <span className="manual-records-title">
-                <ChevronRight size={15} className="ai-disclosure-chevron" aria-hidden="true" />
+                <ChevronRight size={15} className="transition-transform duration-200 group-data-panel-open:rotate-90" aria-hidden="true" />
                 <span>手动来源入口与后台记录</span>
               </span>
               <span className="manual-records-meta">
                 AOTY · RYM · P4K · {runs.length ? `${runs.length} 条任务记录` : '暂无任务记录'}
               </span>
-            </summary>
+            </CollapsibleTrigger>
 
-            <div className="manual-records-body">
-              <CapturePanel request={request} onCaptured={onDataUpdated} />
+            <CollapsiblePanel>
+              <div className="manual-records-body">
+                <CapturePanel request={request} onCaptured={onDataUpdated} />
 
-              <div style={{ borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)' }}>
-                <div className="od-row" style={{ justifyContent: 'space-between', marginBottom: 'var(--sp-3)', flexWrap: 'wrap' }}>
-                  <strong style={{ fontSize: 'var(--text-sm)' }}>最近自动同步与任务记录</strong>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    disabled={localBusy === 'trigger-auto'}
-                    onClick={() =>
-                      void runLocal('trigger-auto', async () => {
-                        await request('/automation/run', {});
-                        notify('已触发后台流水线更新，稍后可查看结果。');
-                      })
-                    }
-                  >
-                    <Sparkles size={12} />
-                    <span>立即检查并更新全部结果</span>
-                  </button>
-                </div>
-
-                {runs.length > 0 ? (
-                  <div className="od-stack" style={{ '--od-gap': '8px' } as React.CSSProperties}>
-                    {runs.slice(0, 8).map((r) => (
-                      <details
-                        key={r.id}
-                        style={{
-                          background: 'var(--bg-surface)',
-                          border: '1px solid var(--line-subtle)',
-                          borderRadius: 'var(--radius-sm)',
-                          padding: '10px 14px'
-                        }}
-                      >
-                        <summary className="od-row" style={{ justifyContent: 'space-between', cursor: 'pointer', fontSize: 'var(--text-xs)' }}>
-                          <span>
-                            <strong>{runModeNames[r.mode]}</strong> · {runStateNames[r.status] ?? r.status}
-                            {r.message ? ` — ${r.message}` : ''}
-                          </span>
-                          <span className="mono-num field-hint">{fmtTime(r.startedAt)}</span>
-                        </summary>
-                        <div className="log-console" style={{ marginTop: '8px', maxHeight: '180px' }}>
-                          {r.logs.map((log, i) => (
-                            <div className="log-line" key={i}>
-                              <span className="log-ts">{new Date(log.at).toLocaleTimeString('zh-CN')}</span>
-                              <span>{log.message}</span>
-                            </div>
-                          ))}
-                        </div>
-                      </details>
-                    ))}
+                <div style={{ borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)' }}>
+                  <div className="od-row" style={{ justifyContent: 'space-between', marginBottom: 'var(--sp-3)', flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 'var(--text-sm)' }}>最近自动同步与任务记录</strong>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={localBusy === 'trigger-auto'}
+                      onClick={() =>
+                        void runLocal('trigger-auto', async () => {
+                          await request('/automation/run', {});
+                          notify('已触发后台流水线更新，稍后可查看结果。');
+                        })
+                      }
+                    >
+                      <Sparkles size={12} />
+                      <span>立即检查并更新全部结果</span>
+                    </button>
                   </div>
-                ) : (
-                  <p className="field-hint">暂无后台同步记录。</p>
-                )}
+
+                  {runs.length > 0 ? (
+                    <div className="od-stack" style={{ '--od-gap': '8px' } as React.CSSProperties}>
+                      {runs.slice(0, 8).map((r) => (
+                        <Collapsible
+                          key={r.id}
+                          style={{
+                            background: 'var(--bg-surface)',
+                            border: '1px solid var(--line-subtle)',
+                            borderRadius: 'var(--radius-sm)',
+                            padding: '10px 14px'
+                          }}
+                        >
+                          <CollapsibleTrigger className="group flex w-full cursor-pointer items-center justify-between gap-2 text-left text-xs">
+                            <span className="inline-flex items-center gap-1.5">
+                              <ChevronRight className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
+                              <span>
+                                <strong>{runModeNames[r.mode]}</strong> · {runStateNames[r.status] ?? r.status}
+                                {r.message ? ` — ${r.message}` : ''}
+                              </span>
+                            </span>
+                            <span className="mono-num field-hint shrink-0">{fmtTime(r.startedAt)}</span>
+                          </CollapsibleTrigger>
+                          <CollapsiblePanel>
+                            <div className="log-console" style={{ marginTop: '8px', maxHeight: '180px' }}>
+                              {r.logs.map((log, i) => (
+                                <div className="log-line" key={i}>
+                                  <span className="log-ts">{new Date(log.at).toLocaleTimeString('zh-CN')}</span>
+                                  <span>{log.message}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </CollapsiblePanel>
+                        </Collapsible>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="field-hint">暂无后台同步记录。</p>
+                  )}
+                </div>
               </div>
-            </div>
-          </details>
+            </CollapsiblePanel>
+          </Collapsible>
         </div>
       )}
     </>
+  );
+}
+
+function ToggleSwitchRow({
+  checked,
+  disabled,
+  onCheckedChange,
+  label,
+  className
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  onCheckedChange: (checked: boolean) => void;
+  label: string;
+  className?: string;
+}) {
+  return (
+    <label className={`toggle-wrap select-none ${disabled ? 'cursor-not-allowed opacity-65' : ''} ${className ?? ''}`.trim()}>
+      <Switch checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} />
+      <span>{label}</span>
+    </label>
   );
 }
 

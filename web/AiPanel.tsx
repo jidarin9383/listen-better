@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, ChevronRight, LoaderCircle } from 'lucide-react';
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Switch } from '@/components/ui/switch';
 import { isSameAiEndpoint } from '../shared/ai-endpoint';
 import type { AiConnectionCheck, AiProviderKind, AiSettings } from '../shared/types';
 
@@ -354,14 +356,12 @@ export function AiPanel({ request, onSaved }: Props) {
           </span>
         </div>
 
-        <label className="toggle-wrap ai-master-toggle" htmlFor="ai-enabled-toggle">
+        <label className="toggle-wrap ai-master-toggle select-none">
           <span>{settings.enabled ? '已启用' : '已关闭'}</span>
-          <input
-            id="ai-enabled-toggle"
-            type="checkbox"
-            className="toggle-input"
+          <Switch
+            aria-label="启用 AI 分析"
             checked={settings.enabled}
-            onChange={(e) => setSettings({ ...settings, enabled: e.target.checked })}
+            onCheckedChange={(checked) => setSettings({ ...settings, enabled: checked })}
           />
         </label>
       </div>
@@ -513,35 +513,34 @@ export function AiPanel({ request, onSaved }: Props) {
         </div>
 
         {/* Automation Preference Row */}
-        <label className="ai-auto-row" htmlFor="ai-auto-review-toggle">
+        <label className="ai-auto-row select-none">
           <span className="ai-auto-copy">
             <span className="ai-auto-title">新专辑入选后自动生成乐评</span>
             <span className="ai-auto-desc">仅在扩展补抓到原页乐评或描述词后自动提炼，绝不凭空编造</span>
           </span>
-          <input
-            id="ai-auto-review-toggle"
-            type="checkbox"
-            className="toggle-input"
+          <Switch
+            aria-label="新专辑入选后自动生成乐评"
             checked={settings.autoReviewSelected}
-            onChange={(e) => setSettings({ ...settings, autoReviewSelected: e.target.checked })}
+            onCheckedChange={(checked) => setSettings({ ...settings, autoReviewSelected: checked })}
           />
         </label>
 
         {/* Collapsible Advanced Parameters */}
-        <details
-          className="ai-advanced-disclosure"
+        <Collapsible
+          className="ai-advanced-disclosure overflow-hidden"
           open={advancedOpen}
-          onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
+          onOpenChange={setAdvancedOpen}
         >
-          <summary className="ai-advanced-summary">
+          <CollapsibleTrigger className="ai-advanced-summary group flex w-full cursor-pointer items-center justify-between text-left">
             <span className="ai-advanced-summary-left">
-              <ChevronRight size={14} className="ai-disclosure-chevron" aria-hidden="true" />
+              <ChevronRight size={14} className="text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" aria-hidden="true" />
               <span>高级参数（接口地址与超时）</span>
             </span>
             <span className="ai-advanced-hint">{formatHostSummary(settings.baseUrl, settings.timeoutMs)}</span>
-          </summary>
+          </CollapsibleTrigger>
 
-          <div className="ai-advanced-body">
+          <CollapsiblePanel>
+            <div className="ai-advanced-body">
             <label className="form-field" htmlFor="ai-baseurl-input">
               <span className="field-label">接口地址 (Base URL)</span>
               <input
@@ -606,8 +605,9 @@ export function AiPanel({ request, onSaved }: Props) {
                 />
               </div>
             )}
-          </div>
-        </details>
+            </div>
+          </CollapsiblePanel>
+        </Collapsible>
 
         {/* Inline Connection Test Feedback */}
         {checkResult && (

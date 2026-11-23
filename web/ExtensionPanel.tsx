@@ -1,5 +1,7 @@
 import { Fragment, useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, Check, Copy, KeyRound, LoaderCircle, Puzzle, Unplug } from 'lucide-react';
+import { AlertTriangle, Check, ChevronRight, Copy, KeyRound, LoaderCircle, Puzzle, Unplug } from 'lucide-react';
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Switch } from '@/components/ui/switch';
 import type { ExtensionState } from '../shared/types';
 import { PatrolPanel } from './PatrolPanel';
 import { getWebSourceLabel } from './sourceMeta';
@@ -153,23 +155,26 @@ export function ExtensionPanel({ request, onChanged, notify, reportError }: Prop
       ))}
 
       {state?.paired && state.reports.length > 0 && (
-        <details style={{ marginBottom: 'var(--sp-4)' }}>
-          <summary style={{ cursor: 'pointer', fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--ink-secondary)' }}>
-            各站点最近采集状态（{state.reports.length} 项）
-          </summary>
-          <div className="rule-source-box" style={{ marginTop: '8px' }}>
-            {state.reports.map((r) => (
-              <Fragment key={r.source}>
-                <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', paddingBlock: '4px' }}>
-                  <span style={{ fontSize: 'var(--text-xs)', fontWeight: 600 }}>{getWebSourceLabel(r.source)}</span>
-                  <span style={{ fontSize: 'var(--text-xs)', color: 'var(--ink-secondary)' }}>
-                    {stateLabel[r.state]} · <span className="mono-num">{time(r.at)}</span>
-                  </span>
-                </div>
-              </Fragment>
-            ))}
-          </div>
-        </details>
+        <Collapsible style={{ marginBottom: 'var(--sp-4)' }}>
+          <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-secondary-foreground hover:text-foreground">
+            <ChevronRight className="size-3.5 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
+            <span>各站点最近采集状态（{state.reports.length} 项）</span>
+          </CollapsibleTrigger>
+          <CollapsiblePanel>
+            <div className="rule-source-box" style={{ marginTop: '8px' }}>
+              {state.reports.map((r) => (
+                <Fragment key={r.source}>
+                  <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', paddingBlock: '4px' }}>
+                    <span style={{ fontSize: 'var(--text-xs)', fontWeight: 600 }}>{getWebSourceLabel(r.source)}</span>
+                    <span style={{ fontSize: 'var(--text-xs)', color: 'var(--ink-secondary)' }}>
+                      {stateLabel[r.state]} · <span className="mono-num">{time(r.at)}</span>
+                    </span>
+                  </div>
+                </Fragment>
+              ))}
+            </div>
+          </CollapsiblePanel>
+        </Collapsible>
       )}
 
       {token && (
@@ -221,12 +226,10 @@ export function ExtensionPanel({ request, onChanged, notify, reportError }: Prop
           }}
         >
           <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', '--od-gap': '12px' } as React.CSSProperties}>
-            <label className="toggle-wrap">
-              <input
-                type="checkbox"
-                className="toggle-input"
+            <label className="toggle-wrap select-none">
+              <Switch
                 checked={draft.enabled}
-                onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
+                onCheckedChange={(checked) => setDraft({ ...draft, enabled: checked })}
               />
               <span>每日定时巡检榜单（Chrome 开启时后台运行）</span>
             </label>
@@ -250,12 +253,10 @@ export function ExtensionPanel({ request, onChanged, notify, reportError }: Prop
 
           <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', '--od-gap': '12px' } as React.CSSProperties}>
             <div className="od-cluster" style={{ '--od-gap': '10px' } as React.CSSProperties}>
-              <label className="toggle-wrap">
-                <input
-                  type="checkbox"
-                  className="toggle-input"
+              <label className="toggle-wrap select-none">
+                <Switch
                   checked={draft.detailBackfill}
-                  onChange={(e) => setDraft({ ...draft, detailBackfill: e.target.checked })}
+                  onCheckedChange={(checked) => setDraft({ ...draft, detailBackfill: checked })}
                 />
                 <span>自动补抓详情页乐评、完整评分与封面</span>
               </label>

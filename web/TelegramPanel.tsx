@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Bell, Check, ChevronRight, Copy, KeyRound, LoaderCircle, Send } from 'lucide-react';
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Switch } from '@/components/ui/switch';
 import type { TelegramSettings, TelegramStatus } from '../shared/types';
 
 interface Props {
@@ -27,11 +29,19 @@ export function TelegramPanel({ request, notify, reportError }: Props) {
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState('');
   const [localError, setLocalError] = useState('');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const didInitAdvancedRef = useRef(false);
 
   const load = useCallback(async () => {
     const res = await request<{ settings: TelegramSettings; status: TelegramStatus }>('/telegram');
     setSettings(res.settings);
     setStatus(res.status);
+    if (!didInitAdvancedRef.current) {
+      didInitAdvancedRef.current = true;
+      if (Boolean(res.settings.proxyUrl) || res.settings.apiBaseUrl !== 'https://api.telegram.org') {
+        setAdvancedOpen(true);
+      }
+    }
   }, [request]);
 
   useEffect(() => {
@@ -92,7 +102,6 @@ export function TelegramPanel({ request, notify, reportError }: Props) {
   };
 
   const isConfigured = settings.enabled || Boolean(settings.hasBotToken) || Boolean(settings.chatId);
-  const hasNetworkCustom = Boolean(settings.proxyUrl) || settings.apiBaseUrl !== 'https://api.telegram.org';
 
   return (
     <section className="rules-section" aria-labelledby="telegram-heading">
@@ -120,12 +129,10 @@ export function TelegramPanel({ request, notify, reportError }: Props) {
           </span>
         </div>
 
-        <label className="toggle-wrap">
-          <input
-            type="checkbox"
-            className="toggle-input"
+        <label className="toggle-wrap select-none">
+          <Switch
             checked={settings.enabled}
-            onChange={(e) => setSettings({ ...settings, enabled: e.target.checked })}
+            onCheckedChange={(checked) => setSettings({ ...settings, enabled: checked })}
           />
           <span>{settings.enabled ? '已启用' : '已关闭'}</span>
         </label>
@@ -270,15 +277,13 @@ export function TelegramPanel({ request, notify, reportError }: Props) {
 
         {isConfigured && (
           <div className="od-stack" style={{ '--od-gap': '12px', borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)' } as React.CSSProperties}>
-            <label className="toggle-wrap">
-              <input
-                type="checkbox"
-                className="toggle-input"
+            <label className="toggle-wrap select-none">
+              <Switch
                 checked={settings.scheduledPush.enabled}
-                onChange={(e) =>
+                onCheckedChange={(checked) =>
                   setSettings({
                     ...settings,
-                    scheduledPush: { ...settings.scheduledPush, enabled: e.target.checked }
+                    scheduledPush: { ...settings.scheduledPush, enabled: checked }
                   })
                 }
               />
@@ -358,114 +363,114 @@ export function TelegramPanel({ request, notify, reportError }: Props) {
           </div>
         )}
 
-        <details className="ai-advanced-disclosure" open={hasNetworkCustom}>
-          <summary className="ai-advanced-summary">
+        <Collapsible
+          className="ai-advanced-disclosure overflow-hidden"
+          open={advancedOpen}
+          onOpenChange={setAdvancedOpen}
+        >
+          <CollapsibleTrigger className="ai-advanced-summary group flex w-full cursor-pointer items-center justify-between text-left">
             <span className="ai-advanced-summary-left">
-              <ChevronRight size={14} className="ai-disclosure-chevron" aria-hidden="true" />
+              <ChevronRight size={14} className="text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" aria-hidden="true" />
               <span>高级推送与网络代理</span>
             </span>
             <span className="ai-advanced-hint">{settings.proxyUrl || '默认配置'}</span>
-          </summary>
+          </CollapsibleTrigger>
 
-          <div className="ai-advanced-body">
-            <label className="toggle-wrap">
-              <input
-                type="checkbox"
-                className="toggle-input"
-                checked={settings.scheduledPush.waitForAiReview}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    scheduledPush: { ...settings.scheduledPush, waitForAiReview: e.target.checked }
-                  })
-                }
-              />
-              <span>等待 AI 乐评生成后再推送（超时 24 小时兜底）</span>
-            </label>
-
-            <div className="od-row" style={{ flexWrap: 'wrap', justifyContent: 'space-between', '--od-gap': '12px' } as React.CSSProperties}>
-              <label className="toggle-wrap">
-                <input
-                  type="checkbox"
-                  className="toggle-input"
-                  checked={settings.instantPush.enabled}
-                  onChange={(e) =>
+          <CollapsiblePanel>
+            <div className="ai-advanced-body">
+              <label className="toggle-wrap select-none">
+                <Switch
+                  checked={settings.scheduledPush.waitForAiReview}
+                  onCheckedChange={(checked) =>
                     setSettings({
                       ...settings,
-                      instantPush: { ...settings.instantPush, enabled: e.target.checked }
+                      scheduledPush: { ...settings.scheduledPush, waitForAiReview: checked }
                     })
                   }
                 />
-                <span>高契合新专即时推送</span>
+                <span>等待 AI 乐评生成后再推送（超时 24 小时兜底）</span>
               </label>
 
-              {settings.instantPush.enabled && (
-                <div className="od-row" style={{ '--od-gap': '6px', fontSize: 'var(--text-xs)' } as React.CSSProperties}>
-                  <span className="field-hint">免打扰：</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={23}
-                    className="input-control mono-num"
-                    style={{ width: '64px', padding: '4px 8px' }}
-                    value={settings.instantPush.quietStartHour}
-                    onChange={(e) =>
+              <div className="od-row" style={{ flexWrap: 'wrap', justifyContent: 'space-between', '--od-gap': '12px' } as React.CSSProperties}>
+                <label className="toggle-wrap select-none">
+                  <Switch
+                    checked={settings.instantPush.enabled}
+                    onCheckedChange={(checked) =>
                       setSettings({
                         ...settings,
-                        instantPush: { ...settings.instantPush, quietStartHour: Number(e.target.value) }
+                        instantPush: { ...settings.instantPush, enabled: checked }
                       })
                     }
                   />
-                  <span>–</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={23}
-                    className="input-control mono-num"
-                    style={{ width: '64px', padding: '4px 8px' }}
-                    value={settings.instantPush.quietEndHour}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        instantPush: { ...settings.instantPush, quietEndHour: Number(e.target.value) }
-                      })
-                    }
-                  />
-                  <span>点</span>
-                </div>
-              )}
+                  <span>高契合新专即时推送</span>
+                </label>
+
+                {settings.instantPush.enabled && (
+                  <div className="od-row" style={{ '--od-gap': '6px', fontSize: 'var(--text-xs)' } as React.CSSProperties}>
+                    <span className="field-hint">免打扰：</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={23}
+                      className="input-control mono-num"
+                      style={{ width: '64px', padding: '4px 8px' }}
+                      value={settings.instantPush.quietStartHour}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          instantPush: { ...settings.instantPush, quietStartHour: Number(e.target.value) }
+                        })
+                      }
+                    />
+                    <span>–</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={23}
+                      className="input-control mono-num"
+                      style={{ width: '64px', padding: '4px 8px' }}
+                      value={settings.instantPush.quietEndHour}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          instantPush: { ...settings.instantPush, quietEndHour: Number(e.target.value) }
+                        })
+                      }
+                    />
+                    <span>点</span>
+                  </div>
+                )}
+              </div>
+
+              <label className="toggle-wrap select-none">
+                <Switch
+                  checked={settings.challengeAlerts}
+                  onCheckedChange={(checked) => setSettings({ ...settings, challengeAlerts: checked })}
+                />
+                <span>站点需人机验证时推送提醒</span>
+              </label>
+
+              <label className="form-field">
+                <span className="field-label">HTTP(S) 代理地址</span>
+                <input
+                  className="input-control mono-num"
+                  placeholder="如 http://127.0.0.1:7890"
+                  value={settings.proxyUrl}
+                  onChange={(e) => setSettings({ ...settings, proxyUrl: e.target.value })}
+                />
+              </label>
+              <label className="form-field">
+                <span className="field-label">Bot API 根地址（默认官方）</span>
+                <input
+                  className="input-control mono-num"
+                  placeholder="https://api.telegram.org"
+                  value={settings.apiBaseUrl}
+                  onChange={(e) => setSettings({ ...settings, apiBaseUrl: e.target.value })}
+                />
+              </label>
             </div>
-
-            <label className="toggle-wrap">
-              <input
-                type="checkbox"
-                className="toggle-input"
-                checked={settings.challengeAlerts}
-                onChange={(e) => setSettings({ ...settings, challengeAlerts: e.target.checked })}
-              />
-              <span>站点需人机验证时推送提醒</span>
-            </label>
-
-            <label className="form-field">
-              <span className="field-label">HTTP(S) 代理地址</span>
-              <input
-                className="input-control mono-num"
-                placeholder="如 http://127.0.0.1:7890"
-                value={settings.proxyUrl}
-                onChange={(e) => setSettings({ ...settings, proxyUrl: e.target.value })}
-              />
-            </label>
-            <label className="form-field">
-              <span className="field-label">Bot API 根地址（默认官方）</span>
-              <input
-                className="input-control mono-num"
-                placeholder="https://api.telegram.org"
-                value={settings.apiBaseUrl}
-                onChange={(e) => setSettings({ ...settings, apiBaseUrl: e.target.value })}
-              />
-            </label>
-          </div>
-        </details>
+          </CollapsiblePanel>
+        </Collapsible>
 
         <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
           <span className="field-hint" style={{ fontSize: 'var(--text-xs)' }}>

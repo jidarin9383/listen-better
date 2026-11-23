@@ -1,7 +1,27 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ChevronRight, ExternalLink, FlaskConical, LoaderCircle, Plus, Radio, Rss, Trash2 } from 'lucide-react';
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Switch } from '@/components/ui/switch';
 import type { Album, PatrolSelectorConfig, PatrolTarget } from '../shared/types';
 import { getWebSourceLabel } from './sourceMeta';
+
+const TRANSPORT_LABELS: Record<'extension' | 'rss', string> = {
+  extension: 'Chrome 扩展巡检',
+  rss: 'RSS / Atom 订阅'
+};
+
+const CADENCE_LABELS: Record<'daily' | 'weekly', string> = {
+  daily: '每日',
+  weekly: '每周'
+};
+
+const PARSER_MODE_LABELS: Record<PatrolTarget['parserMode'], string> = {
+  selector: 'CSS 选择器 + JSON-LD',
+  builtin: '内置站点适配器',
+  ai_extract: 'AI 结构化提取',
+  rss: 'RSS / Atom 解析'
+};
 
 const resolvePreviewUrl = (raw: string): string => raw.replaceAll('{year}', String(new Date().getFullYear()));
 
@@ -314,57 +334,73 @@ export function PatrolPanel({ request, onTargetsUpdated, notify, reportError }: 
             </label>
           </div>
 
-          <details>
-            <summary style={{ cursor: 'pointer', fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--ink-secondary)' }}>
-              <span className="od-row" style={{ display: 'inline-flex', '--od-gap': '4px' } as React.CSSProperties}>
-                <ChevronRight size={13} />
-                <span>高级解析选项（可选 · 默认自动识别网页 / Schema.org / RSS）</span>
-              </span>
-            </summary>
+          <Collapsible>
+            <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-secondary-foreground hover:text-foreground">
+              <ChevronRight size={13} className="text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
+              <span>高级解析选项（可选 · 默认自动识别网页 / Schema.org / RSS）</span>
+            </CollapsibleTrigger>
 
-            <div className="od-stack" style={{ '--od-gap': '10px', marginTop: 'var(--sp-3)' } as React.CSSProperties}>
-              <div className="od-grid" style={{ '--od-cols': 3, '--od-gap': '10px' } as React.CSSProperties}>
-                <label className="form-field">
-                  <span className="field-label">采集方式</span>
-                  <select
-                    className="select-control"
-                    value={transport}
-                    onChange={(e) => {
-                      const v = e.target.value as 'rss' | 'extension';
-                      setTransportOverridden(true);
-                      setTransport(v);
-                      setParserMode(v === 'rss' ? 'rss' : 'selector');
-                    }}
-                  >
-                    <option value="extension">Chrome 扩展巡检</option>
-                    <option value="rss">RSS / Atom 订阅</option>
-                  </select>
-                </label>
-                <label className="form-field">
-                  <span className="field-label">巡检频率</span>
-                  <select
-                    className="select-control"
-                    value={cadence}
-                    onChange={(e) => setCadence(e.target.value as 'daily' | 'weekly')}
-                  >
-                    <option value="daily">每日</option>
-                    <option value="weekly">每周</option>
-                  </select>
-                </label>
-                <label className="form-field">
-                  <span className="field-label">解析模式</span>
-                  <select
-                    className="select-control"
-                    value={parserMode}
-                    onChange={(e) => setParserMode(e.target.value as PatrolTarget['parserMode'])}
-                  >
-                    <option value="selector">CSS 选择器 + JSON-LD</option>
-                    <option value="builtin">内置站点适配器</option>
-                    <option value="ai_extract">AI 结构化提取</option>
-                    <option value="rss">RSS / Atom 解析</option>
-                  </select>
-                </label>
-              </div>
+            <CollapsiblePanel>
+              <div className="od-stack" style={{ '--od-gap': '10px', marginTop: 'var(--sp-3)' } as React.CSSProperties}>
+                <div className="od-grid" style={{ '--od-cols': 3, '--od-gap': '10px' } as React.CSSProperties}>
+                  <div className="form-field">
+                    <span className="field-label">采集方式</span>
+                    <Select
+                      value={transport}
+                      onValueChange={(value) => {
+                        if (!value) return;
+                        const v = value as 'rss' | 'extension';
+                        setTransportOverridden(true);
+                        setTransport(v);
+                        setParserMode(v === 'rss' ? 'rss' : 'selector');
+                      }}
+                    >
+                      <SelectTrigger aria-label="采集方式" className="bg-card">
+                        <SelectValue>{TRANSPORT_LABELS[transport]}</SelectValue>
+                      </SelectTrigger>
+                      <SelectPopup>
+                        <SelectItem value="extension">Chrome 扩展巡检</SelectItem>
+                        <SelectItem value="rss">RSS / Atom 订阅</SelectItem>
+                      </SelectPopup>
+                    </Select>
+                  </div>
+                  <div className="form-field">
+                    <span className="field-label">巡检频率</span>
+                    <Select
+                      value={cadence}
+                      onValueChange={(value) => {
+                        if (value) setCadence(value as 'daily' | 'weekly');
+                      }}
+                    >
+                      <SelectTrigger aria-label="巡检频率" className="bg-card">
+                        <SelectValue>{CADENCE_LABELS[cadence]}</SelectValue>
+                      </SelectTrigger>
+                      <SelectPopup>
+                        <SelectItem value="daily">每日</SelectItem>
+                        <SelectItem value="weekly">每周</SelectItem>
+                      </SelectPopup>
+                    </Select>
+                  </div>
+                  <div className="form-field">
+                    <span className="field-label">解析模式</span>
+                    <Select
+                      value={parserMode}
+                      onValueChange={(value) => {
+                        if (value) setParserMode(value as PatrolTarget['parserMode']);
+                      }}
+                    >
+                      <SelectTrigger aria-label="解析模式" className="bg-card">
+                        <SelectValue>{PARSER_MODE_LABELS[parserMode]}</SelectValue>
+                      </SelectTrigger>
+                      <SelectPopup>
+                        <SelectItem value="selector">CSS 选择器 + JSON-LD</SelectItem>
+                        <SelectItem value="builtin">内置站点适配器</SelectItem>
+                        <SelectItem value="ai_extract">AI 结构化提取</SelectItem>
+                        <SelectItem value="rss">RSS / Atom 解析</SelectItem>
+                      </SelectPopup>
+                    </Select>
+                  </div>
+                </div>
 
               {transport === 'extension' && parserMode === 'selector' && (
                 <div className="od-grid" style={{ '--od-cols': 2, '--od-gap': '10px' } as React.CSSProperties}>
@@ -431,8 +467,9 @@ export function PatrolPanel({ request, onTargetsUpdated, notify, reportError }: 
                   <span>试抓预览</span>
                 </button>
               </div>
-            </div>
-          </details>
+              </div>
+            </CollapsiblePanel>
+          </Collapsible>
 
           <div className="od-row" style={{ justifyContent: 'flex-end', gap: '8px' }}>
             <button type="submit" className="btn btn-primary btn-sm" disabled={!!busy}>
@@ -506,13 +543,11 @@ export function PatrolPanel({ request, onTargetsUpdated, notify, reportError }: 
                       <Trash2 size={13} />
                     </button>
                   )}
-                  <input
-                    type="checkbox"
-                    className="toggle-input"
+                  <Switch
                     checked={t.enabled}
                     disabled={!!busy}
                     aria-label={`启用 ${t.label}`}
-                    onChange={() => void toggleTarget(t)}
+                    onCheckedChange={() => void toggleTarget(t)}
                   />
                 </div>
               </div>
@@ -555,13 +590,11 @@ export function PatrolPanel({ request, onTargetsUpdated, notify, reportError }: 
                   >
                     <ExternalLink size={12} />
                   </a>
-                  <input
-                    type="checkbox"
-                    className="toggle-input"
+                  <Switch
                     checked={enabled}
                     disabled={!!busy}
                     aria-label={`启用 ${p.label}`}
-                    onChange={() => void togglePresetOrTarget(p, existing)}
+                    onCheckedChange={() => void togglePresetOrTarget(p, existing)}
                   />
                 </div>
               </div>
