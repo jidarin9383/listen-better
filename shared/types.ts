@@ -112,14 +112,33 @@ export interface Playlist { month: string; id: string; originalId: number; name:
 export type RunMode = 'refresh' | 'preview' | 'library_preview' | 'sync' | 'auto_sync';
 export type RunState = 'queued' | 'running' | 'waiting_verification' | 'partial' | 'succeeded' | 'failed' | 'cancelled';
 export interface RunLog { at: string; level: 'info' | 'warning' | 'error'; message: string }
-export interface SyncSelection { recommendationSetId?: string; albumIds: string[] }
-export interface SyncPreview { descriptionMaxChars?: number; description?: string; month: string; playlistName: string; albums: Album[]; trackCount: number; existingPlaylist: Playlist | null; warnings: string[]; selection?: SyncSelection }
+export interface SyncSelection {
+  recommendationSetId?: string;
+  albumIds: string[];
+  description?: string;
+  replacePlaylist?: boolean;
+}
+export interface SyncPreview {
+  descriptionMaxChars?: number;
+  description?: string;
+  month: string;
+  playlistName: string;
+  albums: Album[];
+  trackCount: number;
+  existingPlaylist: Playlist | null;
+  warnings: string[];
+  selection?: SyncSelection;
+  replacePlaylist?: boolean;
+  removeTrackIds?: string[];
+}
 export interface MonthlyAiDraftItem {
   albumId: string;
   artist: string;
   title: string;
   decision: 'admit' | 'hold' | 'retained';
   reason: string;
+  fitScore?: number;
+  matchedOnNetease?: boolean;
 }
 export interface MonthlyAiDraft {
   month: string;
@@ -131,6 +150,9 @@ export interface MonthlyAiDraft {
   admitted: MonthlyAiDraftItem[];
   held: MonthlyAiDraftItem[];
   generatedAt: string;
+  maxAlbums?: number;
+  overLimitCount?: number;
+  manualOverrides?: boolean;
 }
 export interface Run { id: string; mode: RunMode; status: RunState; stage: string; message: string; startedAt: string; finishedAt?: string; logs: RunLog[]; preview?: SyncPreview }
 export interface ConnectionStatus { configured: boolean; loggedIn: boolean; message: string; checking?: boolean; qrCodeUrl?: string; loginState?: 'idle' | 'waiting' | 'authorized' | 'expired' | 'error' }

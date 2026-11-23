@@ -131,6 +131,7 @@ export interface RecommendationBreakdown {
   artistAffinity: number;
   genreOverlap: number;
   descriptorAffinity?: number;
+  qualityScore?: number;
   referenceBoost: number;
   explorationBonus: number;
   negativePenalty?: number;
@@ -141,6 +142,20 @@ export interface RecommendationBreakdown {
   matchedGenres: string[];
   matchedDescriptors?: string[];
   penalizedFeatures?: string[];
+}
+
+export interface AlbumFitSummary {
+  score: number;
+  tier: 'high' | 'medium' | 'low';
+  artistAffinity: number;
+  genreOverlap: number;
+  descriptorAffinity: number;
+  qualityScore: number;
+  negativePenalty: number;
+  matchedArtists: string[];
+  matchedGenres: string[];
+  matchedDescriptors: string[];
+  penalizedFeatures: string[];
 }
 
 export interface RecommendationItem {
@@ -189,6 +204,7 @@ export interface PersonalOverview {
   corroborationQueue: CorroborationItem[];
   persona?: TastePersona | null;
   aiEnabled?: boolean;
+  fitScores?: Record<string, AlbumFitSummary>;
 }
 
 export interface CorroborationRunResult {

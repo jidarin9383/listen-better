@@ -148,6 +148,12 @@ export class AutomationCoordinator {
     }
 
     if (this.stopped) return;
+    const appEnv = (process.env.LISTEN_BETTER_ENV ?? '').trim().toLowerCase();
+    const isStagingBlocked =
+      (appEnv === 'staging' || appEnv === 'test') &&
+      process.env.LISTEN_BETTER_STAGING_ALLOW_EXTERNAL_WRITES !== 'true';
+    if (isStagingBlocked) return;
+
     const settings = store.settings();
     if (settings.autoSyncPlaylist !== false && store.getValue('netease-configured') === 'true') {
       try {

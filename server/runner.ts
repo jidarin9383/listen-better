@@ -1,16 +1,21 @@
 import { randomUUID, createHash } from 'node:crypto';
 import type { Album, MatchedAlbum, Playlist, Run, RunMode, Settings, SourceStatus, SyncPreview, SyncSelection } from '../shared/types.js';
+import type { AlbumFitSummary } from '../shared/personal.js';
 import { getAiSettings, type LlmClient } from './ai/client.js';
 import {
   curateMonthlyPlaylistAlbums,
   generateAiPlaylistDescription,
+  rankAlbumsForMonthlyCap,
   saveLatestMonthlyDraft,
   type MonthlyCurationResult
 } from './ai/playlist.js';
+import { computeAllAlbumFitScores } from './personal/profile.js';
 import { decide, isObservationFresh, isSourceEnabled, todayInTimezone } from './policy.js';
 import { planSync } from './planner.js';
+import type { Store } from './store.js';
 
 export interface RunnerStore {
+  database?: Store['database'];
   settings(): Settings;
   albums(): Album[];
   saveAlbums(albums: Album[]): void;
@@ -265,19 +270,25 @@ export class Runner {
         if (run.mode === 'preview' || run.mode === 'library_preview' || run.mode === 'auto_sync') {
           let effectiveSelection = selection;
           let aiCuration: MonthlyCurationResult | null = null;
-          if (
-            run.mode === 'auto_sync' &&
-            !selection &&
-            settings.playlist.aiCurated !== false &&
-            this.aiClient &&
-            getAiSettings(this.store as never).enabled
-          ) {
+          let fitScores: Record<string, AlbumFitSummary> | undefined;
+          if (this.store.database) {
+            try {
+              fitScores = computeAllAlbumFitScores(this.store as unknown as Store);
+            } catch {
+              fitScores = undefined;
+            }
+          }
+
+          if (run.mode === 'auto_sync' && !selection) {
             const existingPlaylists = this.store.playlists();
             const currentMonthStr = today(settings).slice(0, 7);
             const currentMonthPlaylist = existingPlaylists.find((p) => p.month === currentMonthStr);
             const currentIds = new Set(currentMonthPlaylist?.albumIds ?? []);
             const otherIds = new Set(existingPlaylists.filter((p) => p.month !== currentMonthStr).flatMap((p) => p.albumIds));
             const retainedCount = albums.filter((a) => currentIds.has(a.id) || a.admittedMonth === currentMonthStr).length;
+            const maxMonthly = settings.playlist.maxAlbumsPerMonth ?? 12;
+            const maxNewAlbums = Math.max(0, maxMonthly - retainedCount);
+
             const eligibleFresh = albums.filter(
               (a) =>
                 !a.excluded &&
@@ -287,43 +298,118 @@ export class Runner {
                 !currentIds.has(a.id) &&
                 !otherIds.has(a.id)
             );
-            if (eligibleFresh.length) {
-              run.stage = 'curation';
-              this.log(run, '由 AI 对新增入选专辑做月度歌单把关');
-              aiCuration = await curateMonthlyPlaylistAlbums(this.store, eligibleFresh, this.aiClient, {
-                currentMonthCount: retainedCount,
-                month: currentMonthStr
-              });
-              this.log(
-                run,
-                `月度策展（${aiCuration.engine === 'ai' ? `${aiCuration.provider}/${aiCuration.model}` : '本地规则'}）：拟入单 ${aiCuration.admittedAlbums.length} 张，暂缓 ${aiCuration.held.length} 张`
-              );
-              effectiveSelection = aiCuration.admittedAlbums.length
-                ? { albumIds: aiCuration.admittedAlbums.map((a) => a.id) }
-                : { albumIds: ['__ai_held_all__'] };
-            }
-          }
 
-          run.stage = 'matching';
-          this.log(run, '逐张匹配网易云完整专辑');
-          const targetIds = effectiveSelection?.albumIds?.length ? new Set(effectiveSelection.albumIds) : null;
-          for (const album of albums.filter(
-            (a) =>
-              !a.excluded &&
-              a.decision?.status === 'selected' &&
-              !a.admittedMonth &&
-              (!targetIds || targetIds.has(a.id)) &&
-              (run.mode !== 'auto_sync' || !isDismissed(a))
-          )) {
-            try {
-              album.match = await this.netease.match(album, settings.lookbackDays);
-              if (!album.match) {
-                this.log(run, `${album.artist} — ${album.title}：没有唯一完整匹配，暂不写入`, 'warning');
+            if (maxNewAlbums <= 0) {
+              this.log(run, `本月歌单已达或超出上限（${retainedCount}/${maxMonthly}），跳过自动新增`);
+              effectiveSelection = { albumIds: ['__monthly_cap_reached__'] };
+            } else if (eligibleFresh.length) {
+              const aiEnabled = settings.playlist.aiCurated !== false && Boolean(this.aiClient) && getAiSettings(this.store as never).enabled;
+              let orderedCandidates: Album[];
+              if (aiEnabled && this.aiClient) {
+                run.stage = 'curation';
+                this.log(run, '由 AI 对新增入选专辑做月度歌单把关');
+                const headroom = Math.min(eligibleFresh.length, maxNewAlbums + 6);
+                aiCuration = await curateMonthlyPlaylistAlbums(this.store, eligibleFresh, this.aiClient, {
+                  currentMonthCount: retainedCount,
+                  maxNewAlbums,
+                  maxCandidatesToAdmit: headroom,
+                  month: currentMonthStr
+                });
+                this.log(
+                  run,
+                  `月度策展（${aiCuration.engine === 'ai' ? `${aiCuration.provider}/${aiCuration.model}` : '本地规则'}）：通过把关 ${aiCuration.admittedAlbums.length} 张（上限再增 ${maxNewAlbums} 张），暂缓 ${aiCuration.held.length} 张`
+                );
+                orderedCandidates = aiCuration.admittedAlbums;
+              } else {
+                orderedCandidates = rankAlbumsForMonthlyCap(this.store, eligibleFresh, fitScores);
               }
-            } catch {
-              album.match = null;
-              incomplete = true;
-              this.log(run, `${album.artist} — ${album.title}：网易云匹配失败`, 'warning');
+
+              run.stage = 'matching';
+              this.log(run, '逐张匹配网易云完整专辑');
+              const matchedAdmitted: Album[] = [];
+              const extraHeld: MonthlyCurationResult['held'] = [];
+              const byId = new Map(albums.map((a) => [a.id, a]));
+              for (const cand of orderedCandidates) {
+                const live = byId.get(cand.id) ?? cand;
+                if (matchedAdmitted.length >= maxNewAlbums) {
+                  extraHeld.push({
+                    albumId: live.id,
+                    artist: live.artist,
+                    title: live.title,
+                    decision: 'hold',
+                    reason: '本月入单名额已满，顺延至下轮评估',
+                    ...(fitScores?.[live.id] ? { fitScore: fitScores[live.id]!.score } : {}),
+                    matchedOnNetease: Boolean(live.match?.tracks.length)
+                  });
+                  continue;
+                }
+                try {
+                  live.match = await this.netease.match(live, settings.lookbackDays);
+                  if (live.match?.tracks.length) {
+                    matchedAdmitted.push(live);
+                  } else {
+                    this.log(run, `${live.artist} — ${live.title}：没有唯一完整匹配，顺延递补其他专辑`, 'warning');
+                    extraHeld.push({
+                      albumId: live.id,
+                      artist: live.artist,
+                      title: live.title,
+                      decision: 'hold',
+                      reason: '网易云暂无唯一完整匹配，顺延递补',
+                      ...(fitScores?.[live.id] ? { fitScore: fitScores[live.id]!.score } : {}),
+                      matchedOnNetease: false
+                    });
+                  }
+                } catch {
+                  live.match = null;
+                  incomplete = true;
+                  this.log(run, `${live.artist} — ${live.title}：网易云匹配失败`, 'warning');
+                  extraHeld.push({
+                    albumId: live.id,
+                    artist: live.artist,
+                    title: live.title,
+                    decision: 'hold',
+                    reason: '网易云匹配暂时失败，待下轮重试',
+                    ...(fitScores?.[live.id] ? { fitScore: fitScores[live.id]!.score } : {}),
+                    matchedOnNetease: false
+                  });
+                }
+              }
+
+              if (aiCuration) {
+                const matchedIdSet = new Set(matchedAdmitted.map((a) => a.id));
+                aiCuration = {
+                  ...aiCuration,
+                  admittedAlbums: matchedAdmitted,
+                  admitted: aiCuration.admitted.filter((item) => matchedIdSet.has(item.albumId)),
+                  held: [...extraHeld, ...aiCuration.held]
+                };
+              }
+              effectiveSelection = matchedAdmitted.length
+                ? { albumIds: matchedAdmitted.map((a) => a.id) }
+                : { albumIds: ['__none_matched__'] };
+            }
+          } else {
+            run.stage = 'matching';
+            this.log(run, '逐张匹配网易云完整专辑');
+            const targetIds = effectiveSelection?.albumIds?.length ? new Set(effectiveSelection.albumIds) : null;
+            for (const album of albums.filter(
+              (a) =>
+                !a.excluded &&
+                a.decision?.status === 'selected' &&
+                !a.admittedMonth &&
+                (!targetIds || targetIds.has(a.id)) &&
+                (run.mode !== 'auto_sync' || !isDismissed(a))
+            )) {
+              try {
+                album.match = await this.netease.match(album, settings.lookbackDays);
+                if (!album.match) {
+                  this.log(run, `${album.artist} — ${album.title}：没有唯一完整匹配，暂不写入`, 'warning');
+                }
+              } catch {
+                album.match = null;
+                incomplete = true;
+                this.log(run, `${album.artist} — ${album.title}：网易云匹配失败`, 'warning');
+              }
             }
           }
           this.store.saveAlbums(albums);
@@ -331,7 +417,7 @@ export class Runner {
           const planningAlbums = run.mode === 'auto_sync'
             ? albums.map((album) => isDismissed(album) ? { ...album, excluded: true } : album)
             : albums;
-          const preview = planSync(planningAlbums, settings, this.store.playlists(), new Date(), effectiveSelection);
+          const preview = planSync(planningAlbums, settings, this.store.playlists(), new Date(), effectiveSelection, fitScores);
           run.preview = preview;
           if (run.mode === 'auto_sync') {
             const fresh = preview.albums.filter(

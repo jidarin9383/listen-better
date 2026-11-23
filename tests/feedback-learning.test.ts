@@ -359,4 +359,89 @@ describe('Phase 1: feedback-learning ranker, exposure cooldown, overrides & P0 f
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('differentiates fit scores without saturation, avoids pref/explore inversion, sorts AI curator descending, and exposes fitScores', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lb-fit-score-'));
+    const store = new Store(dir);
+    try {
+      const favoriteBand = makeAlbum('Slowdive', 'Starlight', ['Shoegaze', 'Dream Pop'], ['ethereal', 'lush'], { rym: 4.0, aoty: 88 });
+      const genreBandA = makeAlbum('Genre Only A', 'Haze', ['Shoegaze', 'Dream Pop', 'Post-Punk', 'Indie Rock'], ['ethereal', 'lush'], { rym: 3.9, aoty: 85 });
+      const genreBandB = makeAlbum('Genre Only B', 'Echo', ['Shoegaze'], ['melodic'], { rym: 3.75, aoty: 81 });
+      const exploreAct = makeAlbum('Explore Techno', 'Pulse', ['Techno', 'IDM'], ['hypnotic'], { rym: 3.85, aoty: 84 });
+
+      store.saveAlbums([favoriteBand, genreBandA, genreBandB, exploreAct]);
+      importPersonalData(store, {
+        source: 'netease',
+        fileName: 'fav.txt',
+        content: 'Slowdive - Alison\nSlowdive - Souvlaki Space Station'
+      });
+      recordAlbumFeedback(store, makeAlbum('Like Gaze', 'Velvet', ['Shoegaze', 'Dream Pop'], ['ethereal', 'lush']), 'liked', 'liked');
+
+      // Generate twice so exposurePenalty accumulates on top preference items
+      const rec1 = generateRecommendations(store, { preferenceSlots: 3, explorationSlots: 1 });
+      const rec2 = generateRecommendations(store, { preferenceSlots: 3, explorationSlots: 1 });
+
+      const prefItems = rec2.items.filter((i) => i.slotType === 'preference');
+      const expItems = rec2.items.filter((i) => i.slotType === 'exploration');
+      expect(prefItems.length).toBe(3);
+      expect(expItems.length).toBe(1);
+
+      // Preference items must be sorted descending by matchIndex and differentiate clearly
+      for (let i = 1; i < prefItems.length; i++) {
+        expect(prefItems[i - 1]!.matchIndex).toBeGreaterThanOrEqual(prefItems[i]!.matchIndex);
+      }
+      // Top preference fitScore must NOT drop below exploration due to exposurePenalty
+      expect(prefItems[0]!.matchIndex).toBeGreaterThan(expItems[0]!.matchIndex);
+      // Verify fitScore stays consistent between rec1 and rec2 even when exposurePenalty increases
+      const fav1 = rec1.items.find((i) => i.album.id === favoriteBand.id)!;
+      const fav2 = rec2.items.find((i) => i.album.id === favoriteBand.id)!;
+      expect(fav2.matchIndex).toBe(fav1.matchIndex);
+      expect(fav2.breakdown.exposurePenalty).toBeGreaterThan(0);
+
+      // AI curator must sort returned items descending by calibrated matchIndex
+      saveAiSettings(store, { ...DEFAULT_AI_SETTINGS, enabled: true, model: 'test-model' });
+      const aiMock: LlmClient = {
+        async checkConnection() {
+          return { ok: true, message: 'ok', models: ['test-model'], checkedAt: new Date().toISOString() };
+        },
+        async completeJson<T>(req: LlmJsonRequest<T>): Promise<T> {
+          if (req.system.includes('私人音乐品味顾问')) {
+            return req.schema.parse({
+              summary: '偏爱自赏与梦幻流行。',
+              sonicSignatures: ['ethereal'],
+              preferredGenres: ['Shoegaze'],
+              avoidances: [],
+              explorationAngles: ['IDM']
+            });
+          }
+          // Return deliberately reversed order from LLM
+          return req.schema.parse({
+            items: [
+              { albumId: genreBandB.id, slotType: 'preference', matchIndex: 70, confidence: 'medium', reasons: ['流派相近'] },
+              { albumId: favoriteBand.id, slotType: 'preference', matchIndex: 96, confidence: 'high', reasons: ['常听艺人'] }
+            ]
+          });
+        }
+      };
+
+      const aiSet = await generateRecommendationsSmart(store, { preferenceSlots: 3, explorationSlots: 1 }, aiMock);
+      expect(aiSet.items.map((i) => i.album.id)).toEqual([favoriteBand.id, genreBandB.id]);
+      expect(aiSet.items[0]!.matchIndex).toBeGreaterThan(aiSet.items[1]!.matchIndex);
+
+      const app = await createApp({ dataDir: dir, scheduler: false });
+      try {
+        const setup = await app.inject({ method: 'POST', url: '/api/setup', payload: { password: 'fit-score-password' } });
+        const cookie = setup.headers['set-cookie'] as string;
+        const overviewRes = await app.inject({ url: '/api/personal/overview', headers: { cookie } });
+        expect(overviewRes.statusCode).toBe(200);
+        const overview = overviewRes.json();
+        expect(overview.fitScores[favoriteBand.id].score).toBeGreaterThan(overview.fitScores[exploreAct.id].score);
+      } finally {
+        await app.close();
+      }
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

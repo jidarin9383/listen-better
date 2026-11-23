@@ -5,7 +5,7 @@ import type { Album, SourceName } from '../../shared/types.js';
 import type { Store } from '../store.js';
 import { decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
 import { normalizeIdentity } from '../sources/parsers.js';
-import { computeTasteData, scoreAlbumTaste, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
+import { computeAlbumFitScore, computeTasteData, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
 
 const sourceLabels: Record<string, string> = {
   aoty: 'AOTY',
@@ -36,10 +36,12 @@ export interface ScoredCandidate {
   artistAffinity: number;
   genreOverlap: number;
   descriptorAffinity: number;
+  qualityScore: number;
   referenceBoost: number;
   negativePenalty: number;
   exposurePenalty: number;
   sourceTrustMultiplier: number;
+  fitScore: number;
   preferenceScore: number;
   matchedArtists: string[];
   matchedGenres: string[];
@@ -80,6 +82,9 @@ export function scoreEligibleCandidates(
 ): ScoredCandidate[] {
   const nowMs = now.getTime();
   const { artistScoreMap, genreScoreMap, descriptorScoreMap, candidateStates, learning } = taste;
+  void artistScoreMap;
+  void genreScoreMap;
+  void descriptorScoreMap;
   const settings = store.settings();
   const today = todayInTimezone(settings.schedule.timezone, now);
   const albums = store.albums();
@@ -107,34 +112,37 @@ export function scoreEligibleCandidates(
       continue;
     }
 
-    const match = scoreAlbumTaste(album, artistScoreMap, genreScoreMap, descriptorScoreMap, weights);
     const isSaved = state ? state.queueState === 'saved' : album.listeningStatus === 'saved';
+
+    const fit = computeAlbumFitScore(album, taste, {
+      qualifyingSources: decision.qualifyingSources,
+      isSaved
+    });
     const hasBnm = album.sources.some((s) => s.status === 'ok' && s.bestNewMusic);
     const baseRef = (isSaved ? 8 : 0) + (hasBnm ? 4 : 0) + (decision.qualifyingSources.length >= 3 ? 3 : 0);
     const referenceBoost = Math.min(15, Math.round(baseRef * weights.wQuality));
 
     const shownCount = isSaved ? 0 : (impressionCounts.get(album.id) ?? 0);
     const exposurePenalty = Math.min(20, shownCount * 6);
-
-    const positiveRaw = match.artistAffinity + match.genreOverlap + match.descriptorAffinity + referenceBoost;
-    const adjustedPositive = Math.round(positiveRaw * match.sourceTrustMultiplier);
-    const preferenceScore = adjustedPositive - match.negativePenalty - exposurePenalty;
+    const preferenceScore = fit.score - exposurePenalty;
 
     eligible.push({
       album,
       qualifyingSources: decision.qualifyingSources,
-      artistAffinity: match.artistAffinity,
-      genreOverlap: match.genreOverlap,
-      descriptorAffinity: match.descriptorAffinity,
+      artistAffinity: fit.artistAffinity,
+      genreOverlap: fit.genreOverlap,
+      descriptorAffinity: fit.descriptorAffinity,
+      qualityScore: fit.qualityScore,
       referenceBoost,
-      negativePenalty: match.negativePenalty,
+      negativePenalty: fit.negativePenalty,
       exposurePenalty,
-      sourceTrustMultiplier: match.sourceTrustMultiplier,
+      sourceTrustMultiplier: 1.0,
+      fitScore: fit.score,
       preferenceScore,
-      matchedArtists: match.matchedArtists.slice(0, 3),
-      matchedGenres: match.matchedGenres.slice(0, 4),
-      matchedDescriptors: match.matchedDescriptors.slice(0, 3),
-      penalizedFeatures: match.penalizedFeatures.slice(0, 4),
+      matchedArtists: fit.matchedArtists,
+      matchedGenres: fit.matchedGenres,
+      matchedDescriptors: fit.matchedDescriptors,
+      penalizedFeatures: fit.penalizedFeatures,
       isSaved
     });
   }
@@ -206,7 +214,8 @@ export function generateRecommendations(
   const eligible = scoreEligibleCandidates(store, taste, now);
 
   const notes: string[] = [];
-  const chosen: RecommendationItem[] = [];
+  const prefItems: RecommendationItem[] = [];
+  const exploreItems: RecommendationItem[] = [];
   const usedIds = new Set<string>();
   const usedArtists = new Set<string>();
   const usedGenres = new Set<string>();
@@ -217,28 +226,27 @@ export function generateRecommendations(
   const prefPool = eligible.filter((c) => c.negativePenalty < 25);
   const prefSorted = [...prefPool].sort((a, b) => {
     if (!profile.coldStart && b.preferenceScore !== a.preferenceScore) return b.preferenceScore - a.preferenceScore;
+    if (b.fitScore !== a.fitScore) return b.fitScore - a.fitScore;
     if (b.qualifyingSources.length !== a.qualifyingSources.length) return b.qualifyingSources.length - a.qualifyingSources.length;
-    if (b.referenceBoost !== a.referenceBoost) return b.referenceBoost - a.referenceBoost;
+    if (b.qualityScore !== a.qualityScore) return b.qualityScore - a.qualityScore;
     return a.album.id.localeCompare(b.album.id);
   });
 
   for (const c of prefSorted) {
-    if (chosen.length >= prefLimit) break;
+    if (prefItems.length >= prefLimit) break;
     const pk = primaryArtistKey(c.album);
     if (usedArtists.has(pk)) continue;
     usedIds.add(c.album.id);
     usedArtists.add(pk);
     for (const g of c.album.genres) usedGenres.add(normalizeIdentity(g));
 
-    const matchIndex = profile.coldStart
-      ? Math.min(60, 35 + c.referenceBoost * 2)
-      : Math.max(1, Math.min(100, Math.round(c.preferenceScore + (c.album.genres.length > 0 ? 5 : 0))));
+    const matchIndex = c.fitScore;
     const confidence: RecommendationItem['confidence'] =
       profile.coldStart ||
       (!c.album.genres.length && c.artistAffinity === 0) ||
       (c.artistAffinity === 0 && c.genreOverlap === 0 && c.descriptorAffinity === 0 && !c.isSaved)
         ? 'low'
-        : c.artistAffinity >= 12 || (c.artistAffinity + c.genreOverlap + c.descriptorAffinity >= 28 && c.album.genres.length > 0)
+        : c.artistAffinity >= 12 || (c.artistAffinity + c.genreOverlap + c.descriptorAffinity >= 24 && c.album.genres.length > 0)
           ? 'high'
           : 'medium';
 
@@ -252,8 +260,8 @@ export function generateRecommendations(
     const scoreLine = formatQualifyingSources(c.album, c.qualifyingSources);
     if (scoreLine) reasons.push(scoreLine);
 
-    chosen.push({
-      rank: chosen.length + 1,
+    prefItems.push({
+      rank: 0,
       album: c.album,
       slotType: 'preference',
       matchIndex,
@@ -264,6 +272,7 @@ export function generateRecommendations(
         artistAffinity: c.artistAffinity,
         genreOverlap: c.genreOverlap,
         descriptorAffinity: c.descriptorAffinity,
+        qualityScore: c.qualityScore,
         referenceBoost: c.referenceBoost,
         explorationBonus: 0,
         negativePenalty: c.negativePenalty,
@@ -294,41 +303,37 @@ export function generateRecommendations(
           (c.qualifyingSources.length >= 2 ? 6 : 0) +
           (c.album.sources.some((s) => s.bestNewMusic) ? 5 : 0)
       );
-      const exploreNet = explorationBonus + c.referenceBoost - Math.round(c.negativePenalty * 0.6) - c.exposurePenalty;
+      const exploreNet = explorationBonus + c.qualityScore - Math.round(c.negativePenalty * 0.6) - c.exposurePenalty;
       return { candidate: c, novelGenres, explorationBonus, exploreNet };
     })
     .sort(
       (a, b) =>
         b.exploreNet - a.exploreNet ||
+        b.candidate.fitScore - a.candidate.fitScore ||
         b.explorationBonus - a.explorationBonus ||
-        b.candidate.referenceBoost - a.candidate.referenceBoost ||
+        b.candidate.qualityScore - a.candidate.qualityScore ||
         a.candidate.album.id.localeCompare(b.candidate.album.id)
     );
 
-  let exploreAdded = 0;
   for (const e of exploreScored) {
-    if (exploreAdded >= exploreLimit || chosen.length >= prefLimit + exploreLimit) break;
+    if (exploreItems.length >= exploreLimit || prefItems.length + exploreItems.length >= prefLimit + exploreLimit) break;
     const c = e.candidate;
     const pk = primaryArtistKey(c.album);
     if (usedArtists.has(pk)) continue;
     usedIds.add(c.album.id);
     usedArtists.add(pk);
-    exploreAdded++;
 
     const confidence: RecommendationItem['confidence'] =
       profile.coldStart || !c.album.genres.length ? 'low' : 'medium';
-    const matchIndex = Math.max(
-      15,
-      Math.min(85, e.explorationBonus + Math.round(c.genreOverlap * 0.4) + c.referenceBoost + 20 - Math.round(c.negativePenalty * 0.5))
-    );
+    const matchIndex = c.fitScore;
     const reasons: string[] = [
       e.novelGenres.length ? `拓展尝试 ${e.novelGenres.slice(0, 3).join(' / ')}` : '跨站高口碑新锐之选'
     ];
     const scoreLine = formatQualifyingSources(c.album, c.qualifyingSources);
     if (scoreLine) reasons.push(scoreLine);
 
-    chosen.push({
-      rank: chosen.length + 1,
+    exploreItems.push({
+      rank: 0,
       album: c.album,
       slotType: 'exploration',
       matchIndex,
@@ -339,6 +344,7 @@ export function generateRecommendations(
         artistAffinity: c.artistAffinity,
         genreOverlap: c.genreOverlap,
         descriptorAffinity: c.descriptorAffinity,
+        qualityScore: c.qualityScore,
         referenceBoost: c.referenceBoost,
         explorationBonus: e.explorationBonus,
         negativePenalty: c.negativePenalty,
@@ -352,6 +358,15 @@ export function generateRecommendations(
       }
     });
   }
+
+  const byFitDesc = (a: RecommendationItem, b: RecommendationItem) =>
+    b.matchIndex - a.matchIndex ||
+    (b.breakdown.qualityScore ?? 0) - (a.breakdown.qualityScore ?? 0) ||
+    b.qualifyingSources.length - a.qualifyingSources.length ||
+    a.album.id.localeCompare(b.album.id);
+  prefItems.sort(byFitDesc);
+  exploreItems.sort(byFitDesc);
+  const chosen = [...prefItems, ...exploreItems].map((item, idx) => ({ ...item, rank: idx + 1 }));
 
   const set: RecommendationSet = {
     id: randomUUID(),

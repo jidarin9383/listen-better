@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type {
   AffinityEntry,
+  AlbumFitSummary,
   CorroborationItem,
   FeedbackQueueState,
   FeedbackReaction,
@@ -117,6 +118,15 @@ function reasonMultipliers(tags: FeedbackReasonTag[]): { artist: number; genre: 
   return { artist, genre, descriptor };
 }
 
+function smoothCap(raw: number, cap: number, scale: number): number {
+  if (raw <= 0) return 0;
+  return Math.min(cap, Math.round(cap * (1 - Math.exp(-raw / scale))));
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
 export function scoreAlbumTaste(
   album: Album,
   artistScoreMap: Map<string, AffinityEntry>,
@@ -143,7 +153,7 @@ export function scoreAlbumTaste(
       if (!penalizedFeatures.includes(label)) penalizedFeatures.push(label);
     }
   }
-  const artistAffinity = Math.min(45, Math.round(bestArtistScore * 8 * weights.wArtist));
+  const artistAffinity = smoothCap(bestArtistScore * weights.wArtist, 42, 3.2);
 
   let matchedGenreWeight = 0;
   let negGenreWeight = 0;
@@ -164,7 +174,7 @@ export function scoreAlbumTaste(
       if (!penalizedFeatures.includes(label)) penalizedFeatures.push(label);
     }
   }
-  const genreOverlap = Math.min(35, Math.round(matchedGenreWeight * 7 * weights.wGenre));
+  const genreOverlap = smoothCap(matchedGenreWeight * weights.wGenre, 32, 4.2);
 
   let matchedDescWeight = 0;
   let negDescWeight = 0;
@@ -186,7 +196,7 @@ export function scoreAlbumTaste(
       }
     }
   }
-  const descriptorAffinity = Math.min(20, Math.round(matchedDescWeight * 6 * weights.wDescriptor));
+  const descriptorAffinity = smoothCap(matchedDescWeight * weights.wDescriptor, 16, 2.8);
 
   const rawNegPenalty = worstArtistPenalty * 9 + negGenreWeight * 8.5 + negDescWeight * 7.5;
   const negativePenalty = Math.min(45, Math.round(rawNegPenalty * weights.wNegativePenalty));
@@ -210,6 +220,98 @@ export function scoreAlbumTaste(
     matchedDescriptors,
     penalizedFeatures
   };
+}
+
+export function computeAlbumQualityScore(album: Album, qualifyingSources?: SourceName[]): number {
+  const okSources = (album.sources ?? []).filter((s) => s.status === 'ok');
+  const scored = okSources.filter((s) => s.score !== null && s.scale > 0);
+  const avgNorm = scored.length
+    ? scored.reduce((sum, s) => sum + clamp(s.score! / s.scale, 0, 1), 0) / scored.length
+    : okSources.some((s) => s.editorialPick)
+      ? 0.78
+      : 0.65;
+  const scorePart = clamp(Math.round(((avgNorm - 0.65) / 0.35) * 10), 0, 10);
+  const qualCount = qualifyingSources?.length ?? album.decision?.qualifyingSources.length ?? okSources.length;
+  const consensusPart = qualCount >= 3 ? 5 : qualCount >= 2 ? 3 : 0;
+  const bnmOrPick = okSources.some((s) => s.bestNewMusic || s.editorialPick) ? 3 : 0;
+  const totalVotes = okSources.reduce((sum, s) => sum + (s.votes ?? 0), 0);
+  const votePart = totalVotes >= 3000 ? 2 : totalVotes >= 1000 ? 1 : 0;
+  return clamp(scorePart + consensusPart + bnmOrPick + votePart, 0, 20);
+}
+
+export function computeAlbumFitScore(
+  album: Album,
+  taste: ComputedTasteData,
+  opts?: { qualifyingSources?: SourceName[]; isSaved?: boolean }
+): AlbumFitSummary {
+  const match = scoreAlbumTaste(
+    album,
+    taste.artistScoreMap,
+    taste.genreScoreMap,
+    taste.descriptorScoreMap,
+    taste.learning.weights
+  );
+  const qualityScore = computeAlbumQualityScore(album, opts?.qualifyingSources);
+  const isSaved = opts?.isSaved ?? album.listeningStatus === 'saved';
+
+  const score = taste.profile.coldStart
+    ? clamp(32 + Math.round(qualityScore * 2.1) + (isSaved ? 8 : 0), 25, 78)
+    : clamp(
+        Math.round(
+          22 +
+            Math.round(
+              (match.artistAffinity + match.genreOverlap + match.descriptorAffinity + qualityScore + (isSaved ? 8 : 0)) *
+                match.sourceTrustMultiplier
+            ) *
+              0.78 -
+            match.negativePenalty * 1.15
+        ),
+        1,
+        99
+      );
+
+  const tier: AlbumFitSummary['tier'] =
+    score >= 72 && match.negativePenalty < 15
+      ? 'high'
+      : score >= 48 && match.negativePenalty < 25
+        ? 'medium'
+        : 'low';
+
+  return {
+    score,
+    tier,
+    artistAffinity: match.artistAffinity,
+    genreOverlap: match.genreOverlap,
+    descriptorAffinity: match.descriptorAffinity,
+    qualityScore,
+    negativePenalty: match.negativePenalty,
+    matchedArtists: match.matchedArtists.slice(0, 3),
+    matchedGenres: match.matchedGenres.slice(0, 4),
+    matchedDescriptors: match.matchedDescriptors.slice(0, 3),
+    penalizedFeatures: match.penalizedFeatures.slice(0, 4)
+  };
+}
+
+export function computeAllAlbumFitScores(
+  store: Store,
+  tasteInput?: ComputedTasteData,
+  now = new Date()
+): Record<string, AlbumFitSummary> {
+  const taste = tasteInput ?? computeTasteData(store, now);
+  const playlistIds = new Set(store.playlists().flatMap((p) => p.albumIds));
+  const out: Record<string, AlbumFitSummary> = {};
+  for (const album of store.albums()) {
+    if (album.excluded && !playlistIds.has(album.id)) continue;
+    const state =
+      taste.candidateStates.get(album.id) ??
+      taste.candidateStates.get(`${normalizeIdentity(album.artist)}:${normalizeIdentity(album.title)}`);
+    const isSaved = state ? state.queueState === 'saved' : album.listeningStatus === 'saved';
+    out[album.id] = computeAlbumFitScore(album, taste, {
+      qualifyingSources: album.decision?.qualifyingSources,
+      isSaved
+    });
+  }
+  return out;
 }
 
 function addEntry(

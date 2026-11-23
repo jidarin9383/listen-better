@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client';
 import {
   AlertTriangle,
-  ArrowDownToLine,
   ArrowRight,
   ChevronLeft,
   ChevronRight,
@@ -22,7 +21,7 @@ import {
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { ToastProvider, toastManager } from '@/components/ui/toast';
-import type { PersonalOverview } from '../shared/personal';
+import type { AlbumFitSummary, PersonalOverview } from '../shared/personal';
 import type {
   AiSettings,
   Album,
@@ -33,28 +32,20 @@ import type {
   Playlist,
   Run,
   Settings,
-  SourceName,
   SourceStatus
 } from '../shared/types';
 import './style.css';
 import { AlbumCard, type StatusUpdateOptions } from './AlbumCard';
 import { AlbumInspector } from './AlbumInspector';
 import { ForYouPage, type NavPage, type SettingsTab } from './ForYouPage';
+import { PlaylistsPage } from './PlaylistsPage';
 import { SettingsPage } from './SettingsPage';
 import { getWebSourceLabel } from './sourceMeta';
 import { useAlbumKeyboardNav, useIsWideDesktop } from './useAlbumKeyboardNav';
 
-const editionPalettes = [
-  'linear-gradient(150deg, #181A20 0%, #2C1917 65%, #8F2515 100%)',
-  'linear-gradient(150deg, #12161F 0%, #1E293B 70%, #334155 100%)',
-  'linear-gradient(150deg, #161816 0%, #1F2E26 70%, #2B4738 100%)'
-];
-
 const sourceShort: Record<string, string> = { aoty: 'AOTY', rym: 'RYM', pitchfork: 'Pitchfork' };
 const sourceDisplayLabel = (s: string) => sourceShort[s] ?? getWebSourceLabel(s);
 const activeRun = (run: Run) => ['queued', 'running'].includes(run.status);
-const formatDate = (value?: string | null) =>
-  value ? new Date(value).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
 
 async function api<T>(path: string, body?: unknown, method?: string): Promise<T> {
   const response = await fetch(`/api${path}`, {
@@ -123,7 +114,7 @@ function BrandEmblem() {
 }
 
 function App() {
-  const [session, setSession] = useState<{ authenticated: boolean; setupRequired: boolean } | null>(null);
+  const [session, setSession] = useState<{ authenticated: boolean; setupRequired: boolean; env?: 'production' | 'staging' } | null>(null);
   const [page, setPage] = useState<NavPage>('foryou');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('connect');
 
@@ -226,8 +217,13 @@ function App() {
   }, []);
 
   useEffect(() => {
-    api<{ authenticated: boolean; setupRequired: boolean }>('/session')
-      .then(setSession)
+    api<{ authenticated: boolean; setupRequired: boolean; env?: 'production' | 'staging' }>('/session')
+      .then((s) => {
+        setSession(s);
+        if (s.env === 'staging') {
+          document.title = '[测试] 听点好的 · Listen Better';
+        }
+      })
       .catch((e) => reportError((e as Error).message));
   }, [reportError]);
 
@@ -400,6 +396,7 @@ function App() {
             <div className="brand-titles">
               <strong className="brand-cn">听点好的</strong>
               <span className="brand-en">LISTEN BETTER</span>
+              {session.env === 'staging' && <span className="staging-rail-badge">测试环境 · STAGING</span>}
             </div>
           </a>
           <button
@@ -520,6 +517,13 @@ function App() {
         </header>
 
         <main id="main-workspace" className="page-content" tabIndex={-1}>
+          {session.env === 'staging' && (
+            <div className="staging-env-banner" role="status">
+              <span className="badge badge-watch">测试环境 · STAGING</span>
+              <span>当前为独立测试环境（数据与端口隔离，已默认关闭自动写入网易云与消息推送）。</span>
+            </div>
+          )}
+
           {(blockedSources.length > 0 || blockedChallenges.length > 0) && (
             <div className="challenge-strip" role="alert">
               <AlertTriangle size={16} style={{ flexShrink: 0 }} />
@@ -567,6 +571,7 @@ function App() {
               {page === 'albums' && (
                 <AlbumsPage
                   albums={albums}
+                  fitScores={personal?.fitScores}
                   aiEnabled={Boolean(personal?.aiEnabled)}
                   busy={busy}
                   request={api}
@@ -580,14 +585,29 @@ function App() {
               {page === 'playlists' && (
                 <PlaylistsPage
                   playlists={playlists}
+                  albums={albums}
+                  fitScores={personal?.fitScores}
                   settings={settings}
                   aiSettings={aiSettings}
                   draft={monthlyDraft}
                   loggedIn={Boolean(connection?.loggedIn)}
                   busy={busy === 'auto_sync' || Boolean(running)}
                   previewBusy={busy === 'preview-monthly-ai'}
+                  request={api}
+                  onSaveSettings={async (next) => {
+                    const saved = await api<Settings>('/settings', next, 'PUT');
+                    setSettings(saved);
+                    await load();
+                  }}
+                  onDraftChange={setMonthlyDraft}
+                  onDataUpdated={load}
                   onPreviewAi={handlePreviewMonthlyAi}
                   onSyncNow={handleSyncNow}
+                  notify={(msg) => {
+                    reportError('');
+                    notify(msg);
+                  }}
+                  reportError={reportError}
                   goSettings={(tab) => navigate('settings', tab)}
                 />
               )}
@@ -762,6 +782,7 @@ function Auth({
 
 function AlbumsPage({
   albums,
+  fitScores,
   aiEnabled,
   busy,
   request,
@@ -771,6 +792,7 @@ function AlbumsPage({
   onBatchExclude
 }: {
   albums: Album[];
+  fitScores?: Record<string, AlbumFitSummary>;
   aiEnabled: boolean;
   busy: string | null;
   request: <T>(path: string, body?: unknown, method?: string) => Promise<T>;
@@ -783,7 +805,7 @@ function AlbumsPage({
   const [filter, setFilter] = useState<'selected' | 'pending' | 'saved_liked' | 'disagreement' | 'hidden'>('selected');
   const [sourceFilter, setSourceFilter] = useState('all');
   const [genreFilter, setGenreFilter] = useState('all');
-  const [sortBy, setSortBy] = useState<'releaseDate' | 'topScore' | 'sourceCount'>('releaseDate');
+  const [sortBy, setSortBy] = useState<'releaseDate' | 'fit' | 'topScore' | 'sourceCount'>('releaseDate');
   const [query, setQuery] = useState('');
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
   const [batchConfirm, setBatchConfirm] = useState(false);
@@ -864,7 +886,10 @@ function AlbumsPage({
 
   const visible = useMemo(() => {
     return [...filtered].sort((a, b) => {
-      if (sortBy === 'topScore') {
+      if (sortBy === 'fit') {
+        const diff = (fitScores?.[b.id]?.score ?? 0) - (fitScores?.[a.id]?.score ?? 0);
+        if (diff !== 0) return diff;
+      } else if (sortBy === 'topScore') {
         const diff = normalizedMaxScore(b) - normalizedMaxScore(a);
         if (diff !== 0) return diff;
       } else if (sortBy === 'sourceCount') {
@@ -877,7 +902,7 @@ function AlbumsPage({
       if (dateA !== dateB) return dateB.localeCompare(dateA);
       return `${a.artist} ${a.title}`.localeCompare(`${b.artist} ${b.title}`);
     });
-  }, [filtered, sortBy]);
+  }, [filtered, sortBy, fitScores]);
 
   const paginated = useMemo(() => visible.slice(0, visibleLimit), [visible, visibleLimit]);
   const paginatedMap = useMemo(() => new Map(paginated.map((a) => [a.id, a])), [paginated]);
@@ -1036,15 +1061,16 @@ function AlbumsPage({
             <Select
               value={sortBy}
               onValueChange={(value) => {
-                if (value) setSortBy(value as 'releaseDate' | 'topScore' | 'sourceCount');
+                if (value) setSortBy(value as 'releaseDate' | 'fit' | 'topScore' | 'sourceCount');
               }}
             >
               <SelectTrigger size="sm" aria-label="排序方式" className="w-auto min-w-[124px] bg-card font-medium">
                 <SelectValue>
-                  {sortBy === 'releaseDate' ? '按发行日期' : sortBy === 'topScore' ? '按最高评分' : '按来源数量'}
+                  {sortBy === 'fit' ? '按契合度' : sortBy === 'releaseDate' ? '按发行日期' : sortBy === 'topScore' ? '按最高评分' : '按来源数量'}
                 </SelectValue>
               </SelectTrigger>
               <SelectPopup>
+                <SelectItem value="fit">按契合度</SelectItem>
                 <SelectItem value="releaseDate">按发行日期</SelectItem>
                 <SelectItem value="topScore">按最高评分</SelectItem>
                 <SelectItem value="sourceCount">按来源数量</SelectItem>
@@ -1118,6 +1144,8 @@ function AlbumsPage({
               <AlbumCard
                 key={album.id}
                 album={album}
+                fitScore={fitScores?.[album.id]?.score}
+                fitTier={fitScores?.[album.id]?.tier}
                 aiEnabled={aiEnabled}
                 busyKey={busy}
                 isFocused={focusedId === album.id}
@@ -1195,6 +1223,8 @@ function AlbumsPage({
           album={inspectedAlbum}
           index={inspectedIdx}
           total={visible.length}
+          fitScore={fitScores?.[inspectedAlbum.id]?.score}
+          fitSummary={fitScores?.[inspectedAlbum.id]}
           aiEnabled={aiEnabled}
           busyKey={busy}
           request={request}
@@ -1211,238 +1241,6 @@ function AlbumsPage({
           }}
           onClose={() => setInspectedId(null)}
         />
-      )}
-    </>
-  );
-}
-
-function formatEngineBadge(aiSettings: AiSettings | null, draft?: MonthlyAiDraft | null): string {
-  if (draft?.engine === 'ai' && draft.model) {
-    const label = draft.provider === 'gemini' ? 'Google Gemini' : draft.provider === 'ollama' ? 'Ollama' : 'OpenAI 兼容';
-    return `${label} · ${draft.model}`;
-  }
-  if (aiSettings?.enabled) {
-    const label = aiSettings.provider === 'gemini' ? 'Google Gemini' : aiSettings.provider === 'ollama' ? 'Ollama' : 'OpenAI 兼容';
-    return `${label} · ${aiSettings.model}`;
-  }
-  return '本地口碑规则（未启用 AI）';
-}
-
-function PlaylistsPage({
-  playlists,
-  settings,
-  aiSettings,
-  draft,
-  loggedIn,
-  busy,
-  previewBusy,
-  onPreviewAi,
-  onSyncNow,
-  goSettings
-}: {
-  playlists: Playlist[];
-  settings: Settings | null;
-  aiSettings: AiSettings | null;
-  draft: MonthlyAiDraft | null;
-  loggedIn: boolean;
-  busy: boolean;
-  previewBusy: boolean;
-  onPreviewAi: () => void;
-  onSyncNow: () => void;
-  goSettings: (tab: SettingsTab) => void;
-}) {
-  const maxAlbums = settings?.playlist.maxAlbumsPerMonth ?? 12;
-  const aiCurated = (settings?.playlist.aiCurated ?? true) && Boolean(aiSettings?.enabled);
-  const aiDesc = (settings?.playlist.aiDescription ?? true) && Boolean(aiSettings?.enabled);
-
-  return (
-    <>
-      <div className="view-header">
-        <div className="view-title-group">
-          <h1 className="view-title">月度歌单</h1>
-          <p className="view-subtitle">硬口碑初筛后由 AI 二次把关入单，并撰写连贯的月度歌单导语。</p>
-        </div>
-
-        <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
-          <button type="button" className="btn btn-secondary btn-sm" disabled={previewBusy || busy} onClick={onPreviewAi}>
-            {previewBusy ? <LoaderCircle size={14} className="spin" /> : <Sparkles size={14} />}
-            <span>{previewBusy ? '生成预览中…' : '预览本月 AI 选单与导语'}</span>
-          </button>
-          {loggedIn ? (
-            <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={onSyncNow}>
-              <ArrowDownToLine size={14} />
-              <span>{busy ? '同步中…' : '立即同步一次'}</span>
-            </button>
-          ) : (
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => goSettings('connect')}>
-              <span>连接网易云</span>
-              <ArrowRight size={13} />
-            </button>
-          )}
-        </div>
-      </div>
-
-      <section className="compact-rules-bar" aria-label="月度歌单规则摘要">
-        <Collapsible>
-          <CollapsibleTrigger className="group flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 text-left">
-            <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
-              <span className="badge badge-neutral">{formatEngineBadge(aiSettings)}</span>
-              <span className="field-hint mono-num">每月上限 {maxAlbums} 张 · 近 {settings?.lookbackDays ?? 90} 天</span>
-              <span className="field-hint">{aiCurated ? 'AI 二次把关已开启' : '纯评分排入'}</span>
-            </div>
-            <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-              <ChevronRight size={13} className="transition-transform duration-200 group-data-panel-open:rotate-90" />
-              <span>入单规则说明</span>
-            </span>
-          </CollapsibleTrigger>
-
-          <CollapsiblePanel>
-            <div className="monthly-rules-grid" style={{ marginTop: 'var(--sp-3)', paddingTop: 'var(--sp-3)', borderTop: '1px solid var(--line-subtle)' }}>
-              <div className="monthly-rule-step">
-                <span className="monthly-rule-num">01 · 口碑初筛</span>
-                <p className="monthly-rule-desc">从已开启站点筛选近 {settings?.lookbackDays ?? 90} 天内无评分分歧的入选新专。</p>
-              </div>
-              <div className="monthly-rule-step">
-                <span className="monthly-rule-num">02 · AI 入单把关</span>
-                <p className="monthly-rule-desc">
-                  {aiCurated
-                    ? `结合品味画像筛选，单月最多精选 ${maxAlbums} 张风格契合作品。`
-                    : `按综合评分排入前 ${maxAlbums} 张。`}
-                </p>
-              </div>
-              <div className="monthly-rule-step">
-                <span className="monthly-rule-num">03 · 完整匹配与去重</span>
-                <p className="monthly-rule-desc">仅写入网易云唯一匹配完整专辑，自动跳过已隐藏与往月收录专辑。</p>
-              </div>
-              <div className="monthly-rule-step">
-                <span className="monthly-rule-num">04 · 连贯简介生成</span>
-                <p className="monthly-rule-desc">
-                  {aiDesc ? 'AI 梳理本月主题脉络撰写连贯短评导语。' : '使用客观评分摘要作为歌单简介。'}
-                </p>
-              </div>
-            </div>
-          </CollapsiblePanel>
-        </Collapsible>
-      </section>
-
-      {draft && (
-        <section className="monthly-draft-card" aria-label="本月 AI 歌单方案预览">
-          <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', '--od-gap': '8px' } as React.CSSProperties}>
-            <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
-              <strong style={{ fontSize: 'var(--text-body)' }}>本月方案预览：《{draft.playlistName}》</strong>
-              <span className={`badge ${draft.engine === 'ai' ? 'badge-pass' : 'badge-split'}`}>
-                {formatEngineBadge(aiSettings, draft)}
-              </span>
-            </div>
-            <span className="mono-num field-hint">生成于 {formatDate(draft.generatedAt)}</span>
-          </div>
-
-          <div className="monthly-prose-box">
-            {draft.description
-              .split(/\n{2,}/)
-              .map((p) => p.trim())
-              .filter(Boolean)
-              .map((para, idx) => (
-                <p key={idx}>{para}</p>
-              ))}
-          </div>
-
-          <div className="monthly-decisions-grid">
-            <div className="monthly-decision-col">
-              <span className="field-label">拟入单专辑（{draft.admitted.length} 张）</span>
-              {draft.admitted.length ? (
-                <ul className="monthly-decision-list">
-                  {draft.admitted.map((item) => (
-                    <li key={item.albumId}>
-                      <div className="od-row" style={{ '--od-gap': '6px', flexWrap: 'wrap' } as React.CSSProperties}>
-                        <span className={`badge ${item.decision === 'retained' ? 'badge-excluded' : 'badge-pass'}`}>
-                          {item.decision === 'retained' ? '已保留' : '拟新增'}
-                        </span>
-                        <strong>{item.artist} — {item.title}</strong>
-                      </div>
-                      <span className="field-hint">{item.reason}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="field-hint">当前暂无达到门槛的新专辑。</p>
-              )}
-            </div>
-
-            {draft.held.length > 0 && (
-              <div className="monthly-decision-col">
-                <span className="field-label">AI 建议暂缓（{draft.held.length} 张）</span>
-                <ul className="monthly-decision-list">
-                  {draft.held.map((item) => (
-                    <li key={item.albumId}>
-                      <div className="od-row" style={{ '--od-gap': '6px', flexWrap: 'wrap' } as React.CSSProperties}>
-                        <span className="badge badge-watch">暂缓</span>
-                        <strong>{item.artist} — {item.title}</strong>
-                      </div>
-                      <span className="field-hint">{item.reason}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </div>
-        </section>
-      )}
-
-      {!playlists.length ? (
-        <Empty title="尚无已同步的月度歌单">
-          {loggedIn
-            ? '当有新的高分专辑通过 AI 把关且在网易云匹配到完整曲目时，系统会自动建单并同步；你也可先点击上方「预览本月 AI 选单与导语」查看效果。'
-            : '连接网易云音乐后，新入选的高分专辑会自动整理到当月歌单；当前也可先预览本月 AI 选单与导语。'}
-        </Empty>
-      ) : (
-        <div className="editions-grid">
-          {playlists.map((p, i) => (
-            <article className="edition-card" key={p.id}>
-              <div className="edition-sleeve-art" style={{ background: editionPalettes[i % editionPalettes.length] }}>
-                <div className="od-row" style={{ justifyContent: 'space-between', position: 'relative', zIndex: 2 }}>
-                  <span className="bespoke-cover-kicker">EDITION {String(i + 1).padStart(2, '0')}</span>
-                  <span className="badge-format" style={{ background: 'rgba(255,255,255,0.16)' }}>
-                    33⅓ RPM
-                  </span>
-                </div>
-                <div className="od-stack" style={{ '--od-gap': '6px', position: 'relative', zIndex: 2 } as React.CSSProperties}>
-                  <span className="latin-display" style={{ fontSize: '2.5rem', color: '#FFFFFF' }}>
-                    {p.month}
-                  </span>
-                  <h2 className="cjk-heading" style={{ fontSize: '1.25rem', color: '#FFFFFF' }}>
-                    {p.name}
-                  </h2>
-                </div>
-              </div>
-
-              <div className="od-stack" style={{ '--od-gap': '10px' } as React.CSSProperties}>
-                <div
-                  className="od-row"
-                  style={{ justifyContent: 'space-between', borderBottom: '1px solid var(--line-subtle)', paddingBottom: '8px' }}
-                >
-                  <span className="field-hint">收录规模</span>
-                  <strong className="mono-num" style={{ fontSize: 'var(--text-sm)' }}>
-                    {p.albumIds.length} 张专辑 · {p.trackCount} 首曲目
-                  </strong>
-                </div>
-                {p.description && (
-                  <p className="edition-desc-excerpt">{p.description}</p>
-                )}
-                <div className="od-row" style={{ justifyContent: 'space-between' }}>
-                  <span className="field-hint">最近更新</span>
-                  <span className="mono-num field-hint">{formatDate(p.updatedAt)}</span>
-                </div>
-                <div className="od-row" style={{ justifyContent: 'flex-end', paddingTop: '6px' }}>
-                  <a href={p.url} target="_blank" rel="noreferrer" className="btn btn-primary btn-sm">
-                    <span>打开网易云</span>
-                    <ExternalLink size={13} />
-                  </a>
-                </div>
-              </div>
-            </article>
-          ))}
-        </div>
       )}
     </>
   );

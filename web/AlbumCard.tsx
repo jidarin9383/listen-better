@@ -19,6 +19,8 @@ interface Props {
   slotType?: 'preference' | 'exploration';
   recommendationSetId?: string;
   reason?: string;
+  fitScore?: number;
+  fitTier?: 'high' | 'medium' | 'low';
   aiEnabled?: boolean;
   busyKey?: string | null;
   isFocused?: boolean;
@@ -74,6 +76,8 @@ export function AlbumCard({
   slotType,
   recommendationSetId,
   reason,
+  fitScore,
+  fitTier,
   aiEnabled = false,
   busyKey,
   isFocused = false,
@@ -147,6 +151,14 @@ export function AlbumCard({
         <AlbumCover album={album} />
         <div className="clean-card-meta">
           <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
+            {typeof fitScore === 'number' && fitScore > 0 && (
+              <span
+                className={`badge mono-num fit-badge-${fitTier ?? (fitScore >= 72 ? 'high' : fitScore >= 48 ? 'medium' : 'low')}`}
+                title="综合常听艺人、偏爱流派、听感质感与跨站口碑计算（不含曝光轮换惩罚）"
+              >
+                契合 {fitScore}%
+              </span>
+            )}
             {slotType === 'exploration' && <span className="badge badge-split">探索</span>}
             {album.admittedMonth && <span className="badge badge-pass mono-num">歌单 {album.admittedMonth}</span>}
             {album.decision?.status === 'disagreement' && !album.excluded && <span className="badge badge-watch">评分分歧</span>}

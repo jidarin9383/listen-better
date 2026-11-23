@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Sheet, SheetClose, SheetHeader, SheetPanel, SheetPopup, SheetTitle } from '@/components/ui/sheet';
 import { formatSourceScore } from '../shared/format';
-import type { FeedbackReasonTag } from '../shared/personal';
+import type { AlbumFitSummary, FeedbackReasonTag } from '../shared/personal';
 import { sanitizeReviewSnippets } from '../shared/review-evidence';
 import type { Album, ListeningStatus } from '../shared/types';
 import { AlbumAiReviewBlock, CrossSourceSpec, ListenPlatformBar, SourceReviewLinks } from './AlbumActions';
@@ -17,6 +17,8 @@ interface Props {
   slotType?: 'preference' | 'exploration';
   recommendationSetId?: string;
   reason?: string;
+  fitScore?: number;
+  fitSummary?: AlbumFitSummary;
   aiEnabled?: boolean;
   busyKey?: string | null;
   request: <T>(path: string, body?: unknown, method?: string) => Promise<T>;
@@ -49,6 +51,8 @@ export function AlbumInspector({
   slotType,
   recommendationSetId,
   reason,
+  fitScore,
+  fitSummary,
   aiEnabled = false,
   busyKey,
   request,
@@ -180,6 +184,13 @@ export function AlbumInspector({
 
               <div className="clean-card-meta flex-1 min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {typeof (fitScore ?? fitSummary?.score) === 'number' && (fitScore ?? fitSummary?.score ?? 0) > 0 && (
+                    <span
+                      className={`badge mono-num fit-badge-${fitSummary?.tier ?? ((fitScore ?? 0) >= 72 ? 'high' : (fitScore ?? 0) >= 48 ? 'medium' : 'low')}`}
+                    >
+                      契合 {fitScore ?? fitSummary?.score}%
+                    </span>
+                  )}
                   {slotType === 'exploration' && <span className="badge badge-split">探索</span>}
                   {album.admittedMonth && <span className="badge badge-pass mono-num">歌单 {album.admittedMonth}</span>}
                   {album.decision?.status === 'disagreement' && !album.excluded && <span className="badge badge-watch">评分分歧</span>}
@@ -311,6 +322,34 @@ export function AlbumInspector({
             </div>
 
             <CrossSourceSpec album={album} />
+
+            {fitSummary && (
+              <div className="fit-breakdown-box">
+                <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                  <span className="field-label">口味契合拆解</span>
+                  <span className="mono-num text-xs text-muted-foreground">
+                    艺人 +{fitSummary.artistAffinity} · 流派 +{fitSummary.genreOverlap} · 听感 +{fitSummary.descriptorAffinity} · 口碑 +{fitSummary.qualityScore}
+                    {fitSummary.negativePenalty > 0 ? ` · 避雷 -${fitSummary.negativePenalty}` : ''}
+                  </span>
+                </div>
+                {(fitSummary.matchedArtists.length > 0 || fitSummary.matchedGenres.length > 0 || fitSummary.matchedDescriptors.length > 0 || fitSummary.penalizedFeatures.length > 0) && (
+                  <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
+                    {fitSummary.matchedArtists.map((a) => (
+                      <span className="badge badge-pass" key={`ma-${a}`}>常听 · {a}</span>
+                    ))}
+                    {fitSummary.matchedGenres.map((g) => (
+                      <span className="clean-genre-chip" key={`mg-${g}`}>{g}</span>
+                    ))}
+                    {fitSummary.matchedDescriptors.map((d) => (
+                      <span className="sonic-chip" key={`md-${d}`}>{d}</span>
+                    ))}
+                    {fitSummary.penalizedFeatures.map((p) => (
+                      <span className="badge badge-watch" key={`pf-${p}`}>避雷 · {p}</span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <AlbumAiReviewBlock
               album={album}

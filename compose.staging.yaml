@@ -1,0 +1,5 @@
+services:
+  listen-better:
+    environment:
+      LISTEN_BETTER_ENV: "${LISTEN_BETTER_ENV:-staging}"
+      LISTEN_BETTER_STAGING_ALLOW_EXTERNAL_WRITES: "${LISTEN_BETTER_STAGING_ALLOW_EXTERNAL_WRITES:-false}"

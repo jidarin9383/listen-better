@@ -186,22 +186,23 @@ function selectAiCandidateWindow(eligible: ScoredCandidate[]): ScoredCandidate[]
   const byPref = [...eligible].sort(
     (a, b) =>
       b.preferenceScore - a.preferenceScore ||
+      b.fitScore - a.fitScore ||
       b.qualifyingSources.length - a.qualifyingSources.length ||
-      b.referenceBoost - a.referenceBoost ||
+      b.qualityScore - a.qualityScore ||
       a.album.id.localeCompare(b.album.id)
   );
-  if (byPref.length <= 35) return byPref;
+  if (byPref.length <= 26) return byPref;
 
-  const topPref = byPref.filter((c) => c.negativePenalty < 25).slice(0, 25);
+  const topPref = byPref.filter((c) => c.negativePenalty < 25).slice(0, 18);
   const pickedIds = new Set(topPref.map((c) => c.album.id));
   const explorePool = byPref
     .filter((c) => !pickedIds.has(c.album.id) && c.negativePenalty < 35)
     .sort((a, b) => {
-      const scoreA = b.qualifyingSources.length * 6 + b.referenceBoost - b.negativePenalty - b.exposurePenalty;
-      const scoreB = a.qualifyingSources.length * 6 + a.referenceBoost - a.negativePenalty - a.exposurePenalty;
-      return scoreA - scoreB;
+      const scoreA = a.qualifyingSources.length * 6 + a.qualityScore - a.negativePenalty - a.exposurePenalty;
+      const scoreB = b.qualifyingSources.length * 6 + b.qualityScore - b.negativePenalty - b.exposurePenalty;
+      return scoreB - scoreA || b.fitScore - a.fitScore;
     })
-    .slice(0, 10);
+    .slice(0, 8);
 
   return [...topPref, ...explorePool];
 }
@@ -248,6 +249,7 @@ export async function generateRecommendationsSmart(
         genres: c.album.genres,
         descriptors,
         scores: formatQualifyingSources(c.album, c.qualifyingSources),
+        fitScore: c.fitScore,
         adaptiveScore: c.preferenceScore,
         negativePenalty: c.negativePenalty,
         exposurePenalty: c.exposurePenalty,
@@ -264,7 +266,7 @@ export async function generateRecommendationsSmart(
       `请最多选出 ${prefLimit} 张 preference（审美高度契合）和最多 ${exploreLimit} 张 exploration（跨出舒适区但质感可共鸣的探索发现）。`,
       '核心原则：',
       '1. 宁缺毋滥与严格避雷：若候选专辑流派/听感与用户画像或 avoidedGenres/avoidedDescriptors 明显背道而驰，或 negativePenalty >= 20，请标记为 hold，绝不硬塞进 preference！',
-      '2. 结合自适应分（adaptiveScore）与曝光衰减（exposurePenalty）：优先挑选未重复曝光且高匹配的新候选。',
+      '2. 参考算法契合度（fitScore）与曝光衰减（exposurePenalty）：优先挑选最可能合用户口味（fitScore 高）且未重复曝光的新候选；matchIndex（0–100 整数）代表综合契合度，请让最喜欢、最契合的专辑分值最高并排在前面。',
       '3. 只能使用候选列表中真实存在的 albumId，严禁编造专辑。',
       '4. 同一主艺人最多出现一次。',
       '5. 输出严格 JSON：{ "items": [ { "albumId": "...", "slotType": "preference" | "exploration" | "hold", "matchIndex": 0-100整数, "confidence": "high" | "medium" | "low", "reasons": ["结合用户过往具体艺人、审美画像或声音质感解释为什么适合听这张"] } ] }。'
@@ -307,11 +309,19 @@ export async function generateRecommendationsSmart(
       usedIds.add(cand.album.id);
       usedArtists.add(pk);
 
+      const calibratedMatch = Math.max(
+        1,
+        Math.min(
+          99,
+          Math.round(dec.matchIndex * 0.65 + cand.fitScore * 0.35 - Math.round(cand.negativePenalty * 0.35))
+        )
+      );
+
       const item: RecommendationItem = {
         rank: 0,
         album: cand.album,
         slotType: dec.slotType,
-        matchIndex: Math.round(dec.matchIndex),
+        matchIndex: calibratedMatch,
         confidence: dec.confidence,
         qualifyingSources: cand.qualifyingSources,
         reasons: [...dec.reasons],
@@ -319,12 +329,13 @@ export async function generateRecommendationsSmart(
           artistAffinity: cand.artistAffinity,
           genreOverlap: cand.genreOverlap,
           descriptorAffinity: cand.descriptorAffinity,
+          qualityScore: cand.qualityScore,
           referenceBoost: cand.referenceBoost,
-          explorationBonus: dec.slotType === 'exploration' ? Math.max(0, Math.round(dec.matchIndex * 0.25)) : 0,
+          explorationBonus: dec.slotType === 'exploration' ? Math.max(0, Math.round(calibratedMatch * 0.25)) : 0,
           negativePenalty: cand.negativePenalty,
           exposurePenalty: cand.exposurePenalty,
           sourceTrustMultiplier: cand.sourceTrustMultiplier,
-          totalScore: Math.round(dec.matchIndex),
+          totalScore: calibratedMatch,
           matchedArtists: cand.matchedArtists,
           matchedGenres: cand.matchedGenres,
           matchedDescriptors: cand.matchedDescriptors,
@@ -334,6 +345,14 @@ export async function generateRecommendationsSmart(
       if (dec.slotType === 'preference') prefItems.push(item);
       else exploreItems.push(item);
     }
+
+    const byMatchDesc = (a: RecommendationItem, b: RecommendationItem) =>
+      b.matchIndex - a.matchIndex ||
+      (b.breakdown.qualityScore ?? 0) - (a.breakdown.qualityScore ?? 0) ||
+      b.qualifyingSources.length - a.qualifyingSources.length ||
+      a.album.id.localeCompare(b.album.id);
+    prefItems.sort(byMatchDesc);
+    exploreItems.sort(byMatchDesc);
 
     const chosen = [...prefItems, ...exploreItems].map((item, idx) => ({ ...item, rank: idx + 1 }));
     const notes: string[] = [];

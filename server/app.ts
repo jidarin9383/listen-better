@@ -27,13 +27,21 @@ import { isDirectlyLoadableCover, resolvePublicCover } from './covers.js';
 import { buildListenLinks, readListenLinksCacheMap, resolveAlbumListenLinks } from './links.js';
 import { DefaultLlmClient, getAiApiKey, getAiSettings, saveAiSettings, type LlmClient } from './ai/client.js';
 import { isSameAiEndpoint, normalizeAiBaseUrl } from '../shared/ai-endpoint.js';
-import { buildMonthlyAiDraft, readLatestMonthlyDraft } from './ai/playlist.js';
+import {
+  buildMonthlyAiDraft,
+  generateAiPlaylistDescription,
+  pruneMonthlyPlaylistLocal,
+  rankAlbumsForMonthlyCap,
+  readLatestMonthlyDraft,
+  saveLatestMonthlyDraft
+} from './ai/playlist.js';
+import { executePlan } from './planner.js';
 import { generateAlbumAiReview, purgeSpeculativeAiReviews, readAiReviewsMap, ReviewQueue, sanitizeStoredReviewsAndSnippets } from './ai/reviews.js';
 import { generateRecommendationsSmart, readLatestPersona } from './ai/curator.js';
 import { importPersonalData, listImportBatches } from './personal/imports.js';
 import { addManualFavorite, recordAlbumFeedback } from './personal/feedback.js';
 import { addAvoidanceOverride, resetTasteLearning } from './personal/learning.js';
-import { buildCorroborationQueue, buildTasteProfile } from './personal/profile.js';
+import { buildCorroborationQueue, buildTasteProfile, computeAllAlbumFitScores, computeTasteData } from './personal/profile.js';
 import { enrichArtistGenres, listArtistMetadataSummary, saveManualArtistGenres } from './personal/enrichment.js';
 import { autoCorroborateAlbums } from './personal/corroborate.js';
 import { listRecommendationSets } from './recommendations/ranker.js';
@@ -41,6 +49,11 @@ import { TelegramService } from './telegram/service.js';
 
 const EXTENSION_BODY_LIMIT=8*1024*1024;
 const IMPORT_BODY_LIMIT=50*1024*1024;
+
+export function resolveAppEnv():'production'|'staging'{
+ const raw=(process.env.LISTEN_BETTER_ENV??'').trim().toLowerCase();
+ return raw==='staging'||raw==='test'?'staging':'production';
+}
 
 const names:CoreSourceName[]=['aoty','rym','pitchfork'];
 const number=(min:number,max:number)=>z.number().finite().min(min).max(max);
@@ -263,12 +276,12 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  app.get('/api/health',async(_req,reply)=>{
   try{
    store.database.prepare('SELECT 1').get();
-   return {status:'ok',db:true,uptimeSec:Math.round(process.uptime()),version:'0.1.0'};
+   return {status:'ok',db:true,env:resolveAppEnv(),uptimeSec:Math.round(process.uptime()),version:'0.1.0'};
   }catch{
-   return reply.code(503).send({status:'error',db:false});
+   return reply.code(503).send({status:'error',db:false,env:resolveAppEnv()});
   }
  });
- app.get('/api/session',async(req)=>({authenticated:auth.authenticate(req.cookies[AUTH_COOKIE_NAME]),setupRequired:auth.setupRequired()}));
+ app.get('/api/session',async(req)=>({authenticated:auth.authenticate(req.cookies[AUTH_COOKIE_NAME]),setupRequired:auth.setupRequired(),env:resolveAppEnv()}));
  const password=z.object({password:z.string().min(12).max(1024)});
  app.post('/api/setup',async(req,reply)=>{const parsed=password.safeParse(req.body);if(!parsed.success)return reply.code(400).send({error:'密码须为 12 至 1024 个字符'});try{const token=auth.setup(parsed.data.password);reply.setCookie(AUTH_COOKIE_NAME,token,{...AUTH_COOKIE_OPTIONS,secure:req.protocol==='https'});return {authenticated:true,setupRequired:false};}catch{return reply.code(409).send({error:'管理员已设置或密码无效'});}});
  app.post('/api/login',async(req,reply)=>{const now=Date.now();for(const [ip,entry] of loginAttempts)if(entry.expires<=now)loginAttempts.delete(ip);const existing=loginAttempts.get(req.ip);if(existing&&existing.count>=10)return reply.code(429).send({error:'登录尝试过多，请五分钟后重试'});const failed=()=>{if(!existing&&loginAttempts.size>=1000)loginAttempts.delete(loginAttempts.keys().next().value!);loginAttempts.set(req.ip,{count:(existing?.count??0)+1,expires:existing?.expires??now+5*60*1000});return reply.code(401).send({error:'密码错误'});};const parsed=password.safeParse(req.body);if(!parsed.success)return failed();try{const token=auth.login(parsed.data.password);loginAttempts.delete(req.ip);reply.setCookie(AUTH_COOKIE_NAME,token,{...AUTH_COOKIE_OPTIONS,secure:req.protocol==='https'});return {authenticated:true,setupRequired:false};}catch{return failed();}});
@@ -405,7 +418,8 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   const covers=store.covers();
   const linksMap=readListenLinksCacheMap(store);
   const reviewsMap=readAiReviewsMap(store);
-  const profile=buildTasteProfile(store);
+  const taste=computeTasteData(store);
+  const profile=taste.profile;
   return {
    profile,
    batches:listImportBatches(store),
@@ -413,7 +427,8 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
    artistMetadata:listArtistMetadataSummary(store),
    corroborationQueue:buildCorroborationQueue(store).map(c=>({...c,album:presentAlbum(c.album,covers,linksMap,reviewsMap)})),
    persona:readLatestPersona(store,profile.revision),
-   aiEnabled:getAiSettings(store).enabled
+   aiEnabled:getAiSettings(store).enabled,
+   fitScores:computeAllAlbumFitScores(store,taste)
   };
  };
  app.get('/api/personal/overview',async():Promise<PersonalOverview>=>getPersonalOverview());
@@ -724,16 +739,212 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  app.post('/api/runs',async(req,reply)=>{
   const parsed=z.object({
    mode:z.enum(['refresh','preview','library_preview','sync','auto_sync']),
-   selection:z.object({recommendationSetId:z.string().max(100).optional(),albumIds:z.array(z.string().min(1).max(100)).min(1).max(50)}).optional()
+   selection:z.object({
+    recommendationSetId:z.string().max(100).optional(),
+    albumIds:z.array(z.string().min(1).max(100)).min(1).max(50),
+    description:z.string().max(1000).optional(),
+    replacePlaylist:z.boolean().optional()
+   }).optional()
   }).safeParse(req.body);
   if(!parsed.success)return reply.code(400).send({error:'任务类型或入选专辑参数无效'});
-  if(parsed.data.selection&&parsed.data.mode!=='library_preview')return reply.code(400).send({error:'仅生成歌单预览支持指定入选专辑列表'});
+  if(parsed.data.selection&&parsed.data.mode!=='library_preview'&&parsed.data.mode!=='auto_sync')return reply.code(400).send({error:'仅预览或自动同步支持指定入选专辑列表'});
   try{return runner.start(parsed.data.mode as RunMode,parsed.data.selection);}catch(e){return reply.code(409).send({error:e instanceof Error?e.message:'无法启动任务'});}
  });
  app.post('/api/automation/run',async()=>{automation?.triggerNow();return {ok:true};});
  app.get('/api/playlists',async()=>store.playlists());
  app.get('/api/playlists/draft',async()=>({draft:readLatestMonthlyDraft(store)}));
  app.post('/api/playlists/preview-ai',async()=>{const draft=await buildMonthlyAiDraft(store,aiClient);return {draft};});
+ app.put('/api/playlists/draft',async(req,reply)=>{
+  const parsed=z.object({
+   admittedIds:z.array(z.string().min(1).max(100)).max(50),
+   description:z.string().trim().min(1).max(1000)
+  }).safeParse(req.body);
+  if(!parsed.success)return reply.code(400).send({error:'月度方案参数无效'});
+  const current=readLatestMonthlyDraft(store)??await buildMonthlyAiDraft(store,aiClient);
+  const settings=store.settings();
+  const maxAlbums=settings.playlist.maxAlbumsPerMonth??12;
+  const playlist=store.playlists().find(p=>p.month===current.month);
+  const retainedIds=new Set(playlist?.albumIds??[]);
+  const allAlbums=new Map(store.albums().map(a=>[a.id,a]));
+  const fitScores=computeAllAlbumFitScores(store);
+  const existingItemMap=new Map<string,{reason:string}>();
+  for(const item of [...current.admitted,...current.held]){
+   existingItemMap.set(item.albumId,{reason:item.reason});
+  }
+  const admittedSet=new Set(parsed.data.admittedIds);
+  const nextAdmitted=parsed.data.admittedIds
+   .map(id=>{
+    const alb=allAlbums.get(id);
+    if(!alb)return null;
+    const isRetained=retainedIds.has(id)||alb.admittedMonth===current.month;
+    return {
+     albumId:alb.id,
+     artist:alb.artist,
+     title:alb.title,
+     decision:(isRetained?'retained':'admit') as 'retained'|'admit',
+     reason:existingItemMap.get(id)?.reason||(isRetained?'本月歌单已保留收录':'手动调入本月方案'),
+     ...(fitScores[alb.id]?{fitScore:fitScores[alb.id]!.score}:{}),
+     matchedOnNetease:Boolean(alb.match?.tracks.length)
+    };
+   })
+   .filter((x):x is NonNullable<typeof x>=>Boolean(x));
+  const nextHeld=[...current.admitted,...current.held]
+   .filter((item,idx,arr)=>!admittedSet.has(item.albumId)&&arr.findIndex(x=>x.albumId===item.albumId)===idx)
+   .map(item=>({
+    albumId:item.albumId,
+    artist:item.artist,
+    title:item.title,
+    decision:'hold' as const,
+    reason:item.decision==='hold'?item.reason:'手动移至暂缓池',
+    ...(fitScores[item.albumId]?{fitScore:fitScores[item.albumId]!.score}:item.fitScore!==undefined?{fitScore:item.fitScore}:{}),
+    matchedOnNetease:Boolean(allAlbums.get(item.albumId)?.match?.tracks.length)
+   }));
+  const updatedDraft={
+   ...current,
+   description:parsed.data.description,
+   maxAlbums,
+   overLimitCount:Math.max(0,nextAdmitted.length-maxAlbums),
+   manualOverrides:true,
+   admitted:nextAdmitted,
+   held:nextHeld,
+   generatedAt:new Date().toISOString()
+  };
+  saveLatestMonthlyDraft(store,updatedDraft);
+  return {draft:updatedDraft};
+ });
+ app.post('/api/playlists/draft/rewrite-description',async(req,reply)=>{
+  const parsed=z.object({albumIds:z.array(z.string().min(1).max(100)).max(50).optional()}).safeParse(req.body??{});
+  if(!parsed.success)return reply.code(400).send({error:'参数无效'});
+  const current=readLatestMonthlyDraft(store)??await buildMonthlyAiDraft(store,aiClient);
+  const settings=store.settings();
+  const targetIds=parsed.data.albumIds??current.admitted.map(x=>x.albumId);
+  const albumMap=new Map(store.albums().map(a=>[a.id,a]));
+  const targetAlbums=targetIds.map(id=>albumMap.get(id)).filter((a):a is Album=>Boolean(a));
+  const description=await generateAiPlaylistDescription(store,current.month,current.playlistName,targetAlbums,settings.playlist.descriptionMaxChars,aiClient);
+  const updated={...current,description,generatedAt:new Date().toISOString()};
+  saveLatestMonthlyDraft(store,updated);
+  return {draft:updated};
+ });
+ app.post('/api/playlists/draft/sync',async(req,reply)=>{
+  const parsed=z.object({
+   admittedIds:z.array(z.string().min(1).max(100)).max(50).optional(),
+   description:z.string().trim().min(1).max(1000).optional()
+  }).safeParse(req.body??{});
+  if(!parsed.success)return reply.code(400).send({error:'同步方案参数无效'});
+  const current=readLatestMonthlyDraft(store)??await buildMonthlyAiDraft(store,aiClient);
+  const admittedIds=parsed.data.admittedIds??current.admitted.map(x=>x.albumId);
+  const description=parsed.data.description??current.description;
+  const playlist=store.playlists().find(p=>p.month===current.month)??null;
+  const existingIds=new Set(playlist?.albumIds??[]);
+  const albums=store.albums();
+  const albumMap=new Map(albums.map(a=>[a.id,a]));
+  const newlyAdmittedIds=admittedIds.filter(id=>{
+   const a=albumMap.get(id);
+   return a&&!existingIds.has(id)&&a.admittedMonth!==current.month;
+  });
+  if(newlyAdmittedIds.length>0){
+   try{
+    const run=runner.start('auto_sync',{albumIds:newlyAdmittedIds,description});
+    return {mode:'run',run};
+   }catch(e){
+    return reply.code(409).send({error:e instanceof Error?e.message:'无法启动同步任务'});
+   }
+  }
+  if(playlist&&description){
+   return sourceAction(reply,async()=>{
+    try{
+     await netease.describe(playlist.id,description);
+     const nextPlaylist={...playlist,description,updatedAt:new Date().toISOString()};
+     store.savePlaylist(nextPlaylist);
+     saveLatestMonthlyDraft(store,{...current,description,generatedAt:new Date().toISOString()});
+     return {mode:'description_updated',playlist:nextPlaylist};
+    }catch(e){
+     return reply.code(400).send({error:e instanceof Error?e.message:'更新网易云歌单简介失败，请检查登录状态'});
+    }
+   });
+  }
+  return reply.code(400).send({error:'当前方案没有新增可同步的专辑'});
+ });
+ app.post<{Params:{month:string}}>('/api/playlists/:month/prune',async(req,reply)=>{
+  const month=req.params.month;
+  const parsed=z.object({
+   keepAlbumIds:z.array(z.string().min(1).max(100)).min(1).max(50).optional(),
+   targetCount:integer(1,50).optional(),
+   syncMode:z.enum(['local_only','sync_netease','recreate_netease']).optional().default('recreate_netease')
+  }).safeParse(req.body??{});
+  if(!parsed.success)return reply.code(400).send({error:'精简参数无效'});
+  const existingPlaylist=store.playlists().find(p=>p.month===month);
+  if(!existingPlaylist)return reply.code(404).send({error:`未找到 ${month} 月度歌单`});
+  return sourceAction(reply,async()=>{
+   const settings=store.settings();
+   const allAlbums=store.albums();
+   const fitScores=computeAllAlbumFitScores(store);
+   const currentSet=new Set(existingPlaylist.albumIds);
+   const monthAlbums=allAlbums.filter(a=>currentSet.has(a.id)||a.admittedMonth===month);
+   const targetCount=parsed.data.targetCount??(settings.playlist.maxAlbumsPerMonth??12);
+   const keepAlbumIds=parsed.data.keepAlbumIds?.length
+    ? parsed.data.keepAlbumIds.filter(id=>monthAlbums.some(a=>a.id===id))
+    : rankAlbumsForMonthlyCap(store,monthAlbums,fitScores).slice(0,targetCount).map(a=>a.id);
+   if(!keepAlbumIds.length)return reply.code(400).send({error:'至少需保留 1 张专辑'});
+   const keepSet=new Set(keepAlbumIds);
+   const keptAlbums=allAlbums
+    .filter(a=>keepSet.has(a.id))
+    .sort((a,b)=>(fitScores[b.id]?.score??0)-(fitScores[a.id]?.score??0));
+   const description=await generateAiPlaylistDescription(store,month,existingPlaylist.name,keptAlbums,settings.playlist.descriptionMaxChars,aiClient);
+   if(parsed.data.syncMode==='local_only'){
+    const local=pruneMonthlyPlaylistLocal(store,month,keepAlbumIds,description);
+    return {playlist:local.playlist,removedIds:local.removedIds,modeUsed:'local_only'};
+   }
+   for(const alb of keptAlbums){
+    if(!alb.match?.tracks.length){
+     try{alb.match=await netease.match(alb,settings.lookbackDays);}catch{alb.match=null;}
+    }
+   }
+   store.saveAlbums(allAlbums);
+   const matchedKept=keptAlbums.filter(a=>Boolean(a.match?.tracks.length));
+   if(!matchedKept.length)return reply.code(400).send({error:'保留专辑在网易云暂无完整曲目匹配，未改动远端歌单'});
+   const clientObj=netease as unknown as {
+    tracks:(id:string)=>Promise<import('../shared/types.js').Track[]>;
+    create:(name:string)=>Promise<{id:string;originalId:number}>;
+    add:(id:string,ids:string[])=>Promise<void>;
+    remove?:(id:string,ids:string[])=>Promise<void>;
+    reorder:(id:string,ids:string[])=>Promise<void>;
+    describe:(id:string,desc:string)=>Promise<void>;
+    details:(id:string)=>Promise<{name:string;describe:string;trackCount:number}>;
+   };
+   const useInPlace=parsed.data.syncMode==='sync_netease'&&typeof clientObj.remove==='function';
+   const removedAlbums=monthAlbums.filter(a=>!keepSet.has(a.id));
+   const removeTrackIds=useInPlace?removedAlbums.flatMap(a=>a.match?.tracks.map(t=>t.id)??[]):undefined;
+   const preview={
+    descriptionMaxChars:settings.playlist.descriptionMaxChars,
+    description,
+    month,
+    playlistName:existingPlaylist.name,
+    albums:matchedKept,
+    trackCount:new Set(matchedKept.flatMap(a=>a.match?.tracks.map(t=>t.id)??[])).size,
+    existingPlaylist:useInPlace?existingPlaylist:null,
+    warnings:[],
+    replacePlaylist:!useInPlace,
+    ...(removeTrackIds?.length?{removeTrackIds}:{})
+   };
+   let synced:import('../shared/types.js').Playlist|null=null;
+   try{
+    synced=await executePlan(preview,clientObj,p=>{store.savePlaylist(p);},()=>{});
+   }catch(e){
+    return reply.code(400).send({error:e instanceof Error?e.message:'网易云歌单精简同步失败，请检查登录状态'});
+   }
+   if(!synced)return reply.code(500).send({error:'精简同步未返回有效歌单'});
+   const local=pruneMonthlyPlaylistLocal(store,month,matchedKept.map(a=>a.id),synced.description??description);
+   const finalPlaylist={...synced,albumIds:local.playlist.albumIds,trackCount:synced.trackCount};
+   store.savePlaylist(finalPlaylist);
+   return {
+    playlist:finalPlaylist,
+    previousPlaylistUrl:useInPlace?undefined:existingPlaylist.url,
+    removedIds:local.removedIds,
+    modeUsed:useInPlace?'sync_netease':'recreate_netease'
+   };
+  });
+ });
  app.get('/api/connection',async()=>connection);
  app.post('/api/connection/configure',async(req,reply)=>{const parsed=z.object({appId:z.string().min(1).max(256),privateKey:z.string().min(1).max(16384)}).safeParse(req.body);if(!parsed.success)return reply.code(400).send({error:'请填写开发者凭据'});connection=await netease.configure(parsed.data.appId,parsed.data.privateKey);store.setValue('netease-configured','true');return connection;});
  app.post('/api/connection/login',async()=>{connection=await netease.login();return connection;});

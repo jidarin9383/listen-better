@@ -1153,4 +1153,162 @@ describe('Ollama / AI configuration, audience+critic reviews, taste curator, and
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('enforces maxAlbumsPerMonth even without AI, backfills NetEase misses without admitting AI-held items, and supports draft edit/sync/prune & staging env', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relay-monthly-cap-prune-'));
+    const alb1 = makeAlbum('Top Act 1', 'Album 1', ['Shoegaze'], { rymScore: 4.1, aotyScore: 89 });
+    const alb2 = makeAlbum('Top Act 2', 'Album 2', ['Dream Pop'], { rymScore: 3.9, aotyScore: 86 }); // will miss on NetEase
+    const alb3 = makeAlbum('Top Act 3', 'Album 3', ['Ambient'], { rymScore: 3.85, aotyScore: 84 }); // should backfill
+    const heldAlb = makeAlbum('Held Heavy', 'Noise Slab', ['Sludge Metal'], { rymScore: 4.2, aotyScore: 90 });
+
+    const seed = new Store(dir);
+    seed.saveSettings({
+      ...defaultSettings,
+      playlist: {
+        ...defaultSettings.playlist,
+        maxAlbumsPerMonth: 2,
+        aiCurated: false,
+        aiDescription: false
+      }
+    });
+    seed.saveAlbums([alb1, alb2, alb3, heldAlb]);
+    seed.close();
+
+    // 1. Without AI, auto_sync still enforces maxAlbumsPerMonth = 2 and backfills alb3 when alb2 misses NetEase
+    let nextPlaylistSeq = 1;
+    const cmd: CommandRunner = async (args) => {
+      if (args[0] === 'search' && args[1] === 'album') {
+        const kw = args[args.indexOf('--keyword') + 1] ?? '';
+        const match = [alb1, alb3, heldAlb].find((a) => kw.includes(a.artist));
+        if (!match) return { code: 200, data: { records: [] } };
+        return {
+          code: 200,
+          data: {
+            records: [{
+              id: `ncm-${match.id}`,
+              originalId: 100,
+              name: match.title,
+              artists: [{ name: match.artist }],
+              publishTime: Date.parse(`${match.releaseDate}T00:00:00+08:00`)
+            }]
+          }
+        };
+      }
+      if (args[0] === 'album' && args[1] === 'tracks') {
+        const albumIdArg = args[args.indexOf('--albumId') + 1] ?? '';
+        return { code: 200, data: [{ id: `tr-${albumIdArg}`, originalId: 1, name: 'Track 1' }] };
+      }
+      if (args[0] === 'playlist' && args[1] === 'create') {
+        const idNum = nextPlaylistSeq++;
+        return { code: 200, data: { id: `pl-${idNum}`, originalId: 700 + idNum } };
+      }
+      if (args[0] === 'playlist' && args[1] === 'tracks') return { code: 200, data: [] };
+      if (args[0] === 'playlist' && args[1] === 'add') return { code: 200, data: {} };
+      if (args[0] === 'playlist' && args[1] === 'reorder') return { code: 200, data: {} };
+      if (args[0] === 'playlist' && args[1] === 'updateDesc') return { code: 200, data: {} };
+      if (args[0] === 'playlist' && args[1] === 'get') {
+        return { code: 200, data: { name: 'P', describe: '', trackCount: 0 } };
+      }
+      return { code: 200, data: {} };
+    };
+
+    const s1 = new Store(dir);
+    let netease = new NeteaseClient(dir, { command: cmd });
+    // Use a lightweight custom Target that tracks written tracks cleanly for executePlan validation
+    const tracksMap = new Map<string, { id: string; originalId: number; name: string }[]>();
+    const descMap = new Map<string, string>();
+    const cmdFull: CommandRunner = async (args) => {
+      if (args[0] === 'playlist' && args[1] === 'create') {
+        const idNum = nextPlaylistSeq++;
+        const pid = `pl-${idNum}`;
+        tracksMap.set(pid, []);
+        return { code: 200, data: { id: pid, originalId: 700 + idNum } };
+      }
+      if (args[0] === 'playlist' && args[1] === 'tracks') {
+        const pid = args[args.indexOf('--playlistId') + 1]!;
+        return { code: 200, data: tracksMap.get(pid) ?? [] };
+      }
+      if (args[0] === 'playlist' && args[1] === 'add') {
+        const pid = args[args.indexOf('--playlistId') + 1]!;
+        const ids = JSON.parse(args[args.indexOf('--songIdList') + 1]!) as string[];
+        const cur = tracksMap.get(pid) ?? [];
+        tracksMap.set(pid, [...cur, ...ids.map((id, i) => ({ id, originalId: 10 + i, name: id }))]);
+        return { code: 200, data: {} };
+      }
+      if (args[0] === 'playlist' && args[1] === 'reorder') {
+        const pid = args[args.indexOf('--playlistId') + 1]!;
+        const ids = JSON.parse(args[args.indexOf('--trackIds') + 1]!) as string[];
+        const cur = tracksMap.get(pid) ?? [];
+        tracksMap.set(pid, ids.map((id) => cur.find((t) => t.id === id)!));
+        return { code: 200, data: {} };
+      }
+      if (args[0] === 'playlist' && args[1] === 'updateDesc') {
+        const pid = args[args.indexOf('--playlistId') + 1]!;
+        descMap.set(pid, args[args.indexOf('--desc') + 1] ?? '');
+        return { code: 200, data: {} };
+      }
+      if (args[0] === 'playlist' && args[1] === 'get') {
+        const pid = args[args.indexOf('--playlistId') + 1]!;
+        return { code: 200, data: { name: 'P', describe: descMap.get(pid) ?? '', trackCount: (tracksMap.get(pid) ?? []).length } };
+      }
+      return cmd(args);
+    };
+    await netease.close();
+    netease = new NeteaseClient(dir, { command: cmdFull });
+    const runner = new Runner(s1, { refresh: vi.fn() }, netease);
+    runner.start('auto_sync');
+    await runner.wait();
+    const plsAfterCap = s1.playlists();
+    expect(plsAfterCap).toHaveLength(1);
+    expect(plsAfterCap[0]!.albumIds).toHaveLength(2);
+    expect(plsAfterCap[0]!.albumIds).not.toContain(alb2.id); // alb2 missed NetEase -> backfilled cleanly
+    await netease.close();
+    s1.close();
+
+    // 2. Test staging env flag, draft edit, and prune endpoint
+    const prevEnv = process.env.LISTEN_BETTER_ENV;
+    process.env.LISTEN_BETTER_ENV = 'staging';
+    const neteaseApp = new NeteaseClient(dir, { command: cmdFull });
+    const app = await createApp({ dataDir: dir, scheduler: false, netease: neteaseApp });
+    try {
+      const health = (await app.inject({ url: '/api/health' })).json();
+      expect(health.env).toBe('staging');
+      const session = (await app.inject({ url: '/api/session' })).json();
+      expect(session.env).toBe('staging');
+
+      const setup = await app.inject({ method: 'POST', url: '/api/setup', payload: { password: 'prune-test-password' } });
+      const cookie = setup.headers['set-cookie'] as string;
+
+      // Preview -> PUT /api/playlists/draft -> prune to 1 album
+      const pRes = await app.inject({ method: 'POST', url: '/api/playlists/preview-ai', headers: { cookie }, payload: {} });
+      expect(pRes.statusCode).toBe(200);
+      const draftIdList = pRes.json().draft.admitted.map((x: { albumId: string }) => x.albumId);
+      const editRes = await app.inject({
+        method: 'PUT',
+        url: '/api/playlists/draft',
+        headers: { cookie },
+        payload: { admittedIds: draftIdList, description: '人工调整后的测试月单导语，简洁连贯。' }
+      });
+      expect(editRes.statusCode).toBe(200);
+      expect(editRes.json().draft.manualOverrides).toBe(true);
+      expect(editRes.json().draft.description).toContain('人工调整');
+
+      const month = plsAfterCap[0]!.month;
+      const pruneRes = await app.inject({
+        method: 'POST',
+        url: `/api/playlists/${month}/prune`,
+        headers: { cookie },
+        payload: { targetCount: 1, syncMode: 'recreate_netease' }
+      });
+      expect(pruneRes.statusCode).toBe(200);
+      expect(pruneRes.json().playlist.albumIds).toHaveLength(1);
+      expect(pruneRes.json().removedIds).toHaveLength(1);
+      expect(pruneRes.json().modeUsed).toBe('recreate_netease');
+    } finally {
+      if (prevEnv === undefined) delete process.env.LISTEN_BETTER_ENV;
+      else process.env.LISTEN_BETTER_ENV = prevEnv;
+      await app.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

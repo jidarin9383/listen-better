@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, ChevronDown, ChevronUp, ExternalLink, RefreshCw, Sparkles } from 'lucide-react';
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from '@/components/ui/select';
 import type { PersonalOverview } from '../shared/personal';
 import type { Album, ConnectionStatus, ListeningStatus, Playlist } from '../shared/types';
 import { AlbumCard, type StatusUpdateOptions } from './AlbumCard';
@@ -40,6 +41,7 @@ export function ForYouPage({
 }: Props) {
   const [tasteOpen, setTasteOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [sortBy, setSortBy] = useState<'fit' | 'explore' | 'releaseDate' | 'topScore'>('fit');
   const [inspectedId, setInspectedId] = useState<string | null>(null);
   const isWide = useIsWideDesktop(1120);
   const autoGenAttemptedRef = useRef(false);
@@ -49,6 +51,7 @@ export function ForYouPage({
   const latestSet = personal?.recommendations[0];
   const profile = personal?.profile;
   const persona = personal?.persona ?? latestSet?.persona ?? null;
+  const fitScores = personal?.fitScores;
 
   useEffect(() => {
     if (personal && (!latestSet || !latestSet.items.length) && activeSelected.length > 0 && !autoGenAttemptedRef.current) {
@@ -63,24 +66,83 @@ export function ForYouPage({
   const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
   const activePlaylist = playlists.find((p) => p.month === currentMonth) ?? playlists[0] ?? null;
 
-  const liveById = new Map(albums.map((a) => [a.id, a]));
-  const weeklyItems =
-    latestSet && latestSet.items.length > 0
-      ? latestSet.items
-          .map((item) => ({
-            album: liveById.get(item.album.id) ?? item.album,
-            slotType: item.slotType,
-            reason: item.reasons.find((r) => !/^(?:AOTY|RYM|Pitchfork|公开口碑)/.test(r)) ?? item.reasons[0]
-          }))
-          .filter((x) => !x.album.excluded)
-      : activeSelected.slice(0, 10).map((album) => ({
-          album,
-          slotType: 'preference' as const,
-          reason: undefined
-        }));
+  const liveById = useMemo(() => new Map(albums.map((a) => [a.id, a])), [albums]);
+  const normalizedMaxScore = (a: Album): number => {
+    const scores = a.sources
+      .filter((s) => s.status === 'ok' && s.score !== null && s.scale > 0)
+      .map((s) => (s.score! / s.scale) * 100);
+    return scores.length ? Math.max(...scores) : 0;
+  };
 
-  const weeklyIds = new Set(weeklyItems.map((x) => x.album.id));
-  const moreAlbums = activeSelected.filter((a) => !weeklyIds.has(a.id)).slice(0, 6);
+  const weeklyItems = useMemo(() => {
+    const base =
+      latestSet && latestSet.items.length > 0
+        ? latestSet.items
+            .map((item) => {
+              const album = liveById.get(item.album.id) ?? item.album;
+              const liveFit = fitScores?.[album.id]?.score;
+              const fitScore = typeof liveFit === 'number' ? liveFit : item.matchIndex;
+              return {
+                album,
+                slotType: item.slotType,
+                rank: item.rank,
+                fitScore,
+                fitTier: fitScores?.[album.id]?.tier,
+                reason: item.reasons.find((r) => !/^(?:AOTY|RYM|Pitchfork|公开口碑)/.test(r)) ?? item.reasons[0]
+              };
+            })
+            .filter((x) => !x.album.excluded)
+        : [...activeSelected]
+            .sort((a, b) => (fitScores?.[b.id]?.score ?? 0) - (fitScores?.[a.id]?.score ?? 0))
+            .slice(0, 10)
+            .map((album, idx) => ({
+              album,
+              slotType: 'preference' as const,
+              rank: idx + 1,
+              fitScore: fitScores?.[album.id]?.score,
+              fitTier: fitScores?.[album.id]?.tier,
+              reason: undefined
+            }));
+
+    return [...base].sort((a, b) => {
+      if (sortBy === 'fit') {
+        const slotDiff = (a.slotType === 'preference' ? 0 : 1) - (b.slotType === 'preference' ? 0 : 1);
+        const fitDiff = (b.fitScore ?? 0) - (a.fitScore ?? 0);
+        if (fitDiff !== 0) return fitDiff;
+        if (slotDiff !== 0) return slotDiff;
+        return a.rank - b.rank;
+      }
+      if (sortBy === 'explore') {
+        const slotDiff = (a.slotType === 'exploration' ? 0 : 1) - (b.slotType === 'exploration' ? 0 : 1);
+        if (slotDiff !== 0) return slotDiff;
+        const fitDiff = (b.fitScore ?? 0) - (a.fitScore ?? 0);
+        if (fitDiff !== 0) return fitDiff;
+        return a.rank - b.rank;
+      }
+      if (sortBy === 'releaseDate') {
+        const dateDiff = (b.album.releaseDate || '').localeCompare(a.album.releaseDate || '');
+        if (dateDiff !== 0) return dateDiff;
+      } else if (sortBy === 'topScore') {
+        const scoreDiff = normalizedMaxScore(b.album) - normalizedMaxScore(a.album);
+        if (scoreDiff !== 0) return scoreDiff;
+      }
+      return (b.fitScore ?? 0) - (a.fitScore ?? 0) || a.rank - b.rank;
+    });
+  }, [latestSet, liveById, fitScores, activeSelected, sortBy]);
+
+  const weeklyIds = useMemo(() => new Set(weeklyItems.map((x) => x.album.id)), [weeklyItems]);
+  const moreAlbums = useMemo(
+    () =>
+      [...activeSelected]
+        .filter((a) => !weeklyIds.has(a.id))
+        .sort(
+          (a, b) =>
+            (fitScores?.[b.id]?.score ?? 0) - (fitScores?.[a.id]?.score ?? 0) ||
+            (b.releaseDate || '').localeCompare(a.releaseDate || '')
+        )
+        .slice(0, 6),
+    [activeSelected, weeklyIds, fitScores]
+  );
 
   const allEntries = useMemo(
     () => [
@@ -88,16 +150,18 @@ export function ForYouPage({
         album: x.album,
         slotType: x.slotType,
         recommendationSetId: latestSet?.id,
-        reason: x.reason
+        reason: x.reason,
+        fitScore: x.fitScore
       })),
       ...moreAlbums.map((album) => ({
         album,
         slotType: undefined,
         recommendationSetId: undefined,
-        reason: undefined
+        reason: undefined,
+        fitScore: fitScores?.[album.id]?.score
       }))
     ],
-    [weeklyItems, moreAlbums, latestSet?.id]
+    [weeklyItems, moreAlbums, latestSet?.id, fitScores]
   );
   const entryMap = useMemo(() => new Map(allEntries.map((e) => [e.album.id, e])), [allEntries]);
   const allAlbumIds = useMemo(() => allEntries.map((e) => e.album.id), [allEntries]);
@@ -366,33 +430,63 @@ export function ForYouPage({
               </span>
             )}
           </div>
-          {activeSelected.length > 0 && (
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={refreshing || !!busy}
-              onClick={() => {
-                setRefreshing(true);
-                void request('/recommendations/generate', {})
-                  .then(() => onPersonalUpdated())
-                  .finally(() => setRefreshing(false));
-              }}
-            >
-              <RefreshCw size={13} className={refreshing ? 'spin' : undefined} />
-              <span>{refreshing ? '更新中…' : '换一批'}</span>
-            </button>
-          )}
+          <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
+            {weeklyItems.length > 0 && (
+              <Select
+                value={sortBy}
+                onValueChange={(value) => {
+                  if (value) setSortBy(value as 'fit' | 'explore' | 'releaseDate' | 'topScore');
+                }}
+              >
+                <SelectTrigger size="sm" aria-label="推荐排序方式" className="w-auto min-w-[146px] bg-card font-medium">
+                  <SelectValue>
+                    {sortBy === 'fit'
+                      ? '按推荐度（契合优先）'
+                      : sortBy === 'explore'
+                        ? '探索发现优先'
+                        : sortBy === 'releaseDate'
+                          ? '按最新发布'
+                          : '按跨站高分'}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  <SelectItem value="fit">按推荐度（契合优先）</SelectItem>
+                  <SelectItem value="explore">探索发现优先</SelectItem>
+                  <SelectItem value="releaseDate">按最新发布</SelectItem>
+                  <SelectItem value="topScore">按跨站高分</SelectItem>
+                </SelectPopup>
+              </Select>
+            )}
+            {activeSelected.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={refreshing || !!busy}
+                onClick={() => {
+                  setRefreshing(true);
+                  void request('/recommendations/generate', {})
+                    .then(() => onPersonalUpdated())
+                    .finally(() => setRefreshing(false));
+                }}
+              >
+                <RefreshCw size={13} className={refreshing ? 'spin' : undefined} />
+                <span>{refreshing ? '更新中…' : '换一批'}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {weeklyItems.length > 0 ? (
           <div className="clean-card-grid">
-            {weeklyItems.map(({ album, slotType, reason }) => (
+            {weeklyItems.map(({ album, slotType, reason, fitScore, fitTier }) => (
               <AlbumCard
                 key={album.id}
                 album={album}
                 slotType={slotType}
                 recommendationSetId={latestSet?.id}
                 reason={reason}
+                fitScore={fitScore}
+                fitTier={fitTier}
                 aiEnabled={personal?.aiEnabled}
                 busyKey={busy}
                 isFocused={focusedId === album.id}
@@ -435,6 +529,8 @@ export function ForYouPage({
               <AlbumCard
                 key={album.id}
                 album={album}
+                fitScore={fitScores?.[album.id]?.score}
+                fitTier={fitScores?.[album.id]?.tier}
                 aiEnabled={personal?.aiEnabled}
                 busyKey={busy}
                 isFocused={focusedId === album.id}
@@ -458,6 +554,8 @@ export function ForYouPage({
           slotType={inspectedEntry.slotType}
           recommendationSetId={inspectedEntry.recommendationSetId}
           reason={inspectedEntry.reason}
+          fitScore={inspectedEntry.fitScore}
+          fitSummary={fitScores?.[inspectedEntry.album.id]}
           aiEnabled={personal?.aiEnabled}
           busyKey={busy}
           request={request}

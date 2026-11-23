@@ -2,15 +2,18 @@ services:
   listen-better:
     build: .
     ports:
-      - "3210:3210"
+      - "${LISTEN_BETTER_PORT:-3210}:3210"
     environment:
       LISTEN_BETTER_DATA_DIR: /data
+      LISTEN_BETTER_ENV: "${LISTEN_BETTER_ENV:-production}"
+      LISTEN_BETTER_STAGING_ALLOW_EXTERNAL_WRITES: "${LISTEN_BETTER_STAGING_ALLOW_EXTERNAL_WRITES:-false}"
       TRUST_PROXY: "${TRUST_PROXY:-false}"
+      TZ: "${TZ:-Asia/Shanghai}"
       HTTP_PROXY: "${HTTP_PROXY:-}"
       HTTPS_PROXY: "${HTTPS_PROXY:-}"
       NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1}"
     volumes:
-      - listen-better-data:/data
+      - "${LISTEN_BETTER_DATA_HOST_DIR:-./data}:/data"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3210/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
@@ -18,5 +21,3 @@ services:
       retries: 3
       start_period: 15s
     restart: unless-stopped
-volumes:
-  listen-better-data:
