@@ -44,11 +44,11 @@
   const SITE_CONTENT_SELECTOR =
     '.page_charts_section_charts_item, .albumListRow, .albumBlock, .album_title, h1.release_title, table.album_info, .albumTitle, .albumUserScore, [data-testid="ReviewPage"], main a[href^="/reviews/albums/"], .ch-item, .review-row, table.best, .album_block, ol.album_list, .subject-item, tr.item, p.entry, #mainpic, .aotd-image, .list-article, [class*="PostCard_"], .post-card, .review-card, article';
   const TURNSTILE_SELECTOR =
-    '#turnstile-wrapper, .cf-turnstile, iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"]';
+    '#turnstile-wrapper, .cf-turnstile, iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"], input[id^="cf-chl-widget-"], .ray-id, a[href*="cloudflare.com"][href*="utm_source=challenge"]';
   const CHALLENGE_TITLE_RE =
     /just a moment|verify you are human|checking your browser|attention required|请稍候|請稍候|请稍等|請稍等|正在检查您的浏览器|正在檢查您的瀏覽器|安全验证|安全驗證/i;
   const CHALLENGE_BODY_RE =
-    /verify (?:you are|that you are) human|checking if the site connection is secure|performing security verification|complete the security check|ip address is temporarily blocked|too many requests|请验证您是真人|确认您是真人|验证您(?:是否)?是真人|正在验证您(?:是否)?是真人|請驗證您是真人|驗證您是人類|請確認您是真人|確認您是真人|正在检查您的浏览器|正在檢查您的瀏覽器|需要检查您的连接安全性|需要檢查您的連線安全性|安全验证|安全驗證/i;
+    /verify (?:you are|that you are) human|checking if the site connection is secure|performing security verification|complete the security check|ip address is temporarily blocked|too many requests|sorry, you have been blocked|you are unable to access|enable javascript and cookies|why have i been blocked|请验证您是真人|确认您是真人|验证您(?:是否)?是真人|正在验证您(?:是否)?是真人|請驗證您是真人|驗證您是人類|請確認您是真人|確認您是真人|正在检查您的浏览器|正在檢查您的瀏覽器|需要检查您的连接安全性|需要檢查您的連線安全性|安全验证|安全驗證|防护恶意自动程序|不是自动程序|正在进行安全验证/i;
 
   const hasSiteContent = () => !!document.querySelector(SITE_CONTENT_SELECTOR);
   const challenged = () => {

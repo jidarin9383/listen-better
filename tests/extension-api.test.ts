@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../server/app.js';
-import { capturableSource } from '../server/extension.js';
+import { capturableSource, resolveTarget } from '../server/extension.js';
 import { SourceService } from '../server/sources/index.js';
 import { Store } from '../server/store.js';
 import { aotyChart, rymChart } from './fixtures/charts.js';
@@ -140,4 +140,12 @@ it('captures Pitchfork review index pages through /api/ext/capture and updates s
   const albums=(await t.app.inject({url:'/api/albums',headers:{cookie:t.cookie}})).json();
   expect(albums[0]).toMatchObject({artist:'Stars',title:'Moon',coverUrl:'https://media.pitchfork.com/photos/moon.jpg'});
  }finally{await t.done();}
+});
+
+it('resolves rolling RYM recent date-range placeholders and accepts them as capturable charts',()=>{
+ const ref=new Date('2026-11-27T12:00:00Z');
+ const resolved45=resolveTarget('https://rateyourmusic.com/charts/top/album/{recent45d}/',ref);
+ expect(resolved45).toBe('https://rateyourmusic.com/charts/top/album/2026.10.13-2026.11.27/');
+ expect(resolveTarget('https://rateyourmusic.com/charts/top/album/{recent30d}/',ref)).toBe('https://rateyourmusic.com/charts/top/album/2026.10.28-2026.11.27/');
+ expect(capturableSource(resolved45)).toBe('rym');
 });

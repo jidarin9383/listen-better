@@ -45,6 +45,9 @@ function defaultLabelForUrl(rawUrl: string): string {
         return p ? `AOTY 用户榜 第 ${p} 页` : 'AOTY 用户高分榜';
       }
       if (matched.sourceId === 'rym') {
+        if (rawUrl.includes('{recent') || /\/\d{4}\.\d{2}\.\d{2}-\d{4}\.\d{2}\.\d{2}\//.test(path)) {
+          return 'RYM 近期新专高分榜';
+        }
         const seg = path.includes('/popular/') ? '流行榜' : path.includes('/esoteric/') ? '小众榜' : 'Top 榜';
         const pageMatch = /\/(\d+)\/?$/.exec(path);
         return `RYM ${seg}${pageMatch ? ` 第 ${pageMatch[1]} 页` : ''}`;

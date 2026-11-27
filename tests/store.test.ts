@@ -1,6 +1,6 @@
 import { it,expect } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
-import { Store, DB_FILENAME, LEGACY_DB_FILENAME } from '../server/store.js';
+import { Store, DB_FILENAME, LEGACY_DB_FILENAME, MAX_STORED_RUNS, MAX_STORED_RUN_PREVIEWS } from '../server/store.js';
 import { defaultSettings } from '../server/policy.js';
 import { existsSync,mkdtempSync,rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -30,5 +30,41 @@ it('uses listen-better.sqlite for fresh installs and keeps reading an existing a
   }finally{
     rmSync(freshDir,{recursive:true,force:true});
     rmSync(legacyDir,{recursive:true,force:true});
+  }
+});
+
+it('compacts stored runs to cap count/previews and shrinks oversized legacy runs on startup',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'listen-better-runs-compact-'));
+  try{
+    let db=new Store(dir);
+    const bigPreview={month:'2026-11',playlistName:'List',existingPlaylist:null,albums:[],albumCount:0,trackCount:0,warnings:[],description:'x'.repeat(2000)};
+    for(let i=0;i<MAX_STORED_RUNS+10;i++){
+      db.saveRun({id:`r-${i}`,mode:'auto_sync',status:'succeeded',stage:'complete',message:'ok',startedAt:`2026-11-27T00:00:${String(i%60).padStart(2,'0')}Z`,logs:[],preview:bigPreview});
+    }
+    const afterSave=db.runs();
+    expect(afterSave).toHaveLength(MAX_STORED_RUNS);
+    expect(afterSave.filter((r)=>Boolean(r.preview))).toHaveLength(MAX_STORED_RUN_PREVIEWS);
+    expect(afterSave[0]?.preview).toBeDefined();
+    expect(afterSave[1]?.preview).toBeDefined();
+    expect(afterSave[2]?.preview).toBeUndefined();
+    db.close();
+
+    // Seed an oversized >200 KB runs payload directly in SQLite and verify Store compacts on open
+    const seed=new DatabaseSync(join(dir,DB_FILENAME));
+    const bloated=Array.from({length:80},(_,i)=>({
+      id:`legacy-${i}`,mode:'auto_sync',status:'succeeded',stage:'complete',message:'ok',startedAt:'2026-11-27T00:00:00Z',logs:[],
+      preview:{month:'2026-11',playlistName:'List',existingPlaylist:null,albums:[],albumCount:0,trackCount:0,warnings:[],description:'z'.repeat(4000)}
+    }));
+    seed.prepare("INSERT INTO config(key,value) VALUES('runs',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(bloated));
+    seed.close();
+
+    db=new Store(dir);
+    const compacted=db.runs();
+    expect(compacted).toHaveLength(MAX_STORED_RUNS);
+    expect(compacted.filter((r)=>Boolean(r.preview))).toHaveLength(MAX_STORED_RUN_PREVIEWS);
+    expect((db.getValue('runs')??'').length).toBeLessThan(50_000);
+    db.close();
+  }finally{
+    rmSync(dir,{recursive:true,force:true});
   }
 });

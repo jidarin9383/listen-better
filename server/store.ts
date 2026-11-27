@@ -7,6 +7,21 @@ import { runMigrations } from './db/migrations.js';
 
 export const DB_FILENAME = 'listen-better.sqlite';
 export const LEGACY_DB_FILENAME = 'album-relay.sqlite';
+export const MAX_STORED_RUNS = 60;
+export const MAX_STORED_RUN_PREVIEWS = 2;
+
+export function compactRuns(runs: Run[]): Run[] {
+  let previewsKept = 0;
+  return runs.slice(0, MAX_STORED_RUNS).map((run) => {
+    if (!run.preview) return run;
+    if (previewsKept < MAX_STORED_RUN_PREVIEWS) {
+      previewsKept++;
+      return run;
+    }
+    const { preview: _preview, ...rest } = run;
+    return rest;
+  });
+}
 
 export function resolveDbPath(dir: string): string {
  const current = join(dir, DB_FILENAME);
@@ -18,7 +33,7 @@ export function resolveDbPath(dir: string): string {
 
 export class Store {
  private db:DatabaseSync;
- constructor(dir:string){mkdirSync(dir,{recursive:true,mode:0o700});this.db=new DatabaseSync(resolveDbPath(dir));this.db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS job_lock (id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL);');runMigrations(this.db,dir,this.albums());}
+ constructor(dir:string){mkdirSync(dir,{recursive:true,mode:0o700});this.db=new DatabaseSync(resolveDbPath(dir));this.db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS job_lock (id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL);');runMigrations(this.db,dir,this.albums());const runsLen=(this.db.prepare("SELECT length(value) AS len FROM config WHERE key = 'runs'").get() as {len?:number}|undefined)?.len??0;if(runsLen>200_000){this.setValue('runs',JSON.stringify(compactRuns(this.runs())));this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');}}
  get database():DatabaseSync{return this.db;}
  settings():Settings {const r=this.db.prepare('SELECT value FROM config WHERE key=?').get('settings') as {value:string}|undefined;return r?JSON.parse(r.value) as Settings:structuredClone(defaultSettings)}
  saveSettings(settings:Settings):void{this.db.prepare('INSERT INTO config(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('settings',JSON.stringify(settings))}
@@ -40,7 +55,7 @@ export class Store {
  playlists():Playlist[]{return this.list<Playlist>('playlists')}
  savePlaylist(playlist:Playlist):void{const current=this.playlists().filter(p=>p.month!==playlist.month);current.push(playlist);this.setValue('playlists',JSON.stringify(current))}
  runs():Run[]{return this.list<Run>('runs')}
- saveRun(run:Run):void{const current=this.runs().filter(r=>r.id!==run.id);current.unshift(run);this.setValue('runs',JSON.stringify(current.slice(0,500)))}
+ saveRun(run:Run):void{const current=this.runs().filter(r=>r.id!==run.id);current.unshift(run);this.setValue('runs',JSON.stringify(compactRuns(current)))}
  sourceStatuses():SourceStatus[]{return this.list<SourceStatus>('sources')}
  saveSourceStatuses(statuses:SourceStatus[]):void{this.setValue('sources',JSON.stringify(statuses))}
  transaction<T>(operation:()=>T):T{this.db.exec('BEGIN IMMEDIATE');try{const result=operation();this.db.exec('COMMIT');return result;}catch(e){this.db.exec('ROLLBACK');throw e;}}

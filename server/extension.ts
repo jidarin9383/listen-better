@@ -55,7 +55,16 @@ export function capturableSource(value:string, customOrigins?: Set<string>):Sour
  }
  return null;
 }
-export const resolveTarget=(template:string,now=new Date())=>template.replaceAll('{year}',String(now.getFullYear()));
+const formatRymDateRange = (now: Date, days: number): string => {
+  const end = now.toISOString().slice(0, 10).replaceAll('-', '.');
+  const start = new Date(now.getTime() - days * 86_400_000).toISOString().slice(0, 10).replaceAll('-', '.');
+  return `${start}-${end}`;
+};
+
+export const resolveTarget=(template:string,now=new Date())=>template
+  .replaceAll('{year}',String(now.getFullYear()))
+  .replaceAll('{recent45d}',formatRymDateRange(now,45))
+  .replaceAll('{recent30d}',formatRymDateRange(now,30));
 
 export function selectDetailBackfillTargets(
  albums: Album[],

@@ -297,5 +297,33 @@ export const BUILTIN_PATROL_PRESETS: PatrolPreset[] = [
       cadence: 'daily',
       parserMode: 'builtin'
     }
+  },
+  {
+    id: 'preset-rym-recent',
+    label: 'RYM 近期新专高分榜（45天）',
+    description: '按近 45 天动态日期范围抓取 RYM 最新高分专辑，避免年度总榜滞后',
+    target: {
+      label: 'RYM 近期新专高分榜',
+      url: 'https://rateyourmusic.com/charts/top/album/{recent45d}/',
+      sourceId: 'rym',
+      transport: 'extension',
+      enabled: true,
+      cadence: 'daily',
+      parserMode: 'builtin'
+    }
+  },
+  {
+    id: 'preset-aoty-must-hear',
+    label: 'AOTY Must Hear 近期精选',
+    description: 'AOTY 近期高分必听专辑，新发高分专辑可第一时间入榜',
+    target: {
+      label: 'AOTY Must Hear',
+      url: 'https://www.albumoftheyear.org/must-hear/',
+      sourceId: 'aoty',
+      transport: 'extension',
+      enabled: true,
+      cadence: 'daily',
+      parserMode: 'builtin'
+    }
   }
 ];

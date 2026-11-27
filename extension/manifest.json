@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Listen Better Capture",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Sends music ratings, editorial picks, and registered patrol album pages you open in Chrome to your own Listen Better library.",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "alarms", "scripting"],

@@ -28,7 +28,7 @@ function canonical(value:string, origin:string, pattern:RegExp, pageParam?:strin
 }
 const clean=(value:string)=>value.replace(/\s+/g,' ').trim();
 const INTERSTITIAL_SELECTOR = '#challenge-form, #challenge-running, #cf-challenge-running, #challenge-stage, .cf-browser-verification, #challenge-error-text, #challenge-body-text, #cf-wrapper';
-const TURNSTILE_SELECTOR = '#turnstile-wrapper, .cf-turnstile, iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"]';
+const TURNSTILE_SELECTOR = '#turnstile-wrapper, .cf-turnstile, iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"], input[id^="cf-chl-widget-"], .ray-id, a[href*="cloudflare.com"][href*="utm_source=challenge"]';
 const CHALLENGE_ERROR = '当前页面仍需要验证，请在独立浏览器中完成后再收录';
 function assertNotChallenge($: ReturnType<typeof load>): void {
  if ($(INTERSTITIAL_SELECTOR).length > 0 || isChallenge($.root().text(), 200)) {
@@ -46,9 +46,11 @@ export function parseChart(source:'rym'|'aoty',html:string,pageUrl:string):Chart
  const page=canonical(pageUrl,origin,source==='rym'?/^\/charts\/(top|popular|esoteric)\/album\//:AOTY_CHART_RE,source==='aoty'?'p':undefined);
  const $=load(html);$('script,style,noscript').remove();
  assertNotChallenge($);
+ const pageTitle=clean($('title').text()).slice(0,120);
  const localeText=(node:ReturnType<typeof $>)=>clean(node.find('.ui_name_locale_original').first().text()||node.find('.ui_name_locale').first().text()||node.text());
  const observedAt=new Date().toISOString(),warnings:string[]=[],records=new Map<string,Album>();
  const rows=$(source==='rym'?'.page_charts_section_charts_item.object_release':'.albumListRow, .albumBlock').toArray();
+ let sampleError='';
  if(rows.length>60)warnings.push('本次只收录当前页面的前 60 个条目');
  for(const el of rows.slice(0,60)){
   const row=$(el);
@@ -115,10 +117,11 @@ export function parseChart(source:'rym'|'aoty',html:string,pageUrl:string):Chart
    const url=canonical(href,origin,source==='rym'?/^\/release\/album\/[^/]+\/[^/]+\/?$/:/^\/album\/\d+[^/]*\.php$/);
    const votes=parseVotes(votesDisplay),votesApproximate=/\d\s*[km]\b/i.test(votesDisplay);
    records.set(url,{id:albumId(artist,title),artist,title,releaseDate:parseReleaseDate(released),format,...(coverUrl?{coverUrl}:{}),genres,...(descriptors.length?{descriptors}:{}),...(capturedLinks?{capturedLinks}:{}),excluded:false,sources:[{source,url,score,scale,votes,votesDisplay,votesApproximate,...(isCriticFallback?{criticScore:score,...(votes!==null?{criticVotes:votes}:{})}:{}),observedAt,status:'ok',collectionMethod:'browser-capture',sourcePageUrl:page,...(descriptors.length?{descriptors}:{})}]});
-  }catch{warnings.push('一个条目无法可靠识别，已跳过；可打开专辑页核对身份与格式');}
+  }catch(err){if(!sampleError)sampleError=err instanceof Error?err.message:String(err);warnings.push('一个条目无法可靠识别，已跳过；可打开专辑页核对身份与格式');}
  }
  if(!records.size){
-  if(hasTurnstileWidget($))throw new CaptureError(CHALLENGE_ERROR);
+  if(hasTurnstileWidget($)||isChallenge(html,200))throw new CaptureError(CHALLENGE_ERROR);
+  console.warn(`[capture] parseChart 0 records source=${source} page=${page} rows=${rows.length} title="${pageTitle}"${sampleError?` sampleError="${sampleError}"`:''}`);
   throw new CaptureError('未找到可收录的用户评分榜单。请打开 RYM 专辑榜或 AOTY 评分榜后重试');
  }
  return {source,pageUrl:page,observedAt,albums:[...records.values()],warnings};

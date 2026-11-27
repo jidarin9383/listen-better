@@ -418,7 +418,6 @@ export class Runner {
             ? albums.map((album) => isDismissed(album) ? { ...album, excluded: true } : album)
             : albums;
           const preview = planSync(planningAlbums, settings, this.store.playlists(), new Date(), effectiveSelection, fitScores);
-          run.preview = preview;
           if (run.mode === 'auto_sync') {
             const fresh = preview.albums.filter(
               (a) => !a.admittedMonth && !preview.existingPlaylist?.albumIds.includes(a.id) && Boolean(a.match?.tracks.length)
@@ -429,6 +428,7 @@ export class Runner {
               this.log(run, incomplete ? '部分专辑匹配失败，暂无可自动同步的新增专辑' : '暂无新增待同步专辑', incomplete ? 'warning' : 'info');
               return;
             }
+            run.preview = preview;
             run.stage = 'write';
             this.log(run, '自动写入当月网易云歌单');
             await writeToNetease(preview, this.store.albums(), aiCuration);
@@ -437,6 +437,7 @@ export class Runner {
             this.log(run, incomplete ? '部分新专已完成同步，个别曲目匹配失败' : '已自动同步至当月歌单', incomplete ? 'warning' : 'info');
             return;
           }
+          run.preview = preview;
           this.store.setValue(
             'latest-preview',
             JSON.stringify({

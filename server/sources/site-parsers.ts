@@ -17,7 +17,7 @@ import {
 const INTERSTITIAL_SELECTOR =
   '#challenge-form, #challenge-running, #cf-challenge-running, #challenge-stage, .cf-browser-verification, #challenge-error-text, #challenge-body-text, #cf-wrapper';
 const TURNSTILE_SELECTOR =
-  '#turnstile-wrapper, .cf-turnstile, iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"]';
+  '#turnstile-wrapper, .cf-turnstile, iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"], input[id^="cf-chl-widget-"], .ray-id, a[href*="cloudflare.com"][href*="utm_source=challenge"]';
 const CHALLENGE_ERROR = '当前页面仍需要验证，请在独立浏览器中完成后再收录';
 
 const clean = (value: string): string => value.replace(/\s+/g, ' ').trim();

@@ -86,3 +86,16 @@ it('auto_sync evaluates, matches and writes the playlist in one run without prio
  expect(x.store.albums().find(al=>al.id==='a')?.admittedMonth).toMatch(/^\d{4}-\d{2}$/);
  expect(x.store.playlists()[0]?.albumIds).toEqual(['a']);
 });
+
+it('omits run.preview on no-op auto_sync runs when there are no fresh albums to add',async()=>{
+ const x=setup();
+ const admitted={...selected(),id:'admitted-1',admittedMonth:'2026-11'};
+ x.store.saveAlbums([admitted]);
+ const run=x.runner.start('auto_sync');
+ await x.runner.wait();
+ const saved=x.store.runs().find((r)=>r.id===run.id);
+ expect(saved?.status).toBe('succeeded');
+ expect(saved?.message).toBe('暂无新增待同步专辑');
+ expect(saved?.preview).toBeUndefined();
+ expect(x.netease.sync).not.toHaveBeenCalled();
+});
