@@ -1,80 +1,69 @@
-# Listen Better（听点好的）
+# 听点好的 · Listen Better
 
-Listen Better（听点好的）is a self-hosted album discovery and curation tool for picky ears—built around serious music criticism rather than mainstream pop charts. It collects public AOTY, Rate Your Music and Pitchfork ratings through a paired Chrome extension, calibrates independent releases against your personal taste with optional AI judgment, and syncs qualifying albums to NetEase Cloud Music. Album cards show NetEase, Spotify and YouTube Music listening links in that order. Spotify and YouTube Music are playback destinations.
+[中文](#中文) · [English](#english)
 
-**Development preview.** Listen Better runs on a Mac or as a Docker Compose service, with optional local AI through Ollama, Gemini, or an OpenAI-compatible endpoint. It works without Codex or paid conversion services. See the [verification ledger](docs/verification.md) for local checks and the remaining live checks.
+---
 
-## Requirements
+## 中文
 
-- Node.js 24+ and npm, or Docker Engine and Compose.
-- Internet access to the rating sites and NetEase Music.
-- A NetEase Music developer account and the official CLI credentials to sync playlists.
-- Chrome and the Listen Better server must be running for scheduled capture.
+> 给挑剔耳朵准备的私人新专选片室。
 
-## Local development
+流媒体算法越来越擅长喂给你「不会切歌的背景音」，却越来越难让你遇到一张想从第一首安静听到最后一首的新专辑。
 
-```sh
-npm ci
-npm run build
-npm start
-```
+真正还在认真讨论整张唱片的地方——RYM、AOTY、Pitchfork、Bandcamp Daily、The Quietus、Stereogum、豆瓣——散落在各处。想找点真正好的新音乐，往往意味着挨个翻榜单、看乐评，再去播放器里一张张手动搜索；折腾半小时还没开始听，最后又退回去放那几张听熟的老唱片。就算好不容易存进歌单，也很快堆成几百首歌的「待听坟场」，再也没点开过。
 
-Open `http://localhost:3210` and create an administrator password. During development, `npm run dev` starts the backend and `npm run dev:web` starts Vite. Default data location is `./data`; set `LISTEN_BETTER_DATA_DIR` to change it (legacy `ALBUM_RELAY_DATA_DIR` and `album-relay.sqlite` remain supported for existing installations). RYM, AOTY and Pitchfork are captured through the Chrome extension in `extension/` (see below); the server does not crawl source sites.
+**「听点好的」就是为了把找音乐这件事，重新变回一件轻松、纯粹的事。**
 
-## Docker Compose
+它像一位常年泡在唱片行、又摸透了你脾气的选片朋友，替你在海量新发行里做完最费精力的筛选，最后只把真正值得留出时间的好唱片递到你面前：
 
-```sh
-docker compose up --build -d
-```
+- **不用再满世界翻榜，好唱片自己浮出水面**
+  不管是硬核乐迷公认的高分口碑作、独立音乐媒体的编辑精选，还是刚刚冒头的冷门佳作，都会被自动收拢到同一张桌面上。炒冷饭的重制版和凑数内容会被提前筛掉，留在眼前的，只有近期真正值得听的完整新专。
 
-Open `http://<host-address>:3210` from the local network. Set the administrator password immediately; until that is done, anyone with access to the port could claim the installation. The app uses a named persistent volume. Only port 3210 is published. Protect network access and use HTTPS via a trusted reverse proxy if accessing beyond the local machine. For a trusted proxy, set `TRUST_PROXY=true` in the Compose environment before starting the service and restrict direct access to the backend port. Configure the proxy to replace `X-Forwarded-Host` and `X-Forwarded-Proto` with the public host and scheme. The container flow is not yet verified on Synology; test the build on your target architecture.
+- **挑的不是「大众高分」，而是合你耳朵的那几张**
+  高分不代表适合你。它会记住你的听歌底色，每次打开，面前都是克制的一小排唱片：既有稳稳长在你审美点上的心头好，也留了几张帮你跳出舒适区的惊喜。听完随手点一下「喜欢」或「不合口味」——哪怕只是告诉它「太吵了」或「流派不对」——下次它就会自动绕开你的雷区。
 
-In **设置 → 连接与同步**, enter your own developer credentials and scan the login QR code. Closing the QR panel does not guarantee the official CLI has stopped its background authorization poll; do not scan a closed or old QR code. Credential state is private; include them only in protected backups. The official CLI currently accepts the private key through a process argument during configuration, which privileged local process observers could briefly see. Do not use a shared untrusted host.
+- **按下播放键之前，先看懂这张唱片**
+  每张专辑卡片都像一张唱片店手写推荐签：这张唱片是什么声音质感、媒体看重它什么、乐迷的评价分歧在哪，全都基于真实的乐评与曲风标签提炼，有话则长、无据则空，绝不塞一堆空洞的套话。想听的时候，网易云音乐、Spotify、YouTube Music 一键就能跳过去开听。
 
-## Capturing RYM, AOTY and Pitchfork
+- **一份你每个月真正能听完的歌单**
+  被选中的新专辑会自动整张收进你的网易云月度歌单。更重要的是，它会替你守住克制的月度上限——当月好专辑太多时就优中选优，只留下最值得听的那十来张，并写好一段连贯的当月导语。歌单不再是越积越厚的心理负担，而是每个月都能从容听完的私人唱片架。
 
-Install the [Chrome extension](extension/README.md) and pair it under **设置 → 连接与同步 → 浏览器扩展**.
+- **不用守着网页，好音乐按时送到手边**
+  到了你习惯听歌的时间，Telegram 会收到两三张刚挑好的新专卡片，带着封面、简评和试听入口。下班路上点开就能听，听完顺手在消息下面点个反馈，剩下的交给它继续打理。
 
-- Open a supported chart, album or review page in your usual Chrome for passive capture. The extension skips pages captured in the past 30 minutes.
-- Daily patrol defaults to 10:00 in Chrome's local time. It opens up to six configured chart or review pages, plus a batch of pending detail pages, 30–75 seconds apart. It stops at the first verification screen and leaves the tab open for you. You can disable patrol or run it manually in the extension settings.
+少刷一点算法流水线，留点时间，听点好的。
 
-After capture, Listen Better enriches the catalog data and refreshes recommendations. It uses saved ratings from the extension and public metadata services for fields such as dates, formats and listening links. See the [capture guide](docs/assisted-capture.md).
+---
 
-## Browse, select and sync
+## English
 
-- **为你推荐** displays up to seven preference picks and three exploration picks. Optional AI adds a taste profile and audience and critic summaries. Listen, save, like, mark as heard or hide an album from its card.
-- **全部新专** lets you search selected releases, saved and liked albums, rating disagreements and hidden entries.
-- **月度歌单** shows monthly NetEase playlists and offers **立即同步一次**.
-- **设置** manages connections, sync, taste imports, selection thresholds and AI.
+> A personal new-release listening room for picky ears.
 
-The default release window is 90 days with no minimum waiting period. Cross-source selection requires two qualifying sources by default. AOTY requires 80/100 and 100 ratings, RYM 3.5/5 and 100 ratings, and Pitchfork 8/10 or Best New Music. Strong single-source releases can qualify directly. The default strong thresholds are RYM 3.7 with 300 ratings, AOTY 82 with 250 ratings, and Pitchfork Best New Music or 8.3 with a known release date. Low qualifying-volume ratings can flag a disagreement. LPs, EPs and unknown formats are eligible. Reissues are excluded. Approximate vote counts are allowed by default.
+Streaming algorithms have gotten very good at background wallpaper—tracks you won’t bother skipping while answering emails—and very bad at finding the next album you actually want to sit with from the opening note to the final fade.
 
-Automatic sync is enabled by default and requires a configured and authorized NetEase account. Listen Better matches qualified albums by normalized artist and title. It prefers an exact release date, then accepts a unique match within two days. For undated releases it accepts a unique edition within the configured release window. It skips new admissions for hidden, disliked and skipped albums, preserves existing user tracks and verifies the playlist after each write. The default playlist name is `高分新专辑｜YYYY-MM`. To sync manually, use **月度歌单 → 立即同步一次** or **设置 → 连接与同步 → 立即同步歌单**.
+The places that still care about whole records—Rate Your Music, Album of the Year, Pitchfork, Bandcamp Daily, The Quietus, Stereogum—live scattered across a dozen tabs, completely disconnected from where you press play. Digging for great new music turns into a weekly chore of cross-checking ratings and copy-pasting titles into your streaming app, until you give up and put on the same five albums you loved years ago. Even when you do save new releases, your library quickly turns into an overwhelming graveyard of 500-track playlists you never open.
 
-## Import an existing registry
+**Listen Better was built to bring back the quiet joy of walking into a great record shop where someone already knows your ears.**
 
-New installations start empty. Existing personal playlist identifiers and manifests are not product defaults. An explicit import can register a reviewed registry and its admitted albums without contacting or modifying NetEase. Back up its data and inspect the file. The importer acquires the shared job lock and refuses to run while a job is active:
+It does the heavy sifting across serious music criticism and community charts in the background, leaving you with a calm, curated stack of new releases worth your time:
 
-```sh
-LISTEN_BETTER_DATA_DIR=./data npm run import -- /absolute/path/playlist-registry.json
-LISTEN_BETTER_DATA_DIR=./data npm run import -- /absolute/path/playlist-registry.json --apply
-```
+- **One quiet shelf instead of a dozen open tabs**
+  Whether a record is climbing community charts, earning critical acclaim, or getting championed by a small editorial column, it lands in one clean place—with reissues and filler stripped out, so you only see genuine new albums and EPs.
 
-The first command is a dry run; the second writes. Existing months or conflicting albums cause an error instead of being overwritten. Imported albums begin with historical admissions only; live observations and track matches still need refreshing. Existing target tracks are preserved on later syncs. For a container, use the same data volume with a one-off container and mount the registry read-only. The shared lock prevents concurrent jobs; retry if an import is refused.
+- **Calibrated to your taste, without trapping you in a bubble**
+  A high score doesn’t mean a record is for you. Listen Better learns the contours of what you love and sets out a small, deliberate selection: mostly records right in your wheelhouse, paired with a few wildcards to stretch your palette. Every quick reaction you leave—*Liked, Saved, Skipped,* or *Disliked* (down to *too harsh*, *too bland*, or *wrong genre*)—quietly sharpens what shows up next.
 
-## Verification and contributing
+- **Real liner notes before you press play**
+  Every album comes with concise, grounded notes—what it actually sounds like, what critics are praising, and where listeners disagree—distilled strictly from real reviews and sonic descriptors, never generic filler. When something catches your eye, NetEase Cloud Music, Spotify, and YouTube Music are one click away.
 
-```sh
-npm run typecheck
-npm test
-npm run build
-npx tsx scripts/extension-smoke.ts   # extension end-to-end, offline fixtures
-```
+- **A monthly playlist you will actually finish**
+  Selected albums are automatically assembled as full records into your monthly NetEase Cloud Music playlist, held to a deliberate monthly cap with cohesive liner notes. When a month is stacked with great releases, only the strongest fits make the cut—keeping your playlist tight enough to genuinely live with all month.
 
-A source snapshot or fixture is not proof of live access. Do not commit credentials, browser profiles, private account state, or personal playlist evidence. The historical `research/` and `docs/` material in this working copy contains user-specific findings and should be reviewed and removed or sanitized before publishing a repository. Daily capture and playlist sync are managed in the app and its extension.
+- **Delivered to your pocket when it’s time to listen**
+  On the schedule you choose, a couple of freshly picked album cards arrive on Telegram with cover art, a short blurb, and direct play links. Put an album on during your commute, tap a quick reaction when the last track ends, and let your shelf take care of itself.
 
-MIT licensed; see [LICENSE](LICENSE).
+Less algorithmic wallpaper. More records worth remembering.
 
-## Dependency security
+---
 
-The official `@music163/ncm-cli` 0.1.7 includes old transitive dependencies flagged by `npm audit`, including critical advisories. Their exploitability through this application has not been established, and no compatible upstream fix has been verified. Keep the app on a trusted local network; do not expose it to the public internet. Audit and remove or replace these dependencies only after verifying compatibility with the official CLI.
+[Extension Guide](extension/README.md) · [Assisted Capture](docs/assisted-capture.md) · [MIT License](LICENSE)
