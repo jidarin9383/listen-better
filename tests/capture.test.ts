@@ -27,6 +27,14 @@ describe('current chart capture',()=>{
   expect(result.albums[0]?.sources[0]).toMatchObject({score:85,votes:4942,votesApproximate:false,scale:100});
   expect(parseChart('aoty',aotyChart,aotyUrl.replace('/lp/','/')).albums[0]?.format).toBe('Unknown');
   expect(()=>parseChart('aoty',aotyChart.replace('USER SCORE','CRITIC SCORE'),aotyUrl)).toThrow();
+  const aotySplitLinks=`<div class="albumListRow"><h2 class="albumListTitle"><span class="albumListRank">1.</span> <a href="/artist/1-stars/">Stars</a> - <a href="/album/1-stars-moon.php">Moon</a></h2><div class="albumListDate">October 30, 2026</div><div class="albumListScoreContainer"><div class="scoreHeader">USER SCORE</div><div class="scoreValue">85</div><div class="scoreText">4,942 ratings</div></div></div>`;
+  expect(parseChart('aoty',aotySplitLinks,aotyUrl).albums[0]).toMatchObject({artist:'Stars',title:'Moon',format:'LP'});
+  const aotySeparateArtist=`<div class="albumListRow"><div class="albumListArtist"><a href="/artist/1-stars/">Stars</a></div><h2 class="albumListTitle"><a href="/album/1-stars-moon.php">Moon</a></h2><div class="albumListDate">October 30, 2026</div><div class="albumListScoreContainer"><div class="scoreHeader">USER SCORE</div><div class="scoreValue">85</div><div class="scoreText">4,942 ratings</div></div></div>`;
+  expect(parseChart('aoty',aotySeparateArtist,aotyUrl).albums[0]).toMatchObject({artist:'Stars',title:'Moon',format:'LP'});
+  const aotyMultiDash=aotyChart.replace('Stars - Moon','Stars — Moon - Deluxe Edition');
+  expect(parseChart('aoty',aotyMultiDash,aotyUrl).albums[0]).toMatchObject({artist:'Stars',title:'Moon - Deluxe Edition'});
+  const aotyTextArtist=`<div class="albumListRow"><h2 class="albumListTitle"><span class="albumListRank">2.</span> Stars - <a href="/album/1-stars-moon.php">Moon</a></h2><div class="albumListDate">October 30, 2026</div><div class="albumListScoreContainer"><div class="scoreHeader">USER SCORE</div><div class="scoreValue">85</div><div class="scoreText">4,942 ratings</div></div></div>`;
+  expect(parseChart('aoty',aotyTextArtist,aotyUrl).albums[0]).toMatchObject({artist:'Stars',title:'Moon'});
  });
  it('rejects foreign URLs, challenges and unsupported pages without guessing',()=>{
   expect(()=>parseChart('rym',rymChart,'https://evil.example/charts/top/album/2026/')).toThrow();

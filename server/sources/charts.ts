@@ -73,16 +73,39 @@ export function parseChart(source:'rym'|'aoty',html:string,pageUrl:string):Chart
     capturedLinks=extractStreamingLinks($,row);
     format='LP';
    }else{
-    const listLink=row.find('.albumListTitle a').first();
-    if(listLink.length){
-     const identity=clean(listLink.text());
-     const parts=identity.split(/\s+[-–]\s+/);if(parts.length!==2)throw new Error('歌手与专辑名称存在歧义');
-     [artist,title]=parts as [string,string];href=listLink.attr('href')??'';
+    const albumLink=row.find('.albumListTitle a[href*="/album/"], .albumTitle a[href*="/album/"], a[href*="/album/"]').first();
+    const artistLinks=row.find('.albumListTitle a[href*="/artist/"], .albumListArtist a[href*="/artist/"], .artistTitle a[href*="/artist/"]');
+    const explicitArtist=artistLinks.length
+     ?artistLinks.toArray().map((n)=>clean($(n).text())).filter(Boolean).join(' / ')
+     :clean(row.find('.albumListArtist, .artistTitle').first().text());
+    const splitIdentity=(raw:string):[string,string]|null=>{
+     const stripped=raw.replace(/^\d+\.\s*/,'').trim();
+     const parts=stripped.split(/\s+[-–—]\s+/);
+     if(parts.length<2)return null;
+     const a=parts[0]!.trim(),t=parts.slice(1).join(' - ').trim();
+     return a&&t?[a,t]:null;
+    };
+    if(explicitArtist&&albumLink.length){
+     artist=explicitArtist;
+     let rawTitle=clean(albumLink.text()||row.find('.albumTitle').first().text());
+     for(const sep of [' - ',' – ',' — ']){
+      if(rawTitle.startsWith(`${artist}${sep}`)){
+       rawTitle=rawTitle.slice(artist.length+sep.length).trim();
+       break;
+      }
+     }
+     title=rawTitle;
+     href=albumLink.attr('href')??'';
+    }else if(albumLink.length){
+     const listTitleText=clean(row.find('.albumListTitle').first().clone().find('.albumListRank, .rank').remove().end().text());
+     const matched=splitIdentity(clean(albumLink.text()))??splitIdentity(listTitleText);
+     if(!matched)throw new Error('歌手与专辑名称存在歧义');
+     [artist,title]=matched;
+     href=albumLink.attr('href')??'';
     }else{
      artist=clean(row.find('.artistTitle').first().text());
-     const titleLink=row.find('.albumTitle a').first().length?row.find('.albumTitle a').first():row.find('a[href*="/album/"]').first();
-     title=clean(row.find('.albumTitle').first().text()||titleLink.text());
-     href=titleLink.attr('href')??'';
+     title=clean(row.find('.albumTitle').first().text());
+     href='';
     }
     released=clean(row.find('.albumListDate, .date').first().text());
     const allowCriticFallback=!/^\/ratings\/user-highest-rated\//.test(new URL(page).pathname);
@@ -121,7 +144,8 @@ export function parseChart(source:'rym'|'aoty',html:string,pageUrl:string):Chart
  }
  if(!records.size){
   if(hasTurnstileWidget($)||isChallenge(html,200))throw new CaptureError(CHALLENGE_ERROR);
-  console.warn(`[capture] parseChart 0 records source=${source} page=${page} rows=${rows.length} title="${pageTitle}"${sampleError?` sampleError="${sampleError}"`:''}`);
+  const sampleRowHtml=rows.length?clean($(rows[0]).find('.albumListTitle, .albumTitle').first().html()??'').slice(0,220):'';
+  console.warn(`[capture] parseChart 0 records source=${source} page=${page} rows=${rows.length} title="${pageTitle}"${sampleError?` sampleError="${sampleError}"`:''}${sampleRowHtml?` sampleRow="${sampleRowHtml}"`:''}`);
   throw new CaptureError('未找到可收录的用户评分榜单。请打开 RYM 专辑榜或 AOTY 评分榜后重试');
  }
  return {source,pageUrl:page,observedAt,albums:[...records.values()],warnings};
