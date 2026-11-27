@@ -190,12 +190,16 @@ export interface TelegramServiceDeps {
   getExtensionState?: () => ExtensionState;
   fetchImpl?: typeof fetch;
   enablePolling?: boolean;
+  reconnectBaseDelayMs?: number;
 }
 
 export class TelegramService {
   private bot: Bot | null = null;
   private pollingPromise: Promise<void> | null = null;
   private cron: Cron | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
+  private generation = 0;
   private automation: AutomationCoordinator | null = null;
   private lastError = '';
   private connected = false;
@@ -331,8 +335,12 @@ export class TelegramService {
     return bind;
   }
 
+  private async createFetch(proxyUrl: string): Promise<typeof fetch> {
+    return createFetchWithOptionalProxy(proxyUrl, this.deps.fetchImpl ?? fetch);
+  }
+
   private async createApi(token: string, apiBaseUrl: string, proxyUrl: string): Promise<Api<RawApi>> {
-    const customFetch = await createFetchWithOptionalProxy(proxyUrl, this.deps.fetchImpl ?? fetch);
+    const customFetch = await this.createFetch(proxyUrl);
     return new Api(token, { apiRoot: apiBaseUrl, fetch: customFetch as never });
   }
 
@@ -369,7 +377,7 @@ export class TelegramService {
   }
 
   private async buildBotInstance(token: string, settings: TelegramSettings): Promise<Bot> {
-    const customFetch = await createFetchWithOptionalProxy(settings.proxyUrl, this.deps.fetchImpl ?? fetch);
+    const customFetch = await this.createFetch(settings.proxyUrl);
     const bot = new Bot(token, {
       client: {
         apiRoot: settings.apiBaseUrl,
@@ -396,6 +404,7 @@ export class TelegramService {
       delete next.hasBotToken;
       this.deps.store.setValue(TG_SETTINGS_KEY, JSON.stringify(next));
       this.deps.store.deleteValue(TG_BIND_KEY);
+      this.configureSchedule();
       await reply(`✅ 绑定成功！当前对话（${escapeHtml(String(chatId))}）已设为「听点好的」专属推送通道。\n\n可用指令：\n/picks — 获取最新推荐专辑\n/status — 查看资料库与巡检状态\n/sync — 立即同步网易云月度歌单`);
     };
 
@@ -640,33 +649,81 @@ export class TelegramService {
     void this.restart();
   }
 
-  async restart(): Promise<void> {
-    await this.stopRuntimeOnly();
+  private configureSchedule(): void {
+    this.cron?.stop();
+    this.cron = null;
     if (this.stopped) return;
+    const settings = this.getSettings();
+    const token = this.getBotToken();
+    if (!settings.enabled || !token || !settings.scheduledPush.enabled || !settings.chatId) return;
+
+    const appSettings = this.deps.store.settings();
+    const days = settings.scheduledPush.daysOfWeek.length ? settings.scheduledPush.daysOfWeek.join(',') : '*';
+    const expr = `${settings.scheduledPush.minute} ${settings.scheduledPush.hour} * * ${days}`;
+    this.cron = new Cron(expr, { timezone: appSettings.schedule.timezone, protect: true }, async () => {
+      try {
+        const latest = this.getSettings();
+        const res = await this.pushPicks('scheduled_pick', { maxAlbums: latest.scheduledPush.maxAlbums });
+        if (res.sentCount === 0 && this.lastError) {
+          console.error(`[telegram] scheduled push failed: ${this.lastError}`);
+        } else {
+          console.info(`[telegram] scheduled push completed: sent=${res.sentCount} skipped=${res.skippedCount}`);
+        }
+      } catch (err) {
+        const msg = formatTelegramError(err, this.getBotToken(), '定时推送失败');
+        this.lastError = msg;
+        console.error(`[telegram] scheduled push failed: ${msg}`);
+      }
+    });
+  }
+
+  reconfigureSchedule(): void {
+    this.configureSchedule();
+  }
+
+  nextScheduledPush(): string | null {
+    return this.cron?.nextRun()?.toISOString() ?? null;
+  }
+
+  private schedulePollingRetry(gen: number, errMsg: string): void {
+    if (this.stopped || gen !== this.generation) return;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    const base = this.deps.reconnectBaseDelayMs ?? 5_000;
+    let delay = Math.min(300_000, base * 2 ** Math.min(this.reconnectAttempts, 6));
+    if ((errMsg.includes('409') || errMsg.includes('Conflict')) && this.deps.reconnectBaseDelayMs === undefined) {
+      delay = Math.max(60_000, delay);
+    }
+    this.reconnectAttempts++;
+    console.warn(`[telegram] reconnecting polling in ${Math.round(delay / 1000)}s (attempt ${this.reconnectAttempts})`);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.startPolling(gen);
+    }, delay);
+    this.retryTimer.unref?.();
+  }
+
+  private async startPolling(gen: number): Promise<void> {
+    if (this.stopped || gen !== this.generation || this.deps.enablePolling === false) return;
     const settings = this.getSettings();
     const token = this.getBotToken();
     if (!settings.enabled || !token) return;
 
-    if (settings.scheduledPush.enabled && settings.chatId) {
-      const appSettings = this.deps.store.settings();
-      const days = settings.scheduledPush.daysOfWeek.length ? settings.scheduledPush.daysOfWeek.join(',') : '*';
-      const expr = `${settings.scheduledPush.minute} ${settings.scheduledPush.hour} * * ${days}`;
-      this.cron = new Cron(expr, { timezone: appSettings.schedule.timezone, protect: true }, async () => {
-        await this.pushPicks('scheduled_pick', { maxAlbums: settings.scheduledPush.maxAlbums });
-      });
-    }
-
-    if (this.deps.enablePolling === false) return;
-
     try {
-      this.bot = await this.buildBotInstance(token, settings);
+      const bot = await this.buildBotInstance(token, settings);
+      if (this.stopped || gen !== this.generation) return;
+      this.bot = bot;
       this.running = true;
-      this.pollingPromise = this.bot
+      this.pollingPromise = bot
         .start({
           drop_pending_updates: false,
           onStart: (info) => {
+            if (gen !== this.generation) return;
             this.connected = true;
             this.lastError = '';
+            this.reconnectAttempts = 0;
             const botUsername = info.username ? `@${info.username}` : info.first_name;
             const stored = this.getSettings();
             if (stored.botUsername !== botUsername) {
@@ -674,21 +731,46 @@ export class TelegramService {
               delete plain.hasBotToken;
               this.deps.store.setValue(TG_SETTINGS_KEY, JSON.stringify(plain));
             }
+            console.info(`[telegram] bot polling started (${botUsername})`);
           }
         })
         .catch((err) => {
+          if (gen !== this.generation) return;
           this.running = false;
           this.connected = false;
           this.lastError = formatTelegramError(err, token, 'Telegram 轮询异常');
+          console.error(`[telegram] polling error: ${this.lastError}`);
+          if (this.bot === bot) this.bot = null;
+          this.pollingPromise = null;
+          this.schedulePollingRetry(gen, this.lastError);
         });
     } catch (err) {
+      if (gen !== this.generation) return;
       this.running = false;
       this.connected = false;
       this.lastError = formatTelegramError(err, token, 'Telegram 初始化失败');
+      console.error(`[telegram] polling error: ${this.lastError}`);
+      this.bot = null;
+      this.pollingPromise = null;
+      this.schedulePollingRetry(gen, this.lastError);
     }
   }
 
+  async restart(): Promise<void> {
+    await this.stopRuntimeOnly();
+    if (this.stopped) return;
+    const gen = this.generation;
+    this.configureSchedule();
+    await this.startPolling(gen);
+  }
+
   private async stopRuntimeOnly(): Promise<void> {
+    this.generation++;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this.reconnectAttempts = 0;
     this.cron?.stop();
     this.cron = null;
     if (this.bot) {
@@ -704,6 +786,7 @@ export class TelegramService {
       this.pollingPromise = null;
     }
     this.running = false;
+    this.connected = false;
   }
 
   async stop(): Promise<void> {
@@ -789,9 +872,11 @@ export class TelegramService {
     candidates.sort((a, b) => Number(b.hasReview) - Number(a.hasReview));
     const toSend = candidates.slice(0, limit);
 
+    const customFetch = await this.createFetch(settings.proxyUrl);
+    const api = new Api(token, { apiRoot: settings.apiBaseUrl, fetch: customFetch as never });
+
     if (!toSend.length) {
       if (kind === 'manual_pick') {
-        const api = await this.createApi(token, settings.apiBaseUrl, settings.proxyUrl);
         await api.sendMessage(
           settings.chatId,
           '🎧 「听点好的」连接正常：当前暂无未推送的新推荐专辑（已推送或已听完的专辑已自动去重）。'
@@ -801,7 +886,6 @@ export class TelegramService {
       return { sentCount: 0, skippedCount, message: '暂无新的待推送推荐专辑' };
     }
 
-    const api = await this.createApi(token, settings.apiBaseUrl, settings.proxyUrl);
     let sentCount = 0;
     for (const entry of toSend) {
       const caption = formatTelegramAlbumMessage(entry);
@@ -810,7 +894,7 @@ export class TelegramService {
       try {
         let coverUrl = entry.album.coverUrl;
         if (!isDirectlyLoadableCover(coverUrl)) {
-          coverUrl = (await resolvePublicCover(entry.album.artist, entry.album.title, this.deps.fetchImpl)) ?? undefined;
+          coverUrl = (await resolvePublicCover(entry.album.artist, entry.album.title, customFetch)) ?? undefined;
           if (coverUrl) this.deps.store.saveCover(entry.album.id, coverUrl);
         }
         if (coverUrl) {
@@ -825,7 +909,7 @@ export class TelegramService {
             // Try uploading photo bytes as InputFile before falling back to text message
             let uploaded = false;
             try {
-              const imgRes = await (this.deps.fetchImpl ?? fetch)(coverUrl, { signal: AbortSignal.timeout(8000) });
+              const imgRes = await customFetch(coverUrl, { signal: AbortSignal.timeout(8000) });
               if (imgRes.ok) {
                 const buf = Buffer.from(await imgRes.arrayBuffer());
                 const sent = await api.sendPhoto(settings.chatId, new InputFile(buf, 'cover.jpg'), {
@@ -860,6 +944,7 @@ export class TelegramService {
         sentCount++;
       } catch (err) {
         this.lastError = formatTelegramError(err, token, '推送失败');
+        console.error(`[telegram] push failed for ${entry.album.id}: ${this.lastError}`);
       }
     }
 
@@ -904,6 +989,7 @@ export class TelegramService {
       return true;
     } catch (err) {
       this.lastError = formatTelegramError(err, token, '验证告警推送失败');
+      console.error(`[telegram] challenge alert failed: ${this.lastError}`);
       return false;
     }
   }

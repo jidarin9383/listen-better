@@ -386,4 +386,206 @@ describe('Phase 2: Telegram Bot formatter, proxy/redaction, binding & feedback c
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('arms scheduled cron immediately on /bind and updates schedule when timezone changes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lb-tg-bind-cron-'));
+    const store = new Store(dir);
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/getMe')) {
+        return new Response(JSON.stringify({ ok: true, result: { id: 1, is_bot: true, first_name: 'LB', username: 'lb_cron_bot' } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1, chat: { id: 4242, type: 'private' }, date: 1 } }), { status: 200 });
+    });
+    const svc = new TelegramService({
+      store,
+      fetchImpl: mockFetch as unknown as typeof fetch,
+      enablePolling: false
+    });
+    try {
+      await svc.saveSettings({
+        enabled: true,
+        botToken: '123456:fake_token_for_cron_test',
+        chatId: '',
+        scheduledPush: { enabled: true, hour: 19, minute: 0, daysOfWeek: [0, 1, 2, 3, 4, 5, 6], maxAlbums: 3, waitForAiReview: true }
+      });
+      expect(svc.nextScheduledPush()).toBeNull();
+
+      const bind = svc.issueBindCode();
+      await svc.handleUpdate({
+        update_id: 10,
+        message: {
+          message_id: 10,
+          date: 1,
+          chat: { id: 4242, type: 'private', first_name: 'Owner' },
+          from: { id: 4242, is_bot: false, first_name: 'Owner' },
+          text: `/bind ${bind.code}`,
+          entities: [{ type: 'bot_command', offset: 0, length: 5 }]
+        }
+      });
+
+      const firstRun = svc.nextScheduledPush();
+      expect(firstRun).toBeTruthy();
+      expect(Number.isFinite(Date.parse(firstRun!))).toBe(true);
+
+      const curSettings = store.settings();
+      store.saveSettings({
+        ...curSettings,
+        schedule: { ...curSettings.schedule, timezone: 'America/New_York' }
+      });
+      svc.reconfigureSchedule();
+
+      const nyRun = svc.nextScheduledPush();
+      expect(nyRun).toBeTruthy();
+      expect(nyRun).not.toBe(firstRun);
+    } finally {
+      await svc.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('logs redacted polling errors, reconnects automatically, and stops cleanly', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lb-tg-reconnect-'));
+    const store = new Store(dir);
+    const fakeToken = '99887766:AAFakeReconnectSecretTokenXYZ123456';
+    let getMeCount = 0;
+    let pollWaiters: (() => void)[] = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = String(input).split('/').pop() ?? '';
+      if (method === 'getMe') {
+        getMeCount++;
+        if (getMeCount === 1) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error_code: 401,
+              description: `Unauthorized: bot${fakeToken}`
+            }),
+            { status: 401 }
+          );
+        }
+        return new Response(
+          JSON.stringify({ ok: true, result: { id: 2, is_bot: true, first_name: 'LB', username: 'lb_retry_bot' } }),
+          { status: 200 }
+        );
+      }
+      if (method === 'getUpdates') {
+        const parsedBody = typeof init?.body === 'string' ? (JSON.parse(init.body) as { timeout?: number }) : {};
+        if (!init?.signal || !parsedBody.timeout) {
+          return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+        }
+        await new Promise<void>((resolve) => {
+          if (init.signal!.aborted) {
+            resolve();
+            return;
+          }
+          init.signal!.addEventListener('abort', () => resolve(), { once: true });
+          pollWaiters.push(resolve);
+        });
+        return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+    });
+
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+
+    const svc = new TelegramService({
+      store,
+      fetchImpl: mockFetch as unknown as typeof fetch,
+      enablePolling: true,
+      reconnectBaseDelayMs: 20
+    });
+    try {
+      await svc.saveSettings({ enabled: true, botToken: fakeToken, chatId: '10001' });
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        const st = svc.getStatus();
+        if (st.connected && st.running) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      const st = svc.getStatus();
+      expect(st.connected).toBe(true);
+      expect(st.running).toBe(true);
+      expect(getMeCount).toBeGreaterThanOrEqual(2);
+      expect(errSpy).toHaveBeenCalled();
+      const loggedErrors = errSpy.mock.calls.flat().join('\n');
+      expect(loggedErrors).toContain('[telegram] polling error:');
+      expect(loggedErrors).not.toContain(fakeToken);
+    } finally {
+      await svc.stop();
+      for (const resolve of pollWaiters) resolve();
+      pollWaiters = [];
+      errSpy.mockRestore();
+      warnSpy.mockRestore();
+      infoSpy.mockRestore();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('routes resolvePublicCover and fallback cover downloads through wrapped proxy fetch', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lb-tg-cover-proxy-'));
+    const alb = makeAlbum('Glass Waves', 'Harbor Light', { coverUrl: 'https://cdn2.albumoftheyear.org/blocked.jpg' });
+    const store = new Store(dir);
+    store.saveAlbums([alb]);
+
+    const seenUrls: string[] = [];
+    const customFetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.includes('itunes.apple.com')) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                artistName: 'Glass Waves',
+                collectionName: 'Harbor Light',
+                artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/x/100x100bb.jpg'
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('mzstatic.com')) {
+        return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+      }
+      if (url.endsWith('/sendPhoto')) {
+        // First sendPhoto sends URL string (simulate Telegram server failing to fetch URL), second sends multipart FormData
+        if (typeof init?.body === 'string') {
+          return new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: failed to get HTTP URL content' }), {
+            status: 400
+          });
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 77, chat: { id: 555, type: 'private' }, date: 1 } }), {
+          status: 200
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+    });
+
+    const globalSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('global fetch bypassed customFetch'));
+    const svc = new TelegramService({
+      store,
+      fetchImpl: customFetchMock as unknown as typeof fetch,
+      enablePolling: false
+    });
+    try {
+      await svc.saveSettings({ enabled: true, botToken: '123456:fake_cover_token', chatId: '555' });
+      const res = await svc.pushPicks('manual_pick', { maxAlbums: 1 });
+      expect(res.sentCount).toBe(1);
+      expect(seenUrls.some((u) => u.includes('itunes.apple.com'))).toBe(true);
+      expect(seenUrls.some((u) => u.includes('mzstatic.com') && u.includes('300x300bb.jpg'))).toBe(true);
+      expect(globalSpy).not.toHaveBeenCalled();
+    } finally {
+      globalSpy.mockRestore();
+      await svc.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
