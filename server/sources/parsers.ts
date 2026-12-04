@@ -371,6 +371,7 @@ export function parsePitchforkIndex(html:string,pageUrl:string):{albums:Album[];
  const $=load(html),state=readPreloadedState($),bundle=obj(obj(state.transformed).bundle);
  const containers=Array.isArray(bundle.containers)?bundle.containers:[];
  const items=containers.flatMap(c=>Array.isArray(obj(c).items)?obj(c).items as unknown[]:[]);
+ const isBestNewAlbumsPage=/\/reviews\/best\/albums\/?$/i.test(new URL(pageUrl,origins.pitchfork).pathname);
  const byUrl=new Map<string,ObjectMap>();
  for(const raw of items){
   const item=obj(raw),rawUrl=str(item.url);
@@ -418,7 +419,7 @@ export function parsePitchforkIndex(html:string,pageUrl:string):{albums:Album[];
     votes:null,
     criticScore:score,
     criticVotes:1,
-    bestNewMusic:(rating.isBestNewMusic===true||rating.bestNewMusic===true)&&!reissue,
+    bestNewMusic:(isBestNewAlbumsPage||rating.isBestNewMusic===true||rating.bestNewMusic===true)&&!reissue,
     url:reviewUrl,
     observedAt,
     status:'ok',

@@ -5,7 +5,7 @@ export interface SourceDefinition {
   label: string;
   name: string;
   role: 'scored' | 'editorial';
-  transport: 'extension' | 'rss';
+  transport: PatrolTarget['transport'];
   origin?: string;
   scale?: number;
   defaultThreshold?: { score: number; votes?: number; negative?: number };
@@ -15,6 +15,28 @@ export interface SourceDefinition {
 }
 
 export const CORE_SOURCE_IDS: CoreSourceName[] = ['aoty', 'rym', 'pitchfork'];
+
+const FANTANO_CHANNEL_ID = 'UCt7fwAhXDy3oNFTAzF2o8Pw';
+const PHASE_TWO_PATROL_SOURCES = [
+  {
+    id: 'metacritic',
+    label: 'Metacritic 最新专辑',
+    url: 'https://backend.metacritic.com/finder/metacritic/web?productType=music&sortBy=-releaseDate&releaseYearMin={year}&limit=50&offset=0',
+    description: '按发行日期采集专辑媒体评分'
+  },
+  {
+    id: 'fantano',
+    label: 'The Needle Drop (Fantano) 乐评',
+    url: `https://www.youtube.com/feeds/videos.xml?channel_id=${FANTANO_CHANNEL_ID}`,
+    description: '采集 The Needle Drop 的专辑乐评与评分'
+  },
+  {
+    id: 'listenbrainz',
+    label: 'ListenBrainz 常听艺人新专雷达',
+    url: 'https://api.listenbrainz.org/1/explore/fresh-releases/?days=14&sort=release_date',
+    description: '从近 14 天发行中匹配个人偏好的艺人'
+  }
+];
 
 export const BUILTIN_SOURCES: SourceDefinition[] = [
   {
@@ -46,7 +68,7 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
     label: 'P4K',
     name: 'Pitchfork',
     role: 'scored',
-    transport: 'extension',
+    transport: 'server',
     origin: 'https://pitchfork.com',
     scale: 10,
     defaultThreshold: { score: 8.0, negative: 7.0 },
@@ -69,7 +91,7 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
     label: 'Stereogum',
     name: 'Stereogum Album of the Week',
     role: 'editorial',
-    transport: 'extension',
+    transport: 'server',
     origin: 'https://stereogum.com',
     defaultFeedUrl: 'https://stereogum.com/category/reviews/album-of-the-week/feed',
     chartPatterns: [/^\/category\/reviews\/album-of-the-week(?:\/page\/\d+)?\/?$/],
@@ -83,7 +105,7 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
     label: 'Quietus',
     name: 'The Quietus',
     role: 'editorial',
-    transport: 'extension',
+    transport: 'server',
     origin: 'https://thequietus.com',
     defaultFeedUrl: 'https://thequietus.com/feed',
     chartPatterns: [
@@ -121,11 +143,43 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
     detailPatterns: [/^\/album\/[^/]+/i]
   },
   {
+    id: 'metacritic',
+    label: 'Metacritic',
+    name: 'Metacritic Music',
+    role: 'scored',
+    transport: 'server',
+    origin: 'https://backend.metacritic.com',
+    scale: 100,
+    defaultThreshold: { score: 80, votes: 4, negative: 65 },
+    chartPatterns: [/^\/finder\/metacritic\/web\/?$/],
+    detailPatterns: [/^\/music\/[^/]+(?:\/[^/]+)?\/?$/]
+  },
+  {
+    id: 'fantano',
+    label: 'Fantano',
+    name: 'The Needle Drop',
+    role: 'scored',
+    transport: 'server',
+    origin: 'https://www.youtube.com',
+    scale: 10,
+    defaultThreshold: { score: 8, negative: 5 },
+    chartPatterns: [/^\/feeds\/videos\.xml$/]
+  },
+  {
+    id: 'listenbrainz',
+    label: 'ListenBrainz',
+    name: 'ListenBrainz',
+    role: 'editorial',
+    transport: 'server',
+    origin: 'https://api.listenbrainz.org',
+    chartPatterns: [/^\/1\/explore\/fresh-releases\/?$/]
+  },
+  {
     id: 'douban',
     label: '豆瓣',
     name: '豆瓣音乐',
     role: 'scored',
-    transport: 'extension',
+    transport: 'server',
     origin: 'https://music.douban.com',
     scale: 10,
     defaultThreshold: { score: 8.0, negative: 6.5 },
@@ -171,9 +225,12 @@ export function matchBuiltInSourceByUrl(
 
   for (const def of BUILTIN_SOURCES) {
     if (!def.origin) continue;
+    if (def.id === 'fantano' && u.searchParams.get('channel_id') !== FANTANO_CHANNEL_ID) continue;
     const defOrigin = new URL(def.origin);
     const sameOrigin =
       u.origin === def.origin ||
+      (def.id === 'metacritic' && (normalizedHost === 'metacritic.com' || normalizedHost === 'www.metacritic.com')) ||
+      (def.id === 'fantano' && normalizedHost === 'youtube.com') ||
       (def.id === 'anydecentmusic' && (normalizedHost === 'anydecentmusic.com' || normalizedHost === 'www.anydecentmusic.com')) ||
       (def.id === 'stereogum' && (normalizedHost === 'stereogum.com' || normalizedHost === 'www.stereogum.com')) ||
       (def.id === 'the_quietus' && (normalizedHost === 'thequietus.com' || normalizedHost === 'www.thequietus.com'));
@@ -201,6 +258,34 @@ export interface PatrolPreset {
 
 export const BUILTIN_PATROL_PRESETS: PatrolPreset[] = [
   {
+    id: 'preset-pitchfork-albums',
+    label: 'Pitchfork 最新乐评',
+    description: 'Pitchfork 最新专辑评分与乐评',
+    target: {
+      label: 'Pitchfork 最新乐评',
+      url: 'https://pitchfork.com/reviews/albums/',
+      sourceId: 'pitchfork',
+      transport: 'server',
+      enabled: true,
+      cadence: 'daily',
+      parserMode: 'builtin'
+    }
+  },
+  {
+    id: 'preset-pitchfork-bnm',
+    label: 'Pitchfork Best New Albums',
+    description: 'Pitchfork 编辑精选 BNM 专辑列表',
+    target: {
+      label: 'Pitchfork Best New Albums',
+      url: 'https://pitchfork.com/reviews/best/albums/',
+      sourceId: 'pitchfork',
+      transport: 'server',
+      enabled: true,
+      cadence: 'daily',
+      parserMode: 'builtin'
+    }
+  },
+  {
     id: 'preset-bandcamp-daily',
     label: 'Bandcamp Daily 每日专辑',
     description: 'Album of the Day 专辑推荐专栏，零新闻杂讯直采',
@@ -222,7 +307,7 @@ export const BUILTIN_PATROL_PRESETS: PatrolPreset[] = [
       label: 'Stereogum 本周专辑',
       url: 'https://stereogum.com/category/reviews/album-of-the-week/',
       sourceId: 'stereogum',
-      transport: 'extension',
+      transport: 'server',
       enabled: true,
       cadence: 'daily',
       parserMode: 'builtin'
@@ -236,7 +321,7 @@ export const BUILTIN_PATROL_PRESETS: PatrolPreset[] = [
       label: 'The Quietus 本周推荐',
       url: 'https://thequietus.com/columns/quietus-reviews/album-of-the-week/',
       sourceId: 'the_quietus',
-      transport: 'extension',
+      transport: 'server',
       enabled: true,
       cadence: 'daily',
       parserMode: 'builtin'
@@ -264,12 +349,18 @@ export const BUILTIN_PATROL_PRESETS: PatrolPreset[] = [
       label: '豆瓣音乐排行榜',
       url: 'https://music.douban.com/chart',
       sourceId: 'douban',
-      transport: 'extension',
+      transport: 'server',
       enabled: true,
       cadence: 'daily',
       parserMode: 'builtin'
     }
   },
+  ...PHASE_TWO_PATROL_SOURCES.map(({ id, label, url, description }): PatrolPreset => ({
+    id: `preset-${id}`,
+    label,
+    description,
+    target: { label, url, sourceId: id, transport: 'server', enabled: true, cadence: 'daily', parserMode: 'builtin' }
+  })),
   {
     id: 'preset-aoty-critic',
     label: 'AOTY 媒体高分榜',
@@ -278,20 +369,6 @@ export const BUILTIN_PATROL_PRESETS: PatrolPreset[] = [
       label: 'AOTY 媒体高分榜',
       url: 'https://www.albumoftheyear.org/ratings/6-highest-rated/{year}/1',
       sourceId: 'aoty',
-      transport: 'extension',
-      enabled: true,
-      cadence: 'daily',
-      parserMode: 'builtin'
-    }
-  },
-  {
-    id: 'preset-p4k-bnm',
-    label: 'Pitchfork Best New Albums',
-    description: 'Pitchfork 编辑精选 BNM 专辑列表',
-    target: {
-      label: 'Pitchfork Best New Albums',
-      url: 'https://pitchfork.com/reviews/best/albums/',
-      sourceId: 'pitchfork',
       transport: 'extension',
       enabled: true,
       cadence: 'daily',
@@ -327,3 +404,7 @@ export const BUILTIN_PATROL_PRESETS: PatrolPreset[] = [
     }
   }
 ];
+
+export const DEFAULT_SERVER_PATROL_TARGETS: PatrolTarget[] = BUILTIN_PATROL_PRESETS
+  .filter(({ target }) => target.transport === 'server')
+  .map(({ id, target }) => ({ id, ...target }));

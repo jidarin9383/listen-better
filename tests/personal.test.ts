@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,14 +9,15 @@ import { NeteaseClient } from '../server/netease.js';
 import { autoCorroborateAlbums } from '../server/personal/corroborate.js';
 import { canonicalizeGenre, enrichArtistGenres, saveManualArtistGenres } from '../server/personal/enrichment.js';
 import { importPersonalData } from '../server/personal/imports.js';
-import { buildCorroborationQueue, buildTasteProfile } from '../server/personal/profile.js';
-import { generateRecommendations } from '../server/recommendations/ranker.js';
+import { buildCorroborationQueue, buildTasteProfile, computeAlbumQualityScore, computeTasteData } from '../server/personal/profile.js';
+import { formatQualifyingSources, generateRecommendations, scoreEligibleCandidates } from '../server/recommendations/ranker.js';
+import { generateDescription } from '../server/reasons.js';
 import { planSync } from '../server/planner.js';
 import { albumId, decide, defaultSettings } from '../server/policy.js';
 import { parseCapturedPage } from '../server/sources/charts.js';
 import { SourceService } from '../server/sources/index.js';
 import { Store } from '../server/store.js';
-import type { Album, ListeningStatus } from '../shared/types.js';
+import type { Album, ListeningStatus, Observation } from '../shared/types.js';
 
 function makeCandidate(
   artist: string,
@@ -607,9 +608,13 @@ describe('personal taste database, imports, feedback and 7+3 discovery', () => {
 
       const queue = buildCorroborationQueue(store);
       expect(queue.map((q) => q.album.id)).toEqual([shoegazePending.id, aotyOnlyPending.id]);
-      expect(queue[0]!.missingSources[0]).toBe('rym');
-      expect(queue[0]!.searchLinks[0]!.url).toContain('google.com/search');
-      expect(queue[0]!.searchLinks[0]!.url).not.toContain('rateyourmusic.com/search');
+      const first = queue[0]!;
+      expect(first.missingSources[0]).toBe('metacritic');
+      expect(first.missingSources).toContain('rym');
+      const rymSearch = new URL(first.searchLinks.find((link) => link.source === 'rym')!.url);
+      expect(rymSearch.hostname).toBe('www.google.com');
+      expect(rymSearch.pathname).toBe('/search');
+      expect(rymSearch.searchParams.get('q')).toContain('site:rateyourmusic.com');
 
       // Retained monthly admission warning clarifies existing playlist membership
       const nowMonth = new Intl.DateTimeFormat('en-CA', { timeZone: defaultSettings.schedule.timezone, year: 'numeric', month: '2-digit' }).format(new Date()).slice(0, 7);
@@ -810,5 +815,146 @@ describe('personal taste database, imports, feedback and 7+3 discovery', () => {
       store.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Phase 3 recommendation evidence', () => {
+  const now = new Date('2026-11-16T00:00:00Z');
+  const evidence = (source: Observation['source'], score: number | null, scale: number): Observation => ({
+    source, score, scale, votes: null, status: 'ok',
+    url: 'https://example.com/', observedAt: now.toISOString(), collectionMethod: 'server-fetch'
+  });
+  const candidate = (id: string, sources: Observation[]): Album => ({
+    id, artist: '陈 & Co.', title: 'Été / 雨?', format: 'LP', releaseDate: '2026-11-01',
+    genres: [], excluded: false, sources
+  });
+  const withStore = async (check: (store: Store) => void | Promise<void>) => {
+    const dir = mkdtempSync(join(tmpdir(), 'relay-phase3-'));
+    const store = new Store(dir);
+    try {
+      await check(store);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  it('formats scores, critic review counts, and unscored sources for recommendations and playlists', () => {
+    const record = candidate('display', [
+      { ...evidence('metacritic', 85, 100), criticVotes: 8 },
+      evidence('fantano', 8, 10),
+      evidence('listenbrainz', null, 0),
+      { ...evidence('stereogum', null, 0), editorialPick: true },
+      evidence('rym', 3.8, 0),
+      evidence('aoty', 82, 100)
+    ]);
+    expect(formatQualifyingSources(record, record.sources.map((item) => item.source))).toBe(
+      'Metacritic 85 (8评) · Fantano 8/10 · 艺人雷达 直通 · Stereogum 推荐 · RYM 3.8 · AOTY 82'
+    );
+    expect(formatQualifyingSources(candidate('no-votes', [evidence('metacritic', 82, 100)]), ['metacritic']))
+      .toBe('Metacritic 82');
+
+    const radarOnly = candidate('radar', [evidence('listenbrainz', null, 0)]);
+    radarOnly.decision = decide(radarOnly, defaultSettings, '2026-11-16');
+    record.sources = record.sources.filter((item) => item.source !== 'rym');
+    record.decision = decide(record, defaultSettings, '2026-11-16');
+    const description = generateDescription([record, radarOnly]);
+    for (const label of ['Été / 雨?', 'Metacritic 85/100（8评）', 'Fantano 8/10', 'Stereogum 编辑推荐', '常听艺人新专雷达直通']) {
+      expect(description).toContain(label);
+    }
+    expect(description).not.toMatch(/null|undefined|NaN|�/);
+  });
+
+  it('keeps quality finite for zero scales and separates critic reviews from community votes', () => {
+    const metacritic = evidence('metacritic', 86, 100);
+    const rym = evidence('rym', 4, 5);
+    const aoty = evidence('aoty', 80, 100);
+    const extras = [
+      evidence('fantano', 8, 0),
+      evidence('listenbrainz', null, 0),
+      { ...evidence('stereogum', null, 0), editorialPick: true }
+    ];
+    const quality = (sources: Observation[]) => computeAlbumQualityScore(candidate('quality', sources), ['metacritic', 'rym']);
+    const baseline = quality([metacritic, rym, aoty, ...extras]);
+    expect(Number.isFinite(baseline)).toBe(true);
+    expect(quality([{ ...metacritic, criticVotes: 6 }, rym, aoty, ...extras])).toBe(baseline + 1);
+    expect(quality([{ ...metacritic, criticVotes: 12 }, { ...rym, votes: 3000 }, aoty, ...extras])).toBe(baseline + 2);
+    expect(quality([metacritic, rym, { ...aoty, votes: 1000 }, ...extras])).toBe(baseline + 1);
+  });
+
+  it('boosts confirmed Metacritic and radar evidence without treating missing votes as reviews', async () => {
+    await withStore((store) => {
+      const mc = evidence('metacritic', 85, 100);
+      store.saveAlbums([
+        candidate('no-votes', [mc, evidence('pitchfork', 8.4, 10)]),
+        candidate('seven', [{ ...mc, criticVotes: 7 }]),
+        candidate('eight', [{ ...mc, criticVotes: 8 }]),
+        candidate('radar', [evidence('listenbrainz', null, 0)])
+      ]);
+      const taste = computeTasteData(store, now);
+      const ranked = new Map(scoreEligibleCandidates(store, taste, now).map((entry) => [entry.album.id, entry.referenceBoost]));
+      const boost = Math.round(3 * taste.learning.weights.wQuality);
+      expect(Object.fromEntries(ranked)).toEqual({ 'no-votes': 0, seven: 0, eight: boost, radar: boost });
+    });
+  });
+
+  it('does not admit an expired radar observation alongside an unrelated fresh score', async () => {
+    await withStore((store) => {
+      const staleRadar = { ...evidence('listenbrainz', null, 0), observedAt: '2026-08-01T00:00:00Z' };
+      store.saveAlbums([candidate('expired-radar', [staleRadar, evidence('fantano', 7, 10)])]);
+      expect(scoreEligibleCandidates(store, computeTasteData(store, now), now)).toEqual([]);
+    });
+  });
+
+  it('does not boost stale Metacritic reviews when fresh Pitchfork already qualifies', async () => {
+    await withStore((store) => {
+      const staleMc = { ...evidence('metacritic', 85, 100), criticVotes: 8, observedAt: '2026-08-01T00:00:00Z' };
+      store.saveAlbums([candidate('expired-reviews', [staleMc, evidence('pitchfork', 8.4, 10)])]);
+      const [item] = scoreEligibleCandidates(store, computeTasteData(store, now), now);
+      expect(item).toMatchObject({ qualifyingSources: ['pitchfork'], referenceBoost: 0 });
+    });
+  });
+
+  it('pairs each enabled missing source with an encoded search URL on the expected site', async () => {
+    await withStore((store) => {
+      const record = candidate('missing', [evidence('pitchfork', 8, 10)]);
+      store.saveSettings({
+        ...defaultSettings, sources: { pitchfork: true, rym: false, aoty: false },
+        extraSources: { metacritic: { enabled: true }, fantano: { enabled: true }, listenbrainz: { enabled: false } }
+      });
+      store.saveAlbums([record]);
+      const queue = buildCorroborationQueue(store, now);
+      expect(queue).toHaveLength(1);
+      expect(queue[0]).toMatchObject({ qualifyingSources: ['pitchfork'], missingSources: ['metacritic', 'fantano'] });
+      expect(queue[0]!.searchLinks.map(({ source }) => source)).toEqual(queue[0]!.missingSources);
+      for (const { source, url } of queue[0]!.searchLinks) {
+        const search = new URL(url);
+        expect(search.origin).toBe('https://www.google.com');
+        expect(search.pathname).toBe('/search');
+        const site = source === 'metacritic' ? 'metacritic.com' : 'www.youtube.com';
+        expect(search.searchParams.get('q')).toContain(`site:${site} "${record.artist}" "${record.title}"`);
+      }
+    });
+  });
+
+  it.each([
+    { name: 'no enabled browser targets', targets: [{ sourceId: 'metacritic', enabled: true }, { sourceId: 'rym', enabled: false }], lookup: false },
+    { name: 'empty target list', targets: [], lookup: false },
+    { name: 'enabled RYM', targets: [{ sourceId: 'rym', enabled: true }], lookup: true },
+    { name: 'enabled AOTY', targets: [{ sourceId: 'aoty', enabled: true }], lookup: true },
+    { name: 'paired extension', targets: [], paired: true, lookup: true },
+    { name: 'new store without patrol targets', lookup: true },
+    { name: 'legacy settings with both communities disabled', disableCommunities: true, lookup: false }
+  ])('controls the Wikidata external-link lookup with $name', async ({ targets, paired, disableCommunities, lookup }) => {
+    await withStore(async (store) => {
+      if (targets) store.setValue('patrol-targets', JSON.stringify(targets));
+      if (paired) store.setValue('extension-token', 'test-pairing');
+      if (disableCommunities) store.saveSettings({ ...defaultSettings, sources: { pitchfork: true, rym: false, aoty: false } });
+      store.saveAlbums([candidate('pending-links', [evidence('pitchfork', 8, 10)])]);
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ results: { bindings: [] } }));
+      await autoCorroborateAlbums(store, { now, maxCatalogLookups: 0, fetchImpl });
+      expect(fetchImpl).toHaveBeenCalledTimes(lookup ? 1 : 0);
+      if (lookup) expect(fetchImpl).toHaveBeenCalledWith('https://query.wikidata.org/sparql', expect.objectContaining({ method: 'POST' }));
+    });
   });
 });

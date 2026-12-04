@@ -11,6 +11,9 @@ const sourceLabels: Record<string, string> = {
   aoty: 'AOTY',
   rym: 'RYM',
   pitchfork: 'Pitchfork',
+  metacritic: 'Metacritic',
+  fantano: 'Fantano',
+  listenbrainz: '艺人雷达',
   bandcamp_daily: 'Bandcamp Daily',
   stereogum: 'Stereogum',
   the_quietus: 'The Quietus',
@@ -23,8 +26,14 @@ export function formatQualifyingSources(album: Album, sources: SourceName[]): st
   return sources
     .map((name) => {
       const label = sourceLabels[name] ?? name.toUpperCase();
+      if (name === 'listenbrainz') return `${label} 直通`;
       const o = album.sources.find((s) => s.source === name && s.status === 'ok');
       if (!o || o.score === null) return o?.editorialPick ? `${label} 推荐` : label;
+      if (name === 'metacritic') {
+        const votes = o.votes ?? o.criticVotes;
+        return `${label} ${o.score}${votes != null ? ` (${votes}评)` : ''}`;
+      }
+      if (name === 'fantano') return `${label} ${o.score}/10`;
       return `${label} ${formatSourceScore(o.score, o.scale)}${o.bestNewMusic ? ' BNM' : ''}`;
     })
     .join(' · ');
@@ -94,12 +103,13 @@ export function scoreEligibleCandidates(
   const eligible: ScoredCandidate[] = [];
   for (const album of albums) {
     if (album.excluded) continue;
-    const decision = decide(album, settings, today);
-    if (decision.status !== 'selected') continue;
-    const freshOk = album.sources.some(
+    const freshSources = album.sources.filter(
       (s) => isSourceEnabled(settings, s.source) && s.status === 'ok' && isObservationFresh(s, nowMs)
     );
-    if (!freshOk) continue;
+    if (!freshSources.length) continue;
+    const candidateAlbum = { ...album, sources: freshSources };
+    const decision = decide(candidateAlbum, settings, today);
+    if (decision.status !== 'selected') continue;
 
     // Exclude already-listened, liked, skipped or disliked albums from weekly recommendations
     const state =
@@ -114,12 +124,18 @@ export function scoreEligibleCandidates(
 
     const isSaved = state ? state.queueState === 'saved' : album.listeningStatus === 'saved';
 
-    const fit = computeAlbumFitScore(album, taste, {
+    const fit = computeAlbumFitScore(candidateAlbum, taste, {
       qualifyingSources: decision.qualifyingSources,
       isSaved
     });
-    const hasBnm = album.sources.some((s) => s.status === 'ok' && s.bestNewMusic);
-    const baseRef = (isSaved ? 8 : 0) + (hasBnm ? 4 : 0) + (decision.qualifyingSources.length >= 3 ? 3 : 0);
+    const hasBnm = freshSources.some((s) => s.bestNewMusic);
+    const hasCriticConsensus = freshSources.some(
+      (s) => s.source === 'metacritic' && s.score !== null &&
+        s.score >= 85 && (s.votes ?? s.criticVotes ?? 0) >= 8
+    );
+    const hasRadar = decision.qualifyingSources.includes('listenbrainz');
+    const baseRef = (isSaved ? 8 : 0) + (hasBnm ? 4 : 0) + (decision.qualifyingSources.length >= 3 ? 3 : 0)
+      + (hasCriticConsensus || hasRadar ? 3 : 0);
     const referenceBoost = Math.min(15, Math.round(baseRef * weights.wQuality));
 
     const shownCount = isSaved ? 0 : (impressionCounts.get(album.id) ?? 0);

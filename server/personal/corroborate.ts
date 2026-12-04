@@ -8,6 +8,22 @@ const CACHE_TTL_MS = 7 * 86_400_000;
 const REQUEST_TIMEOUT_MS = 8_000;
 const WIKIDATA_SPARQL_URL = 'https://query.wikidata.org/sparql';
 const USER_AGENT = 'ListenBetter/0.2.0 (+https://github.com/jidarin9383/listen-better)';
+
+function shouldLookupExternalUrls(store: Store, legacySourcesEnabled: boolean): boolean {
+  if (store.getValue('extension-token') !== null) return true;
+  const rawTargets = store.getValue('patrol-targets');
+  // Preserve lookups for older stores that have not saved patrol targets.
+  if (rawTargets === null) return legacySourcesEnabled;
+  try {
+    const targets = JSON.parse(rawTargets) as unknown;
+    return Array.isArray(targets) && targets.some(
+      (target) => target?.enabled === true && (target.sourceId === 'rym' || target.sourceId === 'aoty')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export interface CorroborateOptions {
   maxCatalogLookups?: number;
   maxWikidataUrls?: number;
@@ -309,7 +325,8 @@ export async function autoCorroborateAlbums(
   }
 
   // Wikidata direct RYM (P8392) / AOTY (P7067) release URL lookup for 1-source pending & editorial discovery picks
-  const urlTargets = albums
+  const includeExternalUrls = shouldLookupExternalUrls(store, settings.sources.rym || settings.sources.aoty);
+  const urlTargets = (includeExternalUrls ? albums : [])
     .filter((a) => {
       if (a.excluded) return false;
       const d = decide(a, settings, today);

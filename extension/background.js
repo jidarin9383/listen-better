@@ -233,14 +233,15 @@ async function tick() {
     await chrome.storage.local.set({ lastError: e.message });
     return;
   }
+  const refresh = config.refresh || {};
+  const backfill = config.detailBackfill || {};
+  if (refresh.enabled !== true && backfill.enabled !== true) return;
   if (await resumeWaitingRun()) return;
   const run = await getRun();
   if (await isRunActivelyInFlight(run)) return;
   if ((await getTargetWindowId()) === null) return;
 
-  const refresh = config.refresh || {};
   const chartTargets = uniqueUrls(refresh.targets);
-  const backfill = config.detailBackfill || {};
   const backfillTargets = uniqueUrls(backfill.targets);
   const { lastRunDate, lastChallengeDate, lastAutoBackfillAt } = await chrome.storage.local.get([
     'lastRunDate',
@@ -248,13 +249,13 @@ async function tick() {
     'lastAutoBackfillAt'
   ]);
 
-  if (refresh.enabled && chartTargets.length && lastRunDate !== today() && new Date().getHours() >= refresh.hour) {
+  if (refresh.enabled === true && chartTargets.length && lastRunDate !== today() && new Date().getHours() >= refresh.hour) {
     await startRun(false, chartTargets, { backfillOnly: false });
     return;
   }
 
   if (
-    backfill.enabled &&
+    backfill.enabled === true &&
     backfillTargets.length &&
     lastChallengeDate !== today() &&
     (!lastAutoBackfillAt || Date.now() - lastAutoBackfillAt >= AUTO_BACKFILL_COOLDOWN_MS)
@@ -341,6 +342,17 @@ async function step() {
     run.tabId = null;
     await setRun(run);
     return;
+  }
+  if (!run.manual) {
+    // Pending alarms and window-open events can resume runs without passing through tick().
+    const config = await fetchAndStoreConfig().catch(() => null);
+    const phaseConfig = run.phase === 'backfill' ? config?.detailBackfill : config?.refresh;
+    if (phaseConfig?.enabled !== true) {
+      run.status = 'done';
+      run.finishedAt = new Date().toISOString();
+      await setRun(run);
+      return;
+    }
   }
   let tab;
   try {

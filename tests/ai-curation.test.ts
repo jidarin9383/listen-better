@@ -477,7 +477,7 @@ describe('Ollama / AI configuration, audience+critic reviews, taste curator, and
     }
   });
 
-  it('prioritizes zero-evidence selected albums breadth-first (P4K -> AOTY -> RYM) in /api/ext/config', async () => {
+  it('prioritizes zero-evidence selected albums breadth-first (AOTY -> RYM) in /api/ext/config', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'relay-ext-backfill-'));
     const unadmittedSelected = makeAlbum('Act One', 'Priority LP', ['Rock'], { detailCaptured: false });
     const admittedSelected = makeAlbum('Act Two', 'Already In Playlist', ['Rock'], { detailCaptured: false, admittedMonth: '2026-11' });
@@ -504,13 +504,8 @@ describe('Ollama / AI configuration, audience+critic reviews, taste curator, and
       const cookie = setup.headers['set-cookie'] as string;
       const token = (await app.inject({ method: 'POST', url: '/api/extension/token', headers: { cookie } })).json().token as string;
 
-      // Default: detailBackfill enabled out of the box
       const cfgDefault = (await app.inject({ url: '/api/ext/config', headers: { authorization: `Bearer ${token}` } })).json();
-      expect(cfgDefault.detailBackfill).toMatchObject({
-        enabled: true,
-        batchSize: 4,
-        pendingCount: 7
-      });
+      expect(cfgDefault.detailBackfill).toBeUndefined();
 
       // Disable detailBackfill -> omits detailBackfill field cleanly
       await app.inject({
@@ -541,20 +536,20 @@ describe('Ollama / AI configuration, audience+critic reviews, taste curator, and
         }
       });
       expect(putRes.statusCode).toBe(200);
-      expect(putRes.json().pendingDetailCount).toBe(7);
+      expect(putRes.json().pendingDetailCount).toBe(6);
 
       const cfgBatch2 = (await app.inject({ url: '/api/ext/config', headers: { authorization: `Bearer ${token}` } })).json();
       expect(cfgBatch2.detailBackfill).toMatchObject({
         enabled: true,
         batchSize: 2,
-        pendingCount: 7
+        pendingCount: 6
       });
       expect(cfgBatch2.detailBackfill.targets).toEqual([
         unadmittedSelected.sources[1]!.url, // Act One AOTY (excludes search URL, prefers AOTY over RYM)
         admittedSelected.sources[1]!.url    // Act Two AOTY (covers 2nd zero-evidence album before 1st album's RYM)
       ]);
 
-      // Canonical Pitchfork URL takes priority over AOTY/RYM when present, and Pass 2 fills remaining capacity
+      // Even a canonical Pitchfork URL is reserved for server backfill.
       unadmittedSelected.sources[2]!.url = 'https://pitchfork.com/reviews/albums/act-one-priority-lp/';
       unadmittedSelected.sources[2]!.status = 'ok';
       const seed2 = new Store(dir);
@@ -575,10 +570,10 @@ describe('Ollama / AI configuration, audience+critic reviews, taste curator, and
       });
       const cfgBatch4 = (await app.inject({ url: '/api/ext/config', headers: { authorization: `Bearer ${token}` } })).json();
       expect(cfgBatch4.detailBackfill.targets).toEqual([
-        unadmittedSelected.sources[2]!.url, // Pass 1: Act One Pitchfork first
-        admittedSelected.sources[1]!.url,   // Pass 1: Act Two AOTY second (zero-evidence coverage before Act Four)
-        unadmittedSelected.sources[1]!.url, // Pass 2: secondary sources (Act One AOTY)
-        unadmittedSelected.sources[0]!.url  // Pass 2: secondary sources (Act One RYM)
+        unadmittedSelected.sources[1]!.url, // Pass 1: Act One AOTY
+        admittedSelected.sources[1]!.url,   // Pass 1: Act Two AOTY
+        unadmittedSelected.sources[0]!.url, // Pass 2: Act One RYM
+        hasP4kSnippetFromChart.sources[1]!.url // Pass 2: next eligible album
       ]);
     } finally {
       await app.close();

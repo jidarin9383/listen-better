@@ -3,8 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../server/app.js';
+import type { PatrolTarget } from '../shared/types.js';
+import { PatrolService } from '../server/patrol.js';
 import { ExtensionService } from '../server/extension.js';
-import { decide, defaultSettings } from '../server/policy.js';
+import { decide, defaultSettings, isObservationFresh } from '../server/policy.js';
 import { formatSourceScore } from '../shared/format.js';
 import { parseChart, parseCapturedPage } from '../server/sources/charts.js';
 import { parseCustomCapturedPage } from '../server/sources/custom-parser.js';
@@ -349,7 +351,7 @@ describe('SSRF guard, multi-site parsers, RSS patrol & extensible sources', () =
       const setupRes = await app.inject({ method: 'POST', url: '/api/setup', payload: { password: 'patrol-test-password-1234' } });
       const cookie = setupRes.headers['set-cookie'] as string;
 
-      // Default seeds 6 targets; add 2 more (1 RSS + 1 Sputnikmusic) -> 8 total (> 6)
+      // Eight server defaults plus one RSS and one extension target.
       const rssRes = await app.inject({
         method: 'POST',
         url: '/api/patrol/targets',
@@ -377,21 +379,27 @@ describe('SSRF guard, multi-site parsers, RSS patrol & extensible sources', () =
         }
       });
       expect(spRes.statusCode).toBe(200);
-      expect(spRes.json().targets.length).toBe(8);
-      expect(spRes.json().extension.refresh.targets.length).toBe(7);
+      expect(spRes.json().targets).toHaveLength(10);
+      expect(spRes.json().extension.refresh.targets).toEqual(['https://www.sputnikmusic.com/best/albums/{year}/']);
 
       const runRes = await app.inject({ method: 'POST', url: '/api/patrol/rss/run', headers: { cookie }, payload: {} });
       expect(runRes.statusCode).toBe(200);
       expect(runRes.json()).toMatchObject({ targetsChecked: 1, targetsSucceeded: 1, added: 1 });
 
-      // Check ExtensionService retains >3 unique source reports
+      // Browser and server reports for the same source are retained independently.
       const store = new Store(dir);
       try {
         const ext = new ExtensionService(store);
+        const browserSeenAt = '2026-01-15T12:00:00.000Z';
         for (const s of ['rym', 'aoty', 'pitchfork', 'sputnikmusic', 'douban', 'bandcamp_daily']) {
-          ext.report({ source: s, state: 'ok', message: 'ok', url: `https://example.com/${s}`, at: new Date().toISOString() });
+          ext.report({ source: s, state: 'ok', message: 'ok', url: `https://example.com/${s}`, at: browserSeenAt });
         }
-        expect(ext.state().reports.length).toBe(6);
+        expect(ext.state().reports).toHaveLength(7);
+        ext.report({
+          source: 'bandcamp_daily', channel: 'server', state: 'ok', message: 'ok',
+          url: 'https://daily.bandcamp.com/feed', at: '2026-01-15T13:00:00.000Z'
+        });
+        expect(ext.state().lastSeen).toBe(browserSeenAt);
       } finally {
         store.close();
       }
@@ -541,4 +549,215 @@ describe('SSRF guard, multi-site parsers, RSS patrol & extensible sources', () =
       ]
     });
   });
+});
+const pitchforkIndexUrl = 'https://pitchfork.com/reviews/albums/';
+const pitchforkBnmUrl = 'https://pitchfork.com/reviews/best/albums/';
+
+function pitchforkState(transformed: object): string {
+  return `<script>window.__PRELOADED_STATE__ = ${JSON.stringify({ transformed })};</script>`;
+}
+
+function pitchforkIndex(...items: { slug: string; reissue?: boolean }[]): string {
+  return pitchforkState({
+    bundle: { containers: [{ items: items.map(({ slug, reissue }) => ({
+      url: `/reviews/albums/${slug}/`,
+      artist: 'Test Quartet',
+      dangerousHed: slug,
+      dangerousDek: 'A detailed summary from the album review listing.',
+      ratingValue: { score: 8.6, isBestNewReissue: reissue }
+    })) }] }
+  });
+}
+
+function pitchforkDetail(slug: string, score: number): string {
+  return pitchforkState({
+    review: { headerProps: { artist: 'Test Quartet', title: slug, musicRating: { rating: score } } }
+  }) + '<article><p>The quartet develops each motif through patient shifts in rhythm and texture.</p></article>';
+}
+
+const doubanChartUrl = 'https://music.douban.com/chart';
+const doubanChart = '<ul class="chart-list"><li><p class="entry"><a href="/subject/39013477/">Superstar (EP)</a> / A2O SOUL</p></li></ul>';
+
+async function withPatrol(
+  fetchImpl: typeof fetch,
+  run: (patrol: PatrolService, store: Store, extension: ExtensionService) => Promise<void>
+): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-server-patrol-'));
+  const store = new Store(dir);
+  const extension = new ExtensionService(store);
+  const patrol = new PatrolService(store, extension, { fetchImpl, skipDns: true });
+  try {
+    await run(patrol, store, extension);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+it('marks Pitchfork Best New Albums entries as BNM except reissues', () => {
+  const html = pitchforkIndex({ slug: 'New Album' }, { slug: 'Archival Album', reissue: true });
+  const bnm = parseCapturedPage('pitchfork', html, pitchforkBnmUrl);
+  expect(bnm.albums.map((album) => album.sources[0]?.bestNewMusic)).toEqual([true, false]);
+  expect(bnm.albums[1]?.format).toBe('Reissue');
+  expect(parseCapturedPage('pitchfork', html, pitchforkIndexUrl).albums[0]?.sources[0]?.bestNewMusic).toBe(false);
+});
+
+it('migrates built-ins idempotently and keeps disabled extension, server and RSS targets through extension sync', async () => {
+  await withPatrol(vi.fn<typeof fetch>(), async (patrol, store, extension) => {
+    const legacy: PatrolTarget[] = [
+      { id: 'legacy-rym', label: 'RYM', url: 'https://rateyourmusic.com/charts/top/album/{year}/1/', sourceId: 'rym',
+        transport: 'extension', enabled: true, parserMode: 'builtin', cadence: 'weekly' },
+      { id: 'legacy-p4k', label: 'Pitchfork', url: pitchforkIndexUrl, sourceId: 'pitchfork',
+        transport: 'extension', enabled: true, parserMode: 'builtin', cadence: 'weekly' },
+      { id: 'my-rss', label: 'RSS', url: 'https://music.example/feed', sourceId: 'custom:music.example',
+        transport: 'rss', enabled: true, parserMode: 'rss', cadence: 'daily' }
+    ];
+    store.setValue('patrol-targets', JSON.stringify(legacy));
+    patrol.migrateToServerFirstTargets();
+    const migrated = patrol.listTargets();
+    expect(migrated.filter(({ transport }) => transport === 'server')).toHaveLength(8);
+    expect(migrated).toEqual(expect.arrayContaining([
+      { ...legacy[0], enabled: false }, { ...legacy[1], transport: 'server' }, legacy[2]
+    ]));
+    expect(extension.refresh()).toMatchObject({ enabled: false, detailBackfill: false, targets: [] });
+    patrol.migrateToServerFirstTargets();
+    expect(patrol.listTargets()).toEqual(migrated);
+
+    const newUrl = 'https://www.albumoftheyear.org/ratings/user-highest-rated/lp/2026/';
+    const synced = patrol.syncFromExtensionTargets([newUrl]);
+    expect(synced).toEqual(expect.arrayContaining(migrated));
+    const newTarget = synced.find(({ url }) => url === newUrl)!;
+    expect(patrol.deleteTarget(newTarget.id)).toEqual(expect.arrayContaining(migrated));
+    expect(extension.refresh().targets).toEqual([]);
+  });
+});
+
+it('retains an old custom extension target in a disabled state during migration', async () => {
+  await withPatrol(vi.fn<typeof fetch>(), async (patrol, store, extension) => {
+    const custom: PatrolTarget = {
+      id: 'legacy-custom', label: 'Custom', url: 'https://music.example/charts', sourceId: 'custom:music.example',
+      transport: 'extension', enabled: true, parserMode: 'selector', cadence: 'weekly'
+    };
+    store.setValue('patrol-targets', JSON.stringify([custom]));
+    patrol.migrateToServerFirstTargets();
+    expect(patrol.listTargets().find(({ id }) => id === custom.id)).toEqual({ ...custom, enabled: false });
+    expect(extension.refresh().targets).toEqual([]);
+  });
+});
+
+it('continues to the next server target after 403, 429 and timeout', async () => {
+  const fetchImpl = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 403 }))
+    .mockResolvedValueOnce(new Response(null, { status: 429 }))
+    .mockRejectedValueOnce(new DOMException('Timed out', 'TimeoutError'))
+    .mockResolvedValueOnce(new Response(null, { status: 500 }))
+    .mockResolvedValueOnce(new Response(doubanChart))
+    .mockResolvedValueOnce(Response.json({ data: { items: [] } }))
+    .mockResolvedValueOnce(new Response('<feed/>'));
+  await withPatrol(fetchImpl, async (patrol, store) => {
+    patrol.migrateToServerFirstTargets();
+    const summary = await patrol.runServerPatrol({ includeRss: false, detailBackfillLimit: 0 });
+    const requested = fetchImpl.mock.calls.map(([url]) => new URL(String(url)));
+    expect(requested.map(({ hostname, pathname }) => hostname + pathname)).toEqual(
+      patrol.listTargets().filter(({ sourceId }) => sourceId !== 'listenbrainz').map(({ url }) => {
+        const { hostname, pathname } = new URL(url);
+        return hostname + pathname;
+      })
+    );
+    expect(summary).toMatchObject({ targetsChecked: 8, targetsSucceeded: 4, added: 1 });
+    expect(summary.results.map(({ state }) => state)).toEqual(['challenge', 'challenge', 'error', 'error', 'ok', 'ok', 'ok', 'ok']);
+    expect(store.albums()[0]?.sources[0]).toMatchObject({ source: 'douban', collectionMethod: 'server-fetch' });
+  });
+});
+
+it('bounds backfill attempts, skips completed details and continues after a failed detail', async () => {
+  const completed = pitchforkIndexUrl + 'completed/';
+  const failed = pitchforkIndexUrl + 'failed/';
+  const succeeds = pitchforkIndexUrl + 'succeeds/';
+  const later = pitchforkIndexUrl + 'later/';
+  const fetchImpl = vi.fn<typeof fetch>(async (url) => {
+    if (url === pitchforkBnmUrl) return new Response(pitchforkIndex(
+      { slug: 'completed' }, { slug: 'failed' }, { slug: 'succeeds' }, { slug: 'later' }
+    ));
+    if (url === failed) return new Response(null, { status: 429 });
+    if (url === succeeds) return new Response(pitchforkDetail('succeeds', 8.6));
+    throw new Error('Unexpected backfill request');
+  });
+  await withPatrol(fetchImpl, async (patrol, store) => {
+    patrol.migrateToServerFirstTargets();
+    store.saveAlbums(parseCapturedPage('pitchfork', pitchforkDetail('completed', 8.6), completed).albums);
+    const run = await patrol.runServerPatrol({ targetId: 'preset-pitchfork-bnm', detailBackfillLimit: 2 });
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([pitchforkBnmUrl, failed, succeeds]);
+    expect(run).toMatchObject({ targetsSucceeded: 1, results: [{ state: 'ok' }] });
+    const evidence = (url: string) => store.albums().flatMap(({ sources }) => sources).find((obs) => obs.url === url);
+    expect(evidence(failed)).toMatchObject({ score: 8.6, bestNewMusic: true });
+    expect(evidence(succeeds)).toMatchObject({ score: 8.6, bestNewMusic: true, detailCaptured: true });
+    expect(evidence(succeeds)?.reviewSnippets).toHaveLength(1);
+    expect(evidence(later)?.detailCaptured).toBeFalsy();
+  });
+});
+
+it('keeps list evidence when a scored Pitchfork detail omits the list summary', async () => {
+  const fetchImpl = vi.fn<typeof fetch>(async (url) => new Response(url === pitchforkBnmUrl
+    ? pitchforkIndex({ slug: 'missing-fields' })
+    : pitchforkDetail('missing-fields', 8.6)));
+  await withPatrol(fetchImpl, async (patrol, store) => {
+    patrol.migrateToServerFirstTargets();
+    await patrol.runServerPatrol({ targetId: 'preset-pitchfork-bnm', detailBackfillLimit: 1 });
+    expect(store.albums()[0]?.sources[0]).toMatchObject({
+      detailCaptured: true, status: 'ok', score: 8.6, criticScore: 8.6, bestNewMusic: true,
+      editorialSummary: 'A detailed summary from the album review listing.'
+    });
+  });
+});
+
+it('accepts passive captures with refresh disabled and exposes server patrol via the API', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-passive-server-sources-'));
+  const patrolFetch = vi.fn<typeof fetch>();
+  const app = await createApp({ dataDir: dir, scheduler: false, patrolFetch, skipPatrolDns: true });
+  try {
+    const setup = await app.inject({ method: 'POST', url: '/api/setup', payload: { password: 'phase1-test-passphrase' } });
+    const cookie = setup.headers['set-cookie'] as string;
+    const paired = await app.inject({ method: 'POST', url: '/api/extension/token', headers: { cookie } });
+    const headers = { authorization: `Bearer ${paired.json().token}` };
+    const pages = [
+      ['pitchfork', pitchforkBnmUrl, pitchforkIndex({ slug: 'Passive Album' })],
+      ['douban', doubanChartUrl, doubanChart],
+      ['stereogum', 'https://stereogum.com/category/reviews/album-of-the-week/', `
+        <div class="PostCard_stackedWrapper__abc">
+          <h3 class="PostCard_title__123"><a href="/2026/11/album-of-the-week-danz-cm/">Album Of The Week: Danz CM <em>The Interdimensional Music</em></a></h3>
+        </div>`],
+      ['the_quietus', 'https://thequietus.com/columns/quietus-reviews/album-of-the-week/', `
+        <article class="post-card"><h2><a href="/quietus-reviews/album-of-the-week/richard-skelton-noon-review/">Worlds Apart: Noon by Richard Skelton &amp; Lawrence English</a></h2></article>`]
+    ] as const;
+    for (const [source, url, html] of pages) {
+      const result = await app.inject({ method: 'POST', url: '/api/ext/capture', headers, payload: { url, html } });
+      expect(result.json(), source).toMatchObject({ status: 'captured', receipt: { source, added: 1 } });
+    }
+    expect(patrolFetch).not.toHaveBeenCalled();
+
+    patrolFetch.mockImplementation(async (url) => {
+      if (url === pitchforkBnmUrl) return new Response(pitchforkIndex({ slug: 'Server Album' }));
+      if (url === pitchforkIndexUrl + 'server-album/') return new Response(pitchforkDetail('Server Album', 8.6));
+      throw new Error('Unexpected server request');
+    });
+    const run = await app.inject({
+      method: 'POST', url: '/api/patrol/run', headers: { cookie }, payload: { targetId: 'preset-pitchfork-bnm' }
+    });
+    expect(run.statusCode).toBe(200);
+    expect(run.json()).toMatchObject({ targetsChecked: 1, targetsSucceeded: 1, added: 1 });
+    expect(patrolFetch.mock.calls.map(([url]) => url)).toContain(pitchforkBnmUrl);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('keeps server observations for 90 days', () => {
+  const observation = parseCapturedPage('pitchfork', pitchforkIndex({ slug: 'Fresh Album' }), pitchforkBnmUrl)
+    .albums[0]!.sources[0]!;
+  const serverObservation = { ...observation, collectionMethod: 'server-fetch' as const };
+  const expiresAt = Date.parse(observation.observedAt) + 90 * 86_400_000;
+  expect(isObservationFresh(serverObservation, expiresAt - 1)).toBe(true);
+  expect(isObservationFresh(serverObservation, expiresAt)).toBe(false);
 });

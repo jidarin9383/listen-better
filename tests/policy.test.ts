@@ -1,12 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { decide, defaultSettings, albumId } from '../server/policy.js';
+import { decide, defaultSettings, albumId, isObservationFresh } from '../server/policy.js';
 import type { Album, Observation } from '../shared/types.js';
 
-const obs = (source: Observation['source'], score: number, votes: number | null = 500): Observation => ({
+const obs = (source: Observation['source'], score: number | null, votes: number | null = 500): Observation => ({
   source,
   score,
   votes,
-  scale: source === 'rym' ? 5 : source === 'aoty' ? 100 : 10,
+  scale: source === 'rym' ? 5 : ['aoty', 'metacritic'].includes(source) ? 100 : 10,
   url: 'https://example.com',
   observedAt: '2026-11-16T00:00:00Z',
   status: 'ok'
@@ -114,5 +114,124 @@ describe('cross-source & direct selection decisions', () => {
     expect(decide(ep, defaultSettings, '2026-11-16').status).toBe('selected');
     expect(decide(unknownDated, defaultSettings, '2026-11-16').status).toBe('selected');
     expect(decide(reissue, defaultSettings, '2026-11-16').status).toBe('format_conflict');
+  });
+});
+
+describe('Phase 3 source policy', () => {
+  const decideSources = (sources: Observation[], changes: Partial<Album> = {}, settings = defaultSettings) =>
+    decide({ ...album(sources), ...changes }, settings, '2026-11-16');
+  const radar = obs('listenbrainz', null, null);
+  const stereogum = obs('stereogum', null, null);
+  const noSingle = { ...defaultSettings, allowSingleSourceAcclaim: false };
+
+  it.each([
+    [obs('pitchfork', 8), stereogum],
+    [obs('fantano', 8), obs('the_quietus', null, null)],
+    [obs('metacritic', 80, 4), obs('douban', 8, 50)]
+  ])('selects two qualifying sources (%j and %j)', (first, second) => {
+    expect(decideSources([first, second], {}, noSingle)).toMatchObject({
+      status: 'selected', qualifyingSources: [first.source, second.source]
+    });
+  });
+
+  it('requires three distinct sources when configured and lets a low score veto consensus', () => {
+    const settings = { ...noSingle, minSources: 3 };
+    const sources = [obs('pitchfork', 8), stereogum, obs('douban', 8, 50)];
+    expect(decideSources(sources.slice(0, 2), {}, settings).status).toBe('pending');
+    expect(decideSources(sources, {}, settings)).toMatchObject({
+      status: 'selected', qualifyingSources: ['pitchfork', 'stereogum', 'douban']
+    });
+    expect(decideSources([...sources, obs('metacritic', 55, 4)], {}, settings)).toMatchObject({
+      status: 'disagreement', negativeSources: ['metacritic']
+    });
+  });
+
+  it('requires four Metacritic reviews for positive and negative evidence', () => {
+    expect(decideSources([obs('metacritic', 95, 3), stereogum])).toMatchObject({
+      status: 'pending', qualifyingSources: ['stereogum']
+    });
+    const underReviewed = decideSources([obs('metacritic', 55, 3), radar]);
+    expect(underReviewed.status).toBe('selected');
+    expect(underReviewed.negativeSources).toBeUndefined();
+    expect(decideSources([obs('metacritic', 64, 4)])).toMatchObject({
+      status: 'pending', negativeSources: ['metacritic']
+    });
+    expect(decideSources([obs('metacritic', 65, 4), radar]).status).toBe('selected');
+    const settings = {
+      ...defaultSettings,
+      extraSources: { ...defaultSettings.extraSources, metacritic: { enabled: true, negativeThreshold: 70 } }
+    };
+    expect(decideSources([obs('metacritic', 69, 4), radar], {}, settings)).toMatchObject({
+      status: 'disagreement', negativeSources: ['metacritic']
+    });
+  });
+
+  it('does not let a configured vote threshold lower the four-review minimum', () => {
+    const metacritic = { enabled: true, votesThreshold: 3 };
+    const settings = { ...defaultSettings, extraSources: { ...defaultSettings.extraSources, metacritic } };
+    expect(decideSources([obs('metacritic', 95, 3), stereogum], {}, settings)).toMatchObject({
+      status: 'pending', qualifyingSources: ['stereogum']
+    });
+  });
+
+  it('admits dated Metacritic 80/4 and Douban 8.3/1000 as strong single sources', () => {
+    const metacritic = { ...obs('metacritic', 80, null), criticVotes: 4 };
+    for (const source of [metacritic, obs('douban', 8.3, 1000)]) {
+      expect(decideSources([source]).status).toBe('selected');
+      expect(decideSources([source], { releaseDate: '' }).status).toBe('pending');
+      expect(decideSources([source], {}, noSingle).status).toBe('pending');
+    }
+    expect(decideSources([obs('metacritic', 79, 4)]).status).toBe('pending');
+    expect(decideSources([obs('douban', 8.3, 999)]).status).toBe('pending');
+    expect(decideSources([obs('douban', 8.2, 1000)]).status).toBe('pending');
+  });
+
+  it('admits radar directly but reports a disagreement with an enabled low score', () => {
+    expect(decideSources([radar], {}, noSingle)).toMatchObject({
+      status: 'selected', qualifyingSources: ['listenbrainz'], reasons: ['常听艺人新专雷达直通']
+    });
+    expect(decideSources([radar, stereogum]).reasons).toEqual(['跨站高分入选']);
+    for (const low of [obs('pitchfork', 5.5, null), obs('metacritic', 55, 6)]) {
+      expect(decideSources([radar, low])).toMatchObject({
+        status: 'disagreement', qualifyingSources: ['listenbrainz'], negativeSources: [low.source]
+      });
+    }
+  });
+
+  it.each([
+    [{ excluded: true }, 'excluded'],
+    [{ format: 'Reissue' }, 'format_conflict'],
+    [{ releaseDate: '2026-11-17' }, 'too_new'],
+    [{ releaseDate: '2026-08-17' }, 'out_of_window']
+  ] as const)('applies %s before radar admission', (changes, status) => {
+    expect(decideSources([radar], changes)).toMatchObject({ status, qualifyingSources: [] });
+  });
+
+  it('excludes disabled extra sources from all selection paths', () => {
+    const extraSources = Object.fromEntries(
+      Object.entries(defaultSettings.extraSources ?? {}).map(([source, rule]) => [source, { ...rule, enabled: false }])
+    );
+    const settings = { ...defaultSettings, extraSources };
+    const decision = decideSources([
+      obs('metacritic', 95, 20), obs('metacritic', 55, 6), obs('douban', 9, 1000),
+      obs('fantano', 9), stereogum, radar, obs('pitchfork', 8)
+    ], {}, settings);
+    expect(decision).toMatchObject({ status: 'pending', qualifyingSources: ['pitchfork'] });
+    expect(decision.negativeSources).toBeUndefined();
+  });
+});
+
+describe('observation freshness by collection method', () => {
+  it.each([
+    ['server-fetch', 90 * 86_400_000],
+    ['browser-capture', 30 * 86_400_000],
+    ['rss-feed', 30 * 86_400_000],
+    [undefined, 6 * 3_600_000]
+  ] as const)('expires %s exactly at its time limit', (collectionMethod, ttl) => {
+    const evidence = { ...obs('pitchfork', 8), ...(collectionMethod && { collectionMethod }) };
+    const expiresAt = Date.parse(evidence.observedAt) + ttl;
+    expect(isObservationFresh(evidence, expiresAt - 1)).toBe(true);
+    expect(isObservationFresh(evidence, expiresAt)).toBe(false);
+    expect(isObservationFresh({ ...evidence, observedAt: 'invalid' }, expiresAt)).toBe(false);
   });
 });

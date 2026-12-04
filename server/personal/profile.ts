@@ -11,10 +11,11 @@ import type {
   TasteModelWeights,
   TasteProfile
 } from '../../shared/personal.js';
-import type { Album, CoreSourceName, SourceName } from '../../shared/types.js';
+import type { Album, SourceName } from '../../shared/types.js';
 import type { Store } from '../store.js';
 import { decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
 import { normalizeIdentity } from '../sources/parsers.js';
+import { CORE_SOURCE_IDS, getSourceDefinition } from '../sources/registry.js';
 import { canonicalizeGenre } from './enrichment.js';
 import { computeTasteModel, DEFAULT_TASTE_WEIGHTS, listAvoidanceOverrides } from './learning.js';
 
@@ -234,9 +235,13 @@ export function computeAlbumQualityScore(album: Album, qualifyingSources?: Sourc
   const qualCount = qualifyingSources?.length ?? album.decision?.qualifyingSources.length ?? okSources.length;
   const consensusPart = qualCount >= 3 ? 5 : qualCount >= 2 ? 3 : 0;
   const bnmOrPick = okSources.some((s) => s.bestNewMusic || s.editorialPick) ? 3 : 0;
-  const totalVotes = okSources.reduce((sum, s) => sum + (s.votes ?? 0), 0);
+  const totalVotes = okSources.reduce((sum, s) => sum + (s.source === 'rym' || s.source === 'aoty' ? s.votes ?? 0 : 0), 0);
   const votePart = totalVotes >= 3000 ? 2 : totalVotes >= 1000 ? 1 : 0;
-  return clamp(scorePart + consensusPart + bnmOrPick + votePart, 0, 20);
+  const criticVotes = scored.reduce(
+    (max, s) => s.source === 'metacritic' ? Math.max(max, s.votes ?? s.criticVotes ?? 0) : max, 0
+  );
+  const criticPart = criticVotes >= 12 ? 2 : criticVotes >= 6 ? 1 : 0;
+  return clamp(scorePart + consensusPart + bnmOrPick + Math.max(votePart, criticPart), 0, 20);
 }
 
 export function computeAlbumFitScore(
@@ -669,7 +674,12 @@ function searchUrlForSource(
 ): string {
   if (source === 'rym') return cachedUrls?.rymUrl || rymGoogleSearchUrl(artist, title);
   if (source === 'aoty') return cachedUrls?.aotyUrl || `https://www.albumoftheyear.org/search/?q=${encodeURIComponent(`${artist} ${title}`)}`;
-  return `https://pitchfork.com/search/?q=${encodeURIComponent(`${artist} ${title}`)}`;
+  if (source === 'pitchfork') return `https://pitchfork.com/search/?q=${encodeURIComponent(`${artist} ${title}`)}`;
+  const origin = source === 'metacritic' ? 'https://metacritic.com'
+    : source === 'listenbrainz' ? 'https://musicbrainz.org' : getSourceDefinition(source)?.origin;
+  const site = origin?.replace(/^https:\/\//, '') ?? (source.startsWith('custom:') ? source.slice('custom:'.length) : '');
+  const query = [site && `site:${site}`, `"${artist}" "${title}"`, source === 'fantano' && 'theneedledrop'].filter(Boolean).join(' ');
+  return `https://www.google.com/search?q=${encodeURIComponent(query)}`;
 }
 
 export function buildCorroborationQueue(store: Store, now = new Date(), limit = 20): CorroborationItem[] {
@@ -677,7 +687,13 @@ export function buildCorroborationQueue(store: Store, now = new Date(), limit = 
   const settings = store.settings();
   const today = todayInTimezone(settings.schedule.timezone, now);
   const nowMs = now.getTime();
-  const enabledSources = (['rym', 'aoty', 'pitchfork'] as CoreSourceName[]).filter((s) => settings.sources[s]);
+  const enabledSources = [...new Set([...CORE_SOURCE_IDS, ...Object.keys(settings.extraSources ?? {})])]
+    .filter((source) => {
+      if (!isSourceEnabled(settings, source)) return false;
+      const role = getSourceDefinition(source)?.role;
+      return source === 'listenbrainz' || role !== 'editorial' || settings.extraSources?.[source]?.countTowardSelection;
+    })
+    .sort((a, b) => Number(getSourceDefinition(b)?.transport === 'server') - Number(getSourceDefinition(a)?.transport === 'server'));
 
   const directUrlMap = new Map<string, { rymUrl?: string; aotyUrl?: string }>();
   const cacheRows = store.database
@@ -707,16 +723,14 @@ export function buildCorroborationQueue(store: Store, now = new Date(), limit = 
 
     const decision = decide(album, settings, today);
     if (decision.status !== 'pending' || decision.qualifyingSources.length < 1) continue;
+    if (decision.qualifyingSources.length >= settings.minSources) continue;
 
-    const rawMissing = enabledSources.filter(
-      (s) => !album.sources.some((o) => o.source === s && o.status === 'ok' && o.score !== null && isObservationFresh(o, nowMs))
-    );
-    if (!rawMissing.length) continue;
-
-    const missingSources =
-      !album.releaseDate || album.format === 'Unknown'
-        ? [...rawMissing.filter((s) => s !== 'pitchfork'), ...rawMissing.filter((s) => s === 'pitchfork')]
-        : rawMissing;
+    const missingSources = enabledSources.filter((source) => {
+      const role = getSourceDefinition(source)?.role;
+      return !album.sources.some((o) => o.source === source && o.status === 'ok' &&
+        (role === 'editorial' || (!role && o.editorialPick) || o.score !== null) && isObservationFresh(o, nowMs));
+    });
+    if (!missingSources.length) continue;
 
     const match = scoreAlbumTaste(album, taste.artistScoreMap, taste.genreScoreMap, taste.descriptorScoreMap, taste.learning.weights);
     const personalScore = match.artistAffinity + match.genreOverlap + match.descriptorAffinity - match.negativePenalty;

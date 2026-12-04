@@ -3,7 +3,7 @@ export interface WebSourceMeta {
   label: string;
   name: string;
   role: 'scored' | 'editorial';
-  transport: 'extension' | 'rss';
+  transport: 'extension' | 'rss' | 'server';
   scale?: number;
   defaultScore?: number;
   defaultNegative?: number;
@@ -11,6 +11,36 @@ export interface WebSourceMeta {
 }
 
 export const EXTRA_WEB_SOURCES: WebSourceMeta[] = [
+  {
+    id: 'metacritic',
+    label: 'MC',
+    name: 'Metacritic',
+    role: 'scored',
+    transport: 'server',
+    scale: 100,
+    defaultScore: 80,
+    defaultNegative: 65,
+    origin: 'https://www.metacritic.com'
+  },
+  {
+    id: 'fantano',
+    label: 'Fantano',
+    name: 'The Needle Drop (Fantano)',
+    role: 'scored',
+    transport: 'server',
+    scale: 10,
+    defaultScore: 8,
+    defaultNegative: 5,
+    origin: 'https://www.youtube.com'
+  },
+  {
+    id: 'listenbrainz',
+    label: '艺人雷达',
+    name: 'ListenBrainz 常听艺人雷达',
+    role: 'editorial',
+    transport: 'server',
+    origin: 'https://api.listenbrainz.org'
+  },
   {
     id: 'bandcamp_daily',
     label: 'Bandcamp',
@@ -24,7 +54,7 @@ export const EXTRA_WEB_SOURCES: WebSourceMeta[] = [
     label: 'Stereogum',
     name: 'Stereogum 本周专辑',
     role: 'editorial',
-    transport: 'extension',
+    transport: 'server',
     origin: 'https://stereogum.com'
   },
   {
@@ -32,7 +62,7 @@ export const EXTRA_WEB_SOURCES: WebSourceMeta[] = [
     label: 'Quietus',
     name: 'The Quietus',
     role: 'editorial',
-    transport: 'extension',
+    transport: 'server',
     origin: 'https://thequietus.com'
   },
   {
@@ -51,7 +81,7 @@ export const EXTRA_WEB_SOURCES: WebSourceMeta[] = [
     label: '豆瓣',
     name: '豆瓣音乐',
     role: 'scored',
-    transport: 'extension',
+    transport: 'server',
     scale: 10,
     defaultScore: 8.0,
     defaultNegative: 6.5,

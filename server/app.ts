@@ -16,7 +16,7 @@ import { Runner } from './runner.js';
 import { Scheduler } from './scheduler.js';
 import { decide, todayInTimezone } from './policy.js';
 import { saveCapture, mergeCaptureConflict, dedupeCollaborativeAlbums } from './capture.js';
-import { CaptureError } from './sources/charts.js';
+import { CaptureError, parseCapturedPage } from './sources/charts.js';
 import { cleanAlbumTitle, cleanArtistName, cleanEditorialSummary, isLikelyNonAlbumArticle, normalizeGenres } from './sources/normalize.js';
 import { parseCustomCapturedPage } from './sources/custom-parser.js';
 import { getSourceDefinition } from './sources/registry.js';
@@ -146,9 +146,12 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  const telegram=new TelegramService({store,runner,getExtensionState:()=>extension.state(store.albums()),fetchImpl:options.telegramFetch,enablePolling:options.scheduler!==false});
  const automation=options.scheduler===false?null:new AutomationCoordinator({store,aiClient,reviewQueue,runner,netease,telegram});
  const patrol=new PatrolService(store,extension,{fetchImpl:options.patrolFetch,skipDns:options.skipPatrolDns,llm:aiClient,automation:automation??undefined});
- if(store.getValue('patrol-unified-ext-v1')!=='true'){
-  patrol.migrateLegacyBuiltInRssTargets();
-  store.setValue('patrol-unified-ext-v1','true');
+ if(store.getValue('patrol-server-first-v2')!=='true'){
+  store.transaction(()=>{
+   patrol.migrateToServerFirstTargets(store.getValue('patrol-server-first-v1')==='true');
+   store.setValue('patrol-server-first-v1','true');
+   store.setValue('patrol-server-first-v2','true');
+  });
  }
  if(store.getValue('albums-normalized-clean-v1')!=='true'){
   store.transaction(()=>{
@@ -637,7 +640,10 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   const at=new Date().toISOString();
   return sourceAction(reply,async()=>{
    try{
-    const capture=await parseCustomCapturedPage(html,url,{sourceId:name,parserMode:matchedTarget?.parserMode,selectorConfig:matchedTarget?.selectorConfig,store,llm:aiClient});
+    const parserMode=matchedTarget?.parserMode;
+    const capture=getSourceDefinition(name)?.transport==='server'&&(!parserMode||parserMode==='builtin')
+     ?parseCapturedPage(name,html,url)
+     :await parseCustomCapturedPage(html,url,{sourceId:name,parserMode,selectorConfig:matchedTarget?.selectorConfig,store,llm:aiClient});
     const receipt=saveCapture(store,capture);
     extension.markCaptured(key);
     const msg=`收录 ${receipt.albums.length} 条评分证据，新增 ${receipt.added}、更新 ${receipt.updated}`;
@@ -683,7 +689,7 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   label:z.string().trim().min(1).max(120),
   url:z.string().trim().min(1).max(500),
   sourceId:z.string().trim().max(80).optional(),
-  transport:z.enum(['extension','rss']),
+  transport:z.enum(['extension','rss','server']),
   enabled:z.boolean().optional().default(true),
   cadence:z.enum(['daily','weekly']).optional().default('daily'),
   parserMode:z.enum(['builtin','rss','selector','ai_extract']).optional(),
@@ -714,6 +720,11 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   targets:patrol.deleteTarget(req.params.id),
   extension:extension.state(store.albums(),priorityAlbumIds())
  }));
+ app.post('/api/patrol/run',async(req,reply)=>{
+  const parsed=z.object({targetId:z.string().trim().min(1).max(80).optional(),includeRss:z.boolean().optional()}).safeParse(req.body??{});
+  if(!parsed.success)return reply.code(400).send({error:'服务端巡检参数无效'});
+  return sourceAction(reply,async()=>patrol.runServerPatrol(parsed.data));
+ });
  app.post('/api/patrol/rss/run',async(req,reply)=>{
   const parsed=z.object({targetId:z.string().trim().max(80).optional()}).safeParse(req.body??{});
   if(!parsed.success)return reply.code(400).send({error:'RSS 巡检参数无效'});
@@ -722,7 +733,7 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  app.post('/api/patrol/test',{bodyLimit:EXTENSION_BODY_LIMIT},async(req,reply)=>{
   const parsed=z.object({
    url:z.string().trim().min(1).max(500),
-   transport:z.enum(['rss','extension']),
+   transport:z.enum(['extension','rss','server']),
    sourceId:z.string().trim().max(80).optional(),
    parserMode:z.enum(['builtin','rss','selector','ai_extract']).optional(),
    selectorConfig:selectorSchema.optional(),

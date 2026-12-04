@@ -1,10 +1,11 @@
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { runInNewContext } from 'node:vm';
 import { join } from 'node:path';
 import { createApp } from '../server/app.js';
-import { capturableSource, resolveTarget } from '../server/extension.js';
+import { capturableSource, DEFAULT_REFRESH, resolveTarget } from '../server/extension.js';
 import { SourceService } from '../server/sources/index.js';
 import { Store } from '../server/store.js';
 import { aotyChart, rymChart } from './fixtures/charts.js';
@@ -45,9 +46,7 @@ it('pairs the extension with a bearer token that is isolated from session cookie
   const ext={authorization:`Bearer ${first}`,origin:'chrome-extension://abcdefghijklmnop','x-listen-better-extension':'0.3.3'};
   const config=await t.app.inject({url:'/api/ext/config',headers:ext});
   expect(config.statusCode).toBe(200);
-  expect(config.json().refresh).toMatchObject({enabled:true,hour:10});
-  expect(config.json().refresh.targets[0]).toBe(`https://rateyourmusic.com/charts/top/album/${new Date().getFullYear()}/1/`);
-  expect(config.json().refresh.targets).toContain('https://pitchfork.com/reviews/albums/');
+  expect(config.json()).toEqual({refresh:{enabled:false,hour:10,targets:[]}});
   // The bearer token does not open administrator endpoints.
   expect((await t.app.inject({url:'/api/extension',headers:{authorization:ext.authorization}})).statusCode).toBe(401);
   const state=(await t.app.inject({url:'/api/extension',headers:{cookie:t.cookie}})).json();
@@ -148,4 +147,37 @@ it('resolves rolling RYM recent date-range placeholders and accepts them as capt
  expect(resolved45).toBe('https://rateyourmusic.com/charts/top/album/2026.10.13-2026.11.27/');
  expect(resolveTarget('https://rateyourmusic.com/charts/top/album/{recent30d}/',ref)).toBe('https://rateyourmusic.com/charts/top/album/2026.10.28-2026.11.27/');
  expect(capturableSource(resolved45)).toBe('rym');
+});
+
+it('opens no tabs on a default tick or an alarm left by an old automatic run', async () => {
+ expect(DEFAULT_REFRESH).toMatchObject({enabled:false,detailBackfill:false,targets:[]});
+ const storage: Record<string, unknown> = {
+  server: 'https://relay.example',
+  token: 'test-token',
+  run: {
+   status: 'scheduled', phase: 'charts', manual: false, index: 0,
+   queue: ['https://pitchfork.com/reviews/albums/'], results: []
+  }
+ };
+ const createTab = vi.fn();
+ let onAlarm: ((alarm: {name: string}) => Promise<void>) | undefined;
+ const event = {addListener: vi.fn()};
+ const chrome = {
+  runtime: {getManifest: () => ({version: 'test'}), onMessage:event, onInstalled:event, onStartup:event},
+  action: {onClicked:event},
+  storage: {local:{
+   get: async (keys: string | string[]) => Object.fromEntries([keys].flat().map(key => [key, storage[key]])),
+   set: async (values: object) => Object.assign(storage, values)
+  }},
+  alarms: {onAlarm:{addListener(listener: typeof onAlarm) {onAlarm = listener;}}},
+  tabs: {create:createTab, onRemoved:event, onUpdated:event},
+  windows: {onCreated:event, getAll:async () => [{id: 1}]}
+ };
+ const fetch = vi.fn(async () => Response.json({refresh:{enabled:false,hour:10,targets:[]}}));
+ runInNewContext(readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8'), {chrome,fetch});
+ await onAlarm!({name:'tick'});
+ await onAlarm!({name:'run-step'});
+ expect(fetch).toHaveBeenCalledTimes(2);
+ expect(createTab).not.toHaveBeenCalled();
+ expect(storage.run).toMatchObject({status:'done'});
 });

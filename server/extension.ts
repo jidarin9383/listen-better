@@ -3,7 +3,6 @@ import { hasAlbumReviewEvidence } from '../shared/review-evidence.js';
 import type { Album, ExtensionRefresh, ExtensionReport, ExtensionState, SourceName } from '../shared/types.js';
 import type { Store } from './store.js';
 import { customSourceIdForUrl, getSourceDefinition, matchBuiltInSourceByUrl } from './sources/registry.js';
-import { origins } from './sources/parsers.js';
 import { isCanonicalSourceDetailUrl } from './links.js';
 
 const SOURCE_BACKFILL_PRIORITY: Record<string, number> = {
@@ -27,18 +26,11 @@ export const MAX_REFRESH_TARGETS=24;
 export const RECAPTURE_INTERVAL_MS=30*60*1000;
 
 export const DEFAULT_REFRESH:ExtensionRefresh={
- enabled:true,
+ enabled:false,
  hour:10,
- detailBackfill:true,
+ detailBackfill:false,
  detailBatchSize:4,
- targets:[
-  `${origins.rym}/charts/top/album/{year}/1/`,
-  `${origins.rym}/charts/popular/album/{year}/1/`,
-  `${origins.rym}/charts/top/album/{year}/2/`,
-  `${origins.aoty}/ratings/user-highest-rated/lp/{year}/`,
-  `${origins.aoty}/ratings/user-highest-rated/lp/{year}/?p=2`,
-  `${origins.pitchfork}/reviews/albums/`
- ]
+ targets:[]
 };
 
 const digest=(token:string)=>createHash('sha256').update(token).digest();
@@ -47,7 +39,7 @@ export function capturableSource(value:string, customOrigins?: Set<string>):Sour
  let url:URL;try{url=new URL(value);}catch{return null;}
  if(url.username||url.password)return null;
  const builtIn=matchBuiltInSourceByUrl(url.href);
- if(builtIn && builtIn.kind!=='rss' && getSourceDefinition(builtIn.sourceId)?.transport==='extension'){
+ if(builtIn && builtIn.kind!=='rss'){
   return builtIn.sourceId;
  }
  if(customOrigins?.has(url.origin) && (url.protocol==='https:'||url.protocol==='http:')){
@@ -102,7 +94,7 @@ export function selectDetailBackfillTargets(
   );
   const urls: string[] = [];
   for (const obs of sortedSources) {
-   if (obs.detailCaptured) continue;
+   if (obs.detailCaptured || getSourceDefinition(obs.source)?.transport === 'server') continue;
    if (!isCanonicalSourceDetailUrl(obs.source, obs.url)) continue;
    if (isSelected) selectedPending.add(obs.url);
    urls.push(obs.url);
@@ -165,7 +157,7 @@ export class ExtensionService {
   try{
    const saved=JSON.parse(raw) as Partial<ExtensionRefresh>;
    return {
-    enabled:saved.enabled??true,
+    enabled:saved.enabled??DEFAULT_REFRESH.enabled,
     hour:saved.hour??10,
     targets:saved.targets??structuredClone(DEFAULT_REFRESH.targets),
     ...(saved.detailBackfill!==undefined?{detailBackfill:saved.detailBackfill}:{}),
@@ -190,7 +182,11 @@ export class ExtensionService {
  }
  seen(version?:string):void{this.update(s=>{s.lastSeen=new Date().toISOString();if(version&&/^[\w.-]{1,20}$/.test(version))s.version=version;});}
  report(report:ExtensionReport):void{
-  this.update(s=>{s.lastSeen=report.at;s.reports=[report,...s.reports.filter(r=>r.source!==report.source)].slice(0,20);});
+  const channel=report.channel??'extension';
+  this.update(s=>{
+   if(channel!=='server')s.lastSeen=report.at;
+   s.reports=[report,...s.reports.filter(r=>r.source!==report.source||(r.channel??'extension')!==channel)].slice(0,20);
+  });
  }
  /** Resolved targets handed to the extension; the server is the single source of truth. */
  config(albums?:Album[], options?: { customOrigins?: Set<string>; priorityAlbumIds?: Set<string> }){

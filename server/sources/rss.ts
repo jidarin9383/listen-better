@@ -1,3 +1,4 @@
+import type { LookupAddress } from 'node:dns';
 import { lookup } from 'node:dns/promises';
 import net from 'node:net';
 import { load } from 'cheerio';
@@ -6,11 +7,11 @@ import type { Album, CapturedStreamingLinks, ChartCapture, PatrolTarget, ReviewS
 import { albumId } from '../policy.js';
 import { CaptureError, cleanImageUrl, extractStreamingLinks, isChallenge, normalizeBandcampUrl, parseReleaseDate } from './parsers.js';
 import { cleanCapturedAlbum } from './normalize.js';
+import { fetchSafePublicResponse } from './server-fetch.js';
 import { getSourceDefinition } from './registry.js';
 
 const MAX_RSS_BYTES = 2 * 1024 * 1024;
 const RSS_TIMEOUT_MS = 12_000;
-const MAX_REDIRECTS = 3;
 
 const clean = (value: string): string => value.replace(/\s+/g, ' ').trim();
 
@@ -97,19 +98,21 @@ export async function assertSafePublicUrl(rawUrl: string, options?: SafeUrlOptio
     throw new CaptureError('安全策略阻止访问本地或内网域名');
   }
 
-  if (!options?.skipDns) {
-    let records: Array<{ address: string }>;
-    try {
-      records = await lookup(host, { all: true, verbatim: true });
-    } catch {
-      throw new CaptureError(`无法解析目标域名: ${host}`);
-    }
-    if (!records.length || records.some((r) => isPrivateOrReservedIp(r.address))) {
-      throw new CaptureError('安全策略阻止解析到内网或保留地址的域名');
-    }
-  }
-
+  if (!options?.skipDns) await resolvePublicAddresses(host);
   return u;
+}
+
+export async function resolvePublicAddresses(host: string): Promise<LookupAddress[]> {
+  let records: LookupAddress[];
+  try {
+    records = await lookup(host, { all: true, verbatim: true });
+  } catch {
+    throw new CaptureError(`无法解析目标域名: ${host}`);
+  }
+  if (!records.length || records.some(({ address }) => isPrivateOrReservedIp(address))) {
+    throw new CaptureError('安全策略阻止解析到内网或保留地址的域名');
+  }
+  return records;
 }
 
 const PREFIX_PATTERNS = [
@@ -418,99 +421,28 @@ export interface FetchRssOptions extends SafeUrlOptions {
   fetchImpl?: typeof fetch;
 }
 
-async function readResponseCapped(res: Response, maxBytes: number): Promise<string> {
-  const lenHeader = res.headers.get('content-length');
-  if (lenHeader && Number(lenHeader) > maxBytes) {
-    throw new CaptureError(`RSS 响应体积超过 ${Math.round(maxBytes / 1024 / 1024)} MB 上限`);
-  }
-  if (!res.body) {
-    const txt = await res.text();
-    if (Buffer.byteLength(txt, 'utf8') > maxBytes) {
-      throw new CaptureError('RSS 响应体积超过上限');
-    }
-    return txt;
-  }
-
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    if (value) {
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new CaptureError('RSS 响应体积超过 2 MB 上限');
-      }
-      chunks.push(value);
-    }
-  }
-  return Buffer.concat(chunks).toString('utf8');
-}
-
 export async function fetchAndParseRssFeed(
   target: Pick<PatrolTarget, 'sourceId' | 'url'>,
   options?: FetchRssOptions
 ): Promise<ChartCapture> {
-  const fetchFn = options?.fetchImpl ?? fetch;
-  let dispatcher: unknown = undefined;
-  if (fetchFn === fetch) {
-    const hasEnvProxy = Boolean(
-      process.env.HTTPS_PROXY ||
-        process.env.https_proxy ||
-        process.env.HTTP_PROXY ||
-        process.env.http_proxy ||
-        process.env.ALL_PROXY ||
-        process.env.all_proxy
-    );
-    if (hasEnvProxy) {
-      try {
-        const undici = await import('undici');
-        dispatcher = new undici.EnvHttpProxyAgent();
-      } catch {
-        dispatcher = undefined;
-      }
+  const { status, ok, body, url } = await fetchSafePublicResponse(target.url, {
+    ...options,
+    format: 'rss',
+    timeoutMs: RSS_TIMEOUT_MS,
+    maxBytes: MAX_RSS_BYTES,
+    headers: {
+      Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
+      'User-Agent': 'ListenBetter-RSS-Patrol/0.4 (+https://github.com/darinji/listen-better)'
     }
+  });
+  if (!ok) {
+    if (isChallenge(body, status)) {
+      throw new CaptureError(`RSS 订阅受到站点验证或限流保护 (HTTP ${status})`);
+    }
+    throw new CaptureError(`RSS 请求失败 (HTTP ${status})`);
   }
-  let currentUrl = (await assertSafePublicUrl(target.url, options)).href;
-
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const reqInit: RequestInit & { dispatcher?: unknown } = {
-      method: 'GET',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(RSS_TIMEOUT_MS),
-      headers: {
-        Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
-        'User-Agent': 'ListenBetter-RSS-Patrol/0.4 (+https://github.com/darinji/listen-better)'
-      },
-      ...(dispatcher ? { dispatcher } : {})
-    };
-    const res = await fetchFn(currentUrl, reqInit);
-
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get('location');
-      if (!location || hop === MAX_REDIRECTS) {
-        throw new CaptureError(`RSS 重定向次数过多或缺少 Location (${res.status})`);
-      }
-      const nextUrl = new URL(location, currentUrl).href;
-      currentUrl = (await assertSafePublicUrl(nextUrl, options)).href;
-      continue;
-    }
-
-    const body = await readResponseCapped(res, MAX_RSS_BYTES);
-    if (!res.ok) {
-      if (isChallenge(body, res.status)) {
-        throw new CaptureError(`RSS 订阅受到站点验证或限流保护 (HTTP ${res.status})`);
-      }
-      throw new CaptureError(`RSS 请求失败 (HTTP ${res.status})`);
-    }
-    if (isChallenge(body, res.status)) {
-      throw new CaptureError('RSS 订阅返回了验证页面，请检查地址');
-    }
-
-    return parseRssFeed(target.sourceId, body, currentUrl);
+  if (isChallenge(body, status)) {
+    throw new CaptureError('RSS 订阅返回了验证页面，请检查地址');
   }
-
-  throw new CaptureError('RSS 请求未能完成');
+  return parseRssFeed(target.sourceId, body, url);
 }

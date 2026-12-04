@@ -46,13 +46,13 @@ it('previews and syncs saved browser-capture albums without refreshing sources a
  expect(x.store.albums().find(a=>a.id==='a1')?.admittedMonth).toMatch(/^\d{4}-\d{2}$/);
  expect(x.store.albums().find(a=>a.id==='a2')?.admittedMonth).toBeUndefined();
 });
-it('expires browser-capture evidence older than 7 days and marks transport match failures partial',async()=>{
+it('expires browser-capture evidence older than 30 days and marks transport match failures partial',async()=>{
  const x=setup();
  const date=new Date(Date.now()-20*86400000).toISOString().slice(0,10);
  const stale=selected();stale.id='stale';stale.releaseDate=date;stale.match=undefined;
- stale.sources.forEach(s=>{s.observedAt=new Date(Date.now()-8*86400000).toISOString();s.collectionMethod='browser-capture';});
+ stale.sources.forEach(s=>{s.observedAt=new Date(Date.now()-31*86400000).toISOString();s.collectionMethod='browser-capture';});
  const fresh=selected();fresh.id='fresh';fresh.releaseDate=date;fresh.match=undefined;
- fresh.sources.forEach(s=>{s.observedAt=new Date(Date.now()-86400000).toISOString();s.collectionMethod='browser-capture';});
+ fresh.sources.forEach(s=>{s.observedAt=new Date(Date.now()-29*86400000).toISOString();s.collectionMethod='browser-capture';});
  x.store.saveAlbums([stale,fresh]);
  x.netease.match.mockRejectedValueOnce(new Error('CLI network error'));
  const run=x.runner.start('library_preview');

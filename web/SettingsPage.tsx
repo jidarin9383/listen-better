@@ -9,6 +9,7 @@ import type { AiSettings, ConnectionStatus, CoreSourceName, Run, RunMode, Settin
 import { AiPanel } from './AiPanel';
 import { CapturePanel } from './CapturePanel';
 import { ExtensionPanel } from './ExtensionPanel';
+import { PatrolPanel } from './PatrolPanel';
 import { TelegramPanel } from './TelegramPanel';
 import { getWebSourceMeta, getWebSourceName } from './sourceMeta';
 import type { SettingsTab } from './ForYouPage';
@@ -445,6 +446,7 @@ export function SettingsPage({
             </Collapsible>
           </section>
 
+          <PatrolPanel request={request} onTargetsUpdated={onDataUpdated} notify={notify} reportError={reportError} />
           <ExtensionPanel request={request} onChanged={onDataUpdated} notify={notify} reportError={reportError} />
           <TelegramPanel request={request} notify={notify} reportError={reportError} />
         </div>
@@ -869,7 +871,7 @@ export function SettingsPage({
               <ToggleSwitchRow
                 checked={rulesDraft.allowSingleSourceAcclaim ?? true}
                 onCheckedChange={(checked) => setRulesDraft({ ...rulesDraft, allowSingleSourceAcclaim: checked })}
-                label="单站高口碑直接入选（Pitchfork BNM / ≥ 8.3，RYM ≥ 3.7，AOTY ≥ 82）"
+                label="单站高口碑直接入选（Metacritic ≥ 80 且 ≥ 4 评，Pitchfork BNM / ≥ 8.3，豆瓣 ≥ 8.3 且 ≥ 1000 票，RYM / AOTY 高分高票）"
               />
             </div>
 
@@ -953,26 +955,21 @@ export function SettingsPage({
             <div style={{ marginTop: 'var(--sp-5)', marginBottom: 'var(--sp-5)', paddingTop: 'var(--sp-4)', borderTop: '1px solid var(--line-subtle)' }}>
               <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', marginBottom: 'var(--sp-3)', gap: '8px' }}>
                 <h3 className="cjk-heading" style={{ fontSize: 'var(--text-base)' }}>
-                  已开启的扩展站点门槛
+                  服务端与扩展数据源门槛
                 </h3>
                 <button type="button" className="btn btn-ghost btn-sm" onClick={() => onTabChange('connect')}>
                   管理巡检站点 <ChevronRight size={13} />
                 </button>
               </div>
+              <p className="field-hint" style={{ margin: '0 0 var(--sp-3)' }}>
+                Metacritic、Fantano、豆瓣音乐、Stereogum、The Quietus 和 ListenBrainz 艺人雷达默认由服务端采集。采集开关在「连接与同步」，这里控制各来源如何参与入选。
+              </p>
               {(() => {
-                const enabledExtraIds = Object.entries(rulesDraft.extraSources ?? {})
-                  .filter(([, cfg]) => cfg.enabled)
-                  .map(([id]) => id);
-                if (!enabledExtraIds.length) {
-                  return (
-                    <p className="field-hint" style={{ margin: 0 }}>
-                      当前仅使用 AOTY / RYM / Pitchfork。若需加入 Bandcamp Daily、Stereogum、The Quietus、Sputnikmusic 或豆瓣音乐，请在「连接与同步 → 巡检站点与榜单」中开启。
-                    </p>
-                  );
-                }
+                const extraIds = Object.keys(rulesDraft.extraSources ?? {});
+                if (!extraIds.length) return null;
                 return (
                   <div className="rule-source-grid">
-                    {enabledExtraIds.map((sourceId) => {
+                    {extraIds.map((sourceId) => {
                       const meta = getWebSourceMeta(sourceId);
                       const cur = rulesDraft.extraSources?.[sourceId] ?? { enabled: true };
                       const updateExtra = (patch: Partial<NonNullable<Settings['extraSources']>[string]>) =>
@@ -989,14 +986,23 @@ export function SettingsPage({
                         <div className="rule-source-box" key={sourceId}>
                           <div className="od-row" style={{ justifyContent: 'space-between', gap: '8px' }}>
                             <strong>{getWebSourceName(sourceId)}</strong>
+                            {sourceId !== 'listenbrainz' && (
+                              <ToggleSwitchRow
+                                checked={cur.enabled}
+                                onCheckedChange={(checked) => updateExtra({ enabled: checked })}
+                                label="启用"
+                              />
+                            )}
+                          </div>
+
+                          {sourceId === 'listenbrainz' ? (
                             <ToggleSwitchRow
                               checked={cur.enabled}
                               onCheckedChange={(checked) => updateExtra({ enabled: checked })}
-                              label="启用"
+                              label="常听艺人新专雷达直通（命中常听艺人 LP/EP 直接入围，若有低分媒评仍标分歧）"
+                              className="mt-2 text-xs"
                             />
-                          </div>
-
-                          {isEditorial ? (
+                          ) : isEditorial ? (
                             <ToggleSwitchRow
                               checked={Boolean(cur.countTowardSelection)}
                               onCheckedChange={(checked) => updateExtra({ countTowardSelection: checked })}

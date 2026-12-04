@@ -12,7 +12,7 @@ export interface Observation {
   source: SourceName; score: number | null; scale: number; votes: number | null;
   votesDisplay?: string; bestNewMusic?: boolean; url: string; observedAt: string;
   status: SourceState; notes?: string;
-  votesApproximate?: boolean; collectionMethod?: 'browser-capture' | 'rss-feed'; sourcePageUrl?: string;
+  votesApproximate?: boolean; collectionMethod?: 'browser-capture' | 'rss-feed' | 'server-fetch'; sourcePageUrl?: string;
   criticScore?: number | null;
   criticVotes?: number | null;
   descriptors?: string[];
@@ -167,7 +167,7 @@ export interface ExtensionRefresh {
   detailBackfill?: boolean;
   detailBatchSize?: number;
 }
-export interface ExtensionReport { source: SourceName; state: 'ok' | 'challenge' | 'error'; message: string; url: string; at: string }
+export interface ExtensionReport { source: SourceName; channel?: 'extension' | 'server'; state: 'ok' | 'challenge' | 'error'; message: string; url: string; at: string }
 export interface ExtensionState {
   paired: boolean;
   lastSeen?: string;
@@ -192,7 +192,7 @@ export interface PatrolTarget {
   label: string;
   url: string;
   sourceId: string;
-  transport: 'extension' | 'rss';
+  transport: 'extension' | 'rss' | 'server';
   enabled: boolean;
   cadence: 'daily' | 'weekly';
   parserMode: 'builtin' | 'rss' | 'selector' | 'ai_extract';
