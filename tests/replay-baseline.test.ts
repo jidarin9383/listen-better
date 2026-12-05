@@ -112,17 +112,18 @@ describe('evaluateReplayBaseline', () => {
     });
   });
 
-  it('admits Bandcamp Daily into server selection when the replay flag and source settings permit it', () => {
-    const albums = [album('Bandcamp and Stereogum', [rym(), editorial('bandcamp_daily'), editorial('stereogum')])];
-    const settings = {
+  it('counts Bandcamp Daily in server replay by default and respects the source toggle', () => {
+    const albums = [album('Bandcamp and Pitchfork', [rym(), editorial('bandcamp_daily'), pitchfork(8)])];
+    const disabled = {
       ...defaultSettings,
-      extraSources: { ...defaultSettings.extraSources, bandcamp_daily: { enabled: true, countTowardSelection: true } }
+      extraSources: { ...defaultSettings.extraSources, bandcamp_daily: { enabled: false, countTowardSelection: true } }
     };
-    expect(evaluateReplayBaseline(albums, settings, { today })).toMatchObject({
-      serverSelectedCount: 0, missedTopAlbums: [{ serverSources: ['stereogum'] }]
-    });
-    expect(evaluateReplayBaseline(albums, settings, { today, includeBandcampServer: true })).toMatchObject({
+    expect(evaluateReplayBaseline(albums, defaultSettings, { today })).toMatchObject({
       serverSelectedCount: 1, truePositives: 1, missedTopAlbums: []
+    });
+    expect(evaluateReplayBaseline(albums, disabled, { today })).toMatchObject({
+      serverSelectedCount: 0,
+      missedTopAlbums: [{ serverDecision: { status: 'pending', qualifyingSources: ['pitchfork'] } }]
     });
   });
 
@@ -154,15 +155,19 @@ describe('evaluateReplayBaseline', () => {
       album('critic pair', [pitchfork(), metacritic(), { ...aoty(), status: 'blocked' }]),
       album('critic pair with community', [pitchfork(), metacritic(), rym()]),
       album('unselected critic pair', [pitchfork(4), metacritic()]),
-      album('radar with nonqualifying score', [radar, pitchfork(7.5)]),
+      album('radar with nonqualifying score', [radar, pitchfork(7.5), rym()]),
+      album('radar with unscored editorial pick', [radar, stereogum]),
       album('radar with quality score', [radar, pitchfork()]),
-      album('editorial pair', [stereogum, quietus]),
+      album('editorial pair', [stereogum, quietus, rym()]),
       album('duplicate editorial source', [stereogum, stereogum]),
       album('editorial pair with qualifying score', [stereogum, quietus, pitchfork()])
     ], defaultSettings, { today });
-    expect(report.serverSelectedCount).toBe(6);
+    expect(report.serverSelectedCount).toBe(5);
+    expect(report.missedTopAlbums.map(({ title }) => title).sort()).toEqual([
+      'editorial pair', 'radar with nonqualifying score'
+    ]);
     expect(report.duplicateVoteDiagnostics).toEqual({
-      mcAndPitchforkWithoutCommunity: 1, radarWithoutQualityScore: 1, editorialOnlyMultiSource: 1
+      mcAndPitchforkWithoutCommunity: 1, radarWithoutQualityScore: 1, editorialOnlyMultiSource: 0
     });
   });
 });
