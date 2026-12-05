@@ -12,6 +12,9 @@
     label { display: block; margin: 12px 0 4px; font-weight: 600; }
     input { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; font: inherit; background: transparent; }
     button { margin-top: 14px; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: #1f6feb; color: #fff; font: inherit; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: default; }
+    #weekly { margin-top: 24px; border-left: 3px solid #1f6feb; padding: 4px 16px 16px; }
+    #weekly h2 { margin-top: 8px; }
     button.secondary { background: transparent; color: inherit; }
     .status { margin-top: 10px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); }
     .ok { color: #16a34a; } .challenge { color: #d97706; } .error { color: #dc2626; } .skipped { color: var(--muted); }
@@ -30,6 +33,18 @@
   <input id="token" placeholder="在「听点好的」的「设置 → 连接与同步」生成，以 lb_ 或 ar_ 开头" autocomplete="off">
   <button id="save">保存并连接</button>
   <div id="connection" class="status" hidden></div>
+
+  <section id="weekly" class="status" aria-labelledby="weekly-heading">
+    <h2 id="weekly-heading">每周 RYM / AOTY 前台精准补抓</h2>
+    <p id="weekly-freshness"></p>
+    <p id="weekly-queue-summary"></p>
+    <ol id="weekly-queue"></ol>
+    <button id="weekly-all" disabled>一键前台巡检全部</button>
+    <button id="weekly-charts" class="secondary" disabled>仅巡检核心榜单（3 页）</button>
+    <button id="weekly-stop" class="secondary" disabled>停止当前巡检</button>
+    <p id="weekly-run" role="status"></p>
+    <p id="weekly-error" class="error" role="alert" hidden></p>
+  </section>
 
   <h2>每日巡检</h2>
   <p class="muted">开关、时间与巡检页面在「听点好的」的「设置 → 连接与同步」中配置，需保持 Chrome 开启。</p>

@@ -15,6 +15,11 @@ interface Props {
 const stateLabel = { ok: '正常', challenge: '需要验证', error: '失败' } as const;
 const time = (at?: string) =>
   at ? new Date(at).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '从未';
+const captureTime = (at?: string) => {
+  if (!at) return time(at);
+  const days = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 86_400_000));
+  return `${time(at)}（${days} 天前）`;
+};
 const ONLINE_MS = 65 * 60 * 1000;
 
 function refreshDraft({ refresh }: ExtensionState) {
@@ -82,6 +87,7 @@ export function ExtensionPanel({ request, onChanged, notify, reportError }: Prop
     }
   }
 
+  const weekly = state?.weeklyCheckup;
   const reports = state?.reports.filter((report) => report.channel !== 'server') ?? [];
   const challenges = state?.paired ? reports.filter((report) => report.state === 'challenge') : [];
   const lastSeen = state?.lastSeen;
@@ -100,16 +106,43 @@ export function ExtensionPanel({ request, onChanged, notify, reportError }: Prop
           <h2 id="extension-heading" className="cjk-heading" style={{ fontSize: 'var(--text-h2)' }}>
             <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1.5 text-left">
               <ChevronRight className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
-              Chrome 浏览器扩展（可选 · 纯被动加分）
+              RYM / AOTY 每周前台精准补抓
             </CollapsibleTrigger>
           </h2>
-          <span className={`badge ${!state?.paired ? 'badge-excluded' : online ? 'badge-pass' : 'badge-watch'}`}>
-            {!state ? '状态待确认' : !state.paired ? '未配对' : online ? '在线' : '已配对'}
-          </span>
+          <div className="od-cluster">
+            {weekly?.isDue && <span className="badge badge-watch">建议本周补抓</span>}
+            <span className={`badge ${!state?.paired ? 'badge-excluded' : online ? 'badge-pass' : 'badge-watch'}`}>
+              {!state ? '状态待确认' : !state.paired ? '未配对' : online ? '在线' : '已配对'}
+            </span>
+          </div>
         </div>
         <p className="field-hint" style={{ margin: 0 }}>
-          不装扩展、关掉电脑，NAS 也能完整运行并自动采集和推荐。安装扩展后，顺手逛 RYM / AOTY / Bandcamp 时可静默补充社区评分与推荐。
+          在 Chrome 扩展设置页可一键逐页巡检，遇到站点验证时请手动完成。日常访问支持的页面时，扩展也会自动收录。
         </p>
+
+        {weekly && (
+          <div className="od-stack" style={{ marginTop: 'var(--sp-2)' }}>
+            <p className="field-hint">
+              RYM 最近成功收录 {captureTime(weekly.lastRymCaptureAt)} · AOTY 最近成功收录 {captureTime(weekly.lastAotyCaptureAt)}
+            </p>
+            {weekly.targets.length > 0 && (
+              <details open={weekly.isDue || undefined}>
+                <summary className="cursor-pointer">
+                  待巡检 · 核心榜单 {weekly.chartTargets.length} 页 · 差 1 票候选详情 {weekly.detailTargets.length} 页
+                </summary>
+                <ul className="list-disc pl-5">
+                  {weekly.targets.map((item) => (
+                    <li key={item.url}>
+                      <a className="underline" href={item.url} target="_blank" rel="noreferrer">
+                        {item.kind === 'detail' ? `${item.source.toUpperCase()} · ` : ''}{item.label}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </div>
+        )}
 
         <CollapsiblePanel>
           <div className="od-stack" style={{ '--od-gap': '14px', marginTop: 'var(--sp-4)' } as React.CSSProperties}>

@@ -14,6 +14,7 @@ import type {
 import type { Album, SourceName } from '../../shared/types.js';
 import type { Store } from '../store.js';
 import { countIndependentClusters, decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
+import { isCanonicalSourceDetailUrl } from '../links.js';
 import { normalizeIdentity } from '../sources/parsers.js';
 import { CORE_SOURCE_IDS, getSourceCluster, getSourceDefinition, getSourceKind } from '../sources/registry.js';
 import { canonicalizeGenre } from './enrichment.js';
@@ -686,8 +687,8 @@ function searchUrlForSource(
   title: string,
   cachedUrls?: { rymUrl?: string; aotyUrl?: string }
 ): string {
-  if (source === 'rym') return cachedUrls?.rymUrl || rymGoogleSearchUrl(artist, title);
-  if (source === 'aoty') return cachedUrls?.aotyUrl || `https://www.albumoftheyear.org/search/?q=${encodeURIComponent(`${artist} ${title}`)}`;
+  if (source === 'rym') return (isCanonicalSourceDetailUrl(source, cachedUrls?.rymUrl) && cachedUrls?.rymUrl) || rymGoogleSearchUrl(artist, title);
+  if (source === 'aoty') return (isCanonicalSourceDetailUrl(source, cachedUrls?.aotyUrl) && cachedUrls?.aotyUrl) || `https://www.albumoftheyear.org/search/?q=${encodeURIComponent(`${artist} ${title}`)}`;
   if (source === 'pitchfork') return `https://pitchfork.com/search/?q=${encodeURIComponent(`${artist} ${title}`)}`;
   const origin = source === 'metacritic' ? 'https://metacritic.com'
     : source === 'listenbrainz' ? 'https://musicbrainz.org' : getSourceDefinition(source)?.origin;
@@ -696,30 +697,46 @@ function searchUrlForSource(
   return `https://www.google.com/search?q=${encodeURIComponent(query)}`;
 }
 
-export function buildCorroborationQueue(store: Store, now = new Date(), limit = 20): CorroborationItem[] {
-  const taste = computeTasteData(store, now);
-  const settings = store.settings();
-  const today = todayInTimezone(settings.schedule.timezone, now);
-  const nowMs = now.getTime();
-  const enabledSources = [...new Set([...CORE_SOURCE_IDS, ...Object.keys(settings.extraSources ?? {})])]
-    .filter((source) => {
-      if (!isSourceEnabled(settings, source)) return false;
-      const role = getSourceDefinition(source)?.role;
-      return source === 'listenbrainz' || role !== 'editorial' || settings.extraSources?.[source]?.countTowardSelection;
-    })
-    .sort((a, b) => Number(getSourceDefinition(b)?.transport === 'server') - Number(getSourceDefinition(a)?.transport === 'server'));
+export type CorroborationDirectUrls = Map<string, { rymUrl?: string; aotyUrl?: string }>;
 
+export function readCorroborationDirectUrls(store: Store): CorroborationDirectUrls {
   const directUrlMap = new Map<string, { rymUrl?: string; aotyUrl?: string }>();
   const cacheRows = store.database
     .prepare("SELECT cache_key, payload_json FROM catalog_cache WHERE cache_key LIKE 'ext_urls:%' AND status = 'ok'")
     .all() as { cache_key: string; payload_json: string }[];
   for (const row of cacheRows) {
     try {
-      directUrlMap.set(row.cache_key.slice('ext_urls:'.length), JSON.parse(row.payload_json) as { rymUrl?: string; aotyUrl?: string });
+      const value = JSON.parse(row.payload_json);
+      if (!value || typeof value !== 'object') continue;
+      directUrlMap.set(row.cache_key.slice('ext_urls:'.length), {
+        rymUrl: typeof value.rymUrl === 'string' ? value.rymUrl : undefined,
+        aotyUrl: typeof value.aotyUrl === 'string' ? value.aotyUrl : undefined
+      });
     } catch {
       // Ignore invalid JSON
     }
   }
+  return directUrlMap;
+}
+
+export function buildCorroborationQueue(store: Store, now = new Date(), limit = 20, directUrlMap = readCorroborationDirectUrls(store)): CorroborationItem[] {
+  const taste = computeTasteData(store, now);
+  const settings = store.settings();
+  const today = todayInTimezone(settings.schedule.timezone, now);
+  const nowMs = now.getTime();
+  const communityPriority = ['rym', 'aoty', 'douban'];
+  const sourcePriority = (source: SourceName) => {
+    const rank = communityPriority.indexOf(source);
+    return rank < 0 ? communityPriority.length : rank;
+  };
+  const enabledSources = [...new Set([...CORE_SOURCE_IDS, ...Object.keys(settings.extraSources ?? {})])]
+    .filter((source) => {
+      if (source === 'listenbrainz' || source.startsWith('custom:') || !isSourceEnabled(settings, source)) return false;
+      const role = getSourceDefinition(source)?.role;
+      return role !== 'editorial' || settings.extraSources?.[source]?.countTowardSelection;
+    })
+    .sort((a, b) => sourcePriority(a) - sourcePriority(b) ||
+      Number(getSourceDefinition(b)?.transport === 'server') - Number(getSourceDefinition(a)?.transport === 'server'));
 
   const items: (CorroborationItem & { peakScore: number })[] = [];
 
@@ -738,10 +755,18 @@ export function buildCorroborationQueue(store: Store, now = new Date(), limit = 
     const decision = decide(album, settings, today);
     if (decision.status !== 'pending') continue;
     const clusterCount = countIndependentClusters(decision.qualifyingSources);
-    if (clusterCount < 1 || clusterCount >= settings.minSources) continue;
+    const radarOnly = clusterCount === 0 && !decision.negativeSources?.length &&
+      decision.qualifyingSources.includes('listenbrainz') &&
+      album.sources.some((o) => o.source === 'listenbrainz' && o.status === 'ok' && isObservationFresh(o, nowMs));
+    if (!radarOnly && (clusterCount < 1 || clusterCount >= settings.minSources)) continue;
+
+    const clusters = new Set(decision.qualifyingSources.map(getSourceCluster));
+    const hasEditorial = decision.qualifyingSources.some((source) => getSourceKind(source) === 'editorial');
 
     const missingSources = enabledSources.filter((source) => {
       const role = getSourceDefinition(source)?.role;
+      if (clusters.has(getSourceCluster(source)) || (hasEditorial && getSourceKind(source) === 'editorial') ||
+        countIndependentClusters([...decision.qualifyingSources, source]) <= clusterCount) return false;
       return !album.sources.some((o) => o.source === source && o.status === 'ok' &&
         (role === 'editorial' || (!role && o.editorialPick) || o.score !== null) && isObservationFresh(o, nowMs));
     });

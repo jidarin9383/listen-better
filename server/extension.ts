@@ -1,6 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { hasAlbumReviewEvidence } from '../shared/review-evidence.js';
-import type { Album, ExtensionRefresh, ExtensionReport, ExtensionState, SourceName } from '../shared/types.js';
+import type { Album, ExtensionRefresh, ExtensionReport, ExtensionState, Settings, SourceName, WeeklyCheckupItem, WeeklyCheckupState } from '../shared/types.js';
+import type { CorroborationItem } from '../shared/personal.js';
+import { countIndependentClusters } from './policy.js';
+import type { CorroborationDirectUrls } from './personal/profile.js';
 import type { Store } from './store.js';
 import { customSourceIdForUrl, getSourceDefinition, matchBuiltInSourceByUrl } from './sources/registry.js';
 import { isCanonicalSourceDetailUrl } from './links.js';
@@ -57,6 +60,99 @@ export const resolveTarget=(template:string,now=new Date())=>template
   .replaceAll('{year}',String(now.getFullYear()))
   .replaceAll('{recent45d}',formatRymDateRange(now,45))
   .replaceAll('{recent30d}',formatRymDateRange(now,30));
+
+export function buildWeeklyCheckup({
+ albums, settings, reports, corroborationItems, directUrlMap, isRecent, now = new Date()
+}: {
+ albums: Album[];
+ settings: Settings;
+ reports: ExtensionReport[];
+ corroborationItems: CorroborationItem[];
+ directUrlMap: CorroborationDirectUrls;
+ isRecent: (url: string) => boolean;
+ now?: Date;
+}): WeeklyCheckupState {
+ const maxPages = 10;
+ const staleDays = 7;
+ const dayMs = 86_400_000;
+ const nowMs = now.getTime();
+ const staleBefore = nowMs - staleDays * dayMs;
+ const enabled = (['rym', 'aoty'] as const).filter(source => settings.sources[source]);
+ const latest: Partial<Record<'rym' | 'aoty', string>> = {};
+ function record(source: SourceName, at: string) {
+  if (source !== 'rym' && source !== 'aoty') return;
+  const timestamp = Date.parse(at);
+  const previous = latest[source];
+  if (Number.isFinite(timestamp) && (!previous || timestamp > Date.parse(previous))) latest[source] = at;
+ }
+ for (const report of reports) {
+  if (report.state === 'ok') record(report.source, report.at);
+ }
+ for (const album of albums) {
+  for (const obs of album.sources) {
+   if (obs.status === 'ok' && obs.score !== null) record(obs.source, obs.observedAt);
+  }
+ }
+
+ const chartTargets: WeeklyCheckupItem[] = [];
+ if (settings.sources.rym) {
+  chartTargets.push({
+   source: 'rym', kind: 'chart', label: 'RYM 近 45 天 Top 榜',
+   url: resolveTarget('https://rateyourmusic.com/charts/top/album/{recent45d}/', now)
+  });
+ }
+ if (settings.sources.aoty) {
+  chartTargets.push(
+   { source: 'aoty', kind: 'chart', label: 'AOTY Must Hear 近期精选', url: 'https://www.albumoftheyear.org/must-hear/' },
+   { source: 'aoty', kind: 'chart', label: 'AOTY 年度用户高分榜',
+    url: resolveTarget('https://www.albumoftheyear.org/ratings/user-highest-rated/lp/{year}/', now) }
+  );
+ }
+
+ const detailTargets: WeeklyCheckupItem[] = [];
+ const seenUrls = new Set<string>();
+ const seenAlbums = new Set<string>();
+ let nearMissCount = 0;
+ for (const { album, missingSources, qualifyingSources } of corroborationItems) {
+  if (!missingSources.some(source => source === 'rym' || source === 'aoty')) continue;
+  const clusterCount = countIndependentClusters(qualifyingSources);
+  if (clusterCount !== settings.minSources - 1 && !(clusterCount === 0 && qualifyingSources.includes('listenbrainz'))) continue;
+  if (seenAlbums.has(album.id)) continue;
+  seenAlbums.add(album.id);
+  nearMissCount++;
+  if (detailTargets.length >= Math.min(7, maxPages - chartTargets.length)) continue;
+  const cached = directUrlMap.get(album.id);
+  for (const source of missingSources) {
+   if ((source !== 'rym' && source !== 'aoty') || !settings.sources[source]) continue;
+   const observations = album.sources.filter(obs => obs.source === source);
+   if (observations.some(obs => obs.status === 'ok' && obs.score !== null && Date.parse(obs.observedAt) > staleBefore)) continue;
+   const links = [...observations.map(obs => obs.url), source === 'rym' ? cached?.rymUrl : cached?.aotyUrl];
+   const url = links.find(link => {
+    if (!link || !isCanonicalSourceDetailUrl(source, link) || capturableSource(link) !== source) return false;
+    const clean = new URL(link);
+    if (clean.origin !== getSourceDefinition(source)?.origin) return false;
+    return !seenUrls.has(clean.origin + clean.pathname.replace(/\/$/, '')) && !isRecent(clean.href.split('#')[0]!);
+   });
+   if (!url) continue;
+   const clean = new URL(url);
+   clean.hash = '';
+   seenUrls.add(clean.origin + clean.pathname.replace(/\/$/, ''));
+   detailTargets.push({ url: clean.href, source, kind: 'detail', label: `${album.artist} — ${album.title}`, albumId: album.id });
+   break;
+  }
+ }
+
+ const targets = [...chartTargets, ...detailTargets].slice(0, maxPages);
+ const dates = enabled.map(source => Date.parse(latest[source] ?? ''));
+ const daysSinceLastCapture = dates.length && dates.every(Number.isFinite)
+  ? Math.max(0, Math.floor((nowMs - Math.min(...dates)) / dayMs))
+  : null;
+ return {
+  maxPages, staleDays, lastRymCaptureAt: latest.rym, lastAotyCaptureAt: latest.aoty,
+  daysSinceLastCapture, isDue: targets.length > 0 && (daysSinceLastCapture === null || daysSinceLastCapture >= staleDays),
+  chartTargets, detailTargets, targets, nearMissCount
+ };
+}
 
 export function selectDetailBackfillTargets(
  albums: Album[],
@@ -166,7 +262,7 @@ export class ExtensionService {
   }catch{return structuredClone(DEFAULT_REFRESH);}
  }
  saveRefresh(value:ExtensionRefresh):void{this.store.setValue(REFRESH_KEY,JSON.stringify(value));}
- state(albums?:Album[], priorityAlbumIds?: Set<string>):ExtensionState{
+ state(albums?:Album[], priorityAlbumIds?: Set<string>, weeklyCheckup?: WeeklyCheckupState):ExtensionState{
   let saved:Partial<ExtensionState>={};
   try{saved=JSON.parse(this.store.getValue(STATE_KEY)??'{}') as Partial<ExtensionState>;}catch{}
   const refresh=this.refresh();
@@ -174,6 +270,7 @@ export class ExtensionService {
   if(albums){
    base.pendingDetailCount=selectDetailBackfillTargets(albums,refresh.detailBatchSize??4,u=>this.recentlyCaptured(u),priorityAlbumIds).pendingCount;
   }
+  if(weeklyCheckup)base.weeklyCheckup=weeklyCheckup;
   return base;
  }
  private update(change:(state:ExtensionState)=>void):void{
@@ -189,7 +286,7 @@ export class ExtensionService {
   });
  }
  /** Resolved targets handed to the extension; the server is the single source of truth. */
- config(albums?:Album[], options?: { customOrigins?: Set<string>; priorityAlbumIds?: Set<string> }){
+ config(albums?:Album[], options?: { customOrigins?: Set<string>; priorityAlbumIds?: Set<string>; weeklyCheckup?: WeeklyCheckupState }){
   const refresh=this.refresh();
   const customOrigins=options?.customOrigins;
   const resolved={
@@ -202,6 +299,7 @@ export class ExtensionService {
    refresh:{enabled:boolean;hour:number;targets:string[]};
    detailBackfill?:{enabled:boolean;batchSize:number;targets:string[];pendingCount:number};
    customOrigins?:string[];
+   weeklyCheckup?:WeeklyCheckupState;
   };
   if(refresh.detailBackfill===true){
    const batchSize=Math.max(1,Math.min(6,refresh.detailBatchSize??4));
@@ -211,6 +309,7 @@ export class ExtensionService {
   if(customOrigins?.size){
    resolved.customOrigins=[...customOrigins];
   }
+  if(options?.weeklyCheckup)resolved.weeklyCheckup=options.weeklyCheckup;
   return resolved;
  }
  recentlyCaptured(url:string,now=Date.now()):boolean{

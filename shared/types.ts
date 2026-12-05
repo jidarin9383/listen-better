@@ -168,6 +168,25 @@ export interface ExtensionRefresh {
   detailBatchSize?: number;
 }
 export interface ExtensionReport { source: SourceName; channel?: 'extension' | 'server'; state: 'ok' | 'challenge' | 'error'; message: string; url: string; at: string }
+export interface WeeklyCheckupItem {
+  url: string;
+  source: 'rym' | 'aoty';
+  kind: 'chart' | 'detail';
+  label: string;
+  albumId?: string;
+}
+export interface WeeklyCheckupState {
+  maxPages: number;
+  staleDays: number;
+  lastRymCaptureAt?: string;
+  lastAotyCaptureAt?: string;
+  daysSinceLastCapture: number | null;
+  isDue: boolean;
+  chartTargets: WeeklyCheckupItem[];
+  detailTargets: WeeklyCheckupItem[];
+  targets: WeeklyCheckupItem[];
+  nearMissCount: number;
+}
 export interface ExtensionState {
   paired: boolean;
   lastSeen?: string;
@@ -175,6 +194,7 @@ export interface ExtensionState {
   reports: ExtensionReport[];
   refresh: ExtensionRefresh;
   pendingDetailCount?: number;
+  weeklyCheckup?: WeeklyCheckupState;
 }
 export type ExtensionCaptureResult = { status: 'captured'; receipt: CaptureReceipt } | { status: 'skipped'; reason: 'recent' };
 

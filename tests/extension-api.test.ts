@@ -46,11 +46,13 @@ it('pairs the extension with a bearer token that is isolated from session cookie
   const ext={authorization:`Bearer ${first}`,origin:'chrome-extension://abcdefghijklmnop','x-listen-better-extension':'0.3.3'};
   const config=await t.app.inject({url:'/api/ext/config',headers:ext});
   expect(config.statusCode).toBe(200);
-  expect(config.json()).toEqual({refresh:{enabled:false,hour:10,targets:[]}});
+  expect(config.json()).toMatchObject({refresh:{enabled:false,hour:10,targets:[]},weeklyCheckup:{isDue:true,maxPages:10,staleDays:7,detailTargets:[]}});
+  expect(config.json().weeklyCheckup.chartTargets.map(({source}: {source: string}) => source)).toEqual(['rym','aoty','aoty']);
   // The bearer token does not open administrator endpoints.
   expect((await t.app.inject({url:'/api/extension',headers:{authorization:ext.authorization}})).statusCode).toBe(401);
   const state=(await t.app.inject({url:'/api/extension',headers:{cookie:t.cookie}})).json();
   expect(state).toMatchObject({paired:true,version:'0.3.3'});expect(state.lastSeen).toBeTruthy();
+  expect(state.weeklyCheckup).toEqual(config.json().weeklyCheckup);
   // Legacy ar_ tokens and x-album-relay-extension headers remain accepted.
   const store=new Store(t.dir);
   try{
@@ -122,7 +124,7 @@ it('validates scheduled refresh targets on the server',async()=>{
   expect(res.statusCode).toBe(200);
   const token=(await t.app.inject({method:'POST',url:'/api/extension/token',headers:{cookie:t.cookie}})).json().token as string;
   const config=(await t.app.inject({url:'/api/ext/config',headers:{authorization:`Bearer ${token}`}})).json();
-  expect(config).toEqual({refresh:{enabled:true,hour:9,targets:[`https://rateyourmusic.com/charts/top/album/${new Date().getFullYear()}/2/`,'https://pitchfork.com/reviews/best/albums/']}});
+  expect(config).toMatchObject({weeklyCheckup:{maxPages:10},refresh:{enabled:true,hour:9,targets:[`https://rateyourmusic.com/charts/top/album/${new Date().getFullYear()}/2/`,'https://pitchfork.com/reviews/best/albums/']}});
  }finally{await t.done();}
 });
 it('captures Pitchfork review index pages through /api/ext/capture and updates source status',async()=>{
@@ -180,4 +182,61 @@ it('opens no tabs on a default tick or an alarm left by an old automatic run', a
  expect(fetch).toHaveBeenCalledTimes(2);
  expect(createTab).not.toHaveBeenCalled();
  expect(storage.run).toMatchObject({status:'done'});
+});
+
+it('builds the same filtered detail queue for the Web panel and paired extension', async () => {
+ const t = await setup();
+ const store = new Store(t.dir);
+ try {
+  const headers = { cookie: t.cookie };
+  const token = (await t.app.inject({ method: 'POST', url: '/api/extension/token', headers })).json().token;
+  const at = new Date().toISOString();
+  store.saveAlbums(['direct', 'search-only'].map(id => ({
+   id, artist: 'Stars', title: id, releaseDate: at.slice(0, 10), format: 'LP',
+   excluded: false, genres: [],
+   sources: [{ source: 'listenbrainz', score: null, scale: 0, votes: null, status: 'ok',
+    url: 'https://listenbrainz.org/', observedAt: at, collectionMethod: 'server-fetch' }]
+  })));
+  const cached = store.database.prepare(
+   "INSERT INTO catalog_cache(cache_key, status, payload_json, updated_at) VALUES (?, 'ok', ?, ?)"
+  );
+  const url = 'https://rateyourmusic.com/release/album/stars/direct/';
+  cached.run('ext_urls:direct', JSON.stringify({ rymUrl: url }), at);
+  cached.run('ext_urls:search-only', JSON.stringify({ aotyUrl: 'https://www.albumoftheyear.org/search/?q=stars' }), at);
+  const web = await t.app.inject({ url: '/api/extension', headers });
+  const extension = await t.app.inject({ url: '/api/ext/config', headers: { authorization: `Bearer ${token}` } });
+  expect(web.statusCode).toBe(200);
+  expect(extension.statusCode).toBe(200);
+  expect(web.json().weeklyCheckup).toEqual(extension.json().weeklyCheckup);
+  expect(extension.json().weeklyCheckup).toMatchObject({
+   nearMissCount: 2, detailTargets: [{ source: 'rym', kind: 'detail', albumId: 'direct', url }]
+  });
+ } finally {
+  store.close();
+  await t.done();
+ }
+});
+
+it.each([
+ { method: 'PUT', url: '/api/extension/refresh', payload: { enabled: false, hour: 9, targets: [] } },
+ { method: 'DELETE', url: '/api/extension/token' }
+] as const)('preserves the weekly preview in the response to $method $url', async (request) => {
+ const t = await setup();
+ try {
+  const headers = { cookie: t.cookie };
+  const initial = await t.app.inject({ url: '/api/extension', headers });
+  expect(initial.statusCode).toBe(200);
+  const updated = await t.app.inject({ ...request, headers });
+  expect(updated.statusCode).toBe(200);
+  // ExtensionPanel replaces its current state with this response.
+  expect(updated.json()).toMatchObject({
+   weeklyCheckup: expect.objectContaining({ maxPages: 10, targets: expect.any(Array) })
+  });
+  expect(updated.json().weeklyCheckup).toEqual(initial.json().weeklyCheckup);
+  const reloaded = await t.app.inject({ url: '/api/extension', headers });
+  expect(reloaded.statusCode).toBe(200);
+  expect(updated.json()).toEqual(reloaded.json());
+ } finally {
+  await t.done();
+ }
 });

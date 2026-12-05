@@ -610,8 +610,8 @@ describe('personal taste database, imports, feedback and 7+3 discovery', () => {
       const queue = buildCorroborationQueue(store);
       expect(queue.map((q) => q.album.id)).toEqual([shoegazePending.id, aotyOnlyPending.id]);
       const first = queue[0]!;
-      expect(first.missingSources[0]).toBe('metacritic');
-      expect(first.missingSources).toContain('rym');
+      expect(first.missingSources.slice(0, 3)).toEqual(['rym', 'aoty', 'douban']);
+      expect(first.missingSources).not.toContain('metacritic');
       const rymSearch = new URL(first.searchLinks.find((link) => link.source === 'rym')!.url);
       expect(rymSearch.hostname).toBe('www.google.com');
       expect(rymSearch.pathname).toBe('/search');
@@ -966,6 +966,28 @@ describe('Phase 3 recommendation evidence', () => {
     });
   });
 
+  it('prioritizes community sources for radar candidates and caps editorial recommendations at one vote', async () => {
+    await withStore((store) => {
+      store.saveSettings({ ...defaultSettings, allowSingleSourceAcclaim: false });
+      store.saveAlbums([
+        candidate('radar-only', [evidence('listenbrainz', null, 0)]),
+        candidate('radar-negative', [evidence('listenbrainz', null, 0), evidence('pitchfork', 5, 10)]),
+        candidate('editorial', [evidence('stereogum', null, 0)])
+      ]);
+      const queue = buildCorroborationQueue(store, now);
+      expect(queue.map(({ album }) => album.id).sort()).toEqual(['editorial', 'radar-only']);
+      const radar = queue.find(({ album }) => album.id === 'radar-only')!;
+      expect(radar.qualifyingSources).toEqual(['listenbrainz']);
+      expect(radar.missingSources.slice(0, 3)).toEqual(['rym', 'aoty', 'douban']);
+      expect(radar.missingSources).not.toContain('listenbrainz');
+      const editorial = queue.find(({ album }) => album.id === 'editorial')!;
+      expect(editorial.qualifyingSources).toEqual(['stereogum']);
+      expect(editorial.missingSources).toEqual(expect.arrayContaining(['rym', 'aoty', 'douban']));
+      expect(editorial.missingSources).not.toContain('bandcamp_daily');
+      expect(editorial.missingSources).not.toContain('the_quietus');
+    });
+  });
+
   it('pairs each enabled missing source with an encoded search URL on the expected site', async () => {
     await withStore((store) => {
       const record = candidate('missing', [evidence('pitchfork', 8, 10)]);
@@ -976,14 +998,13 @@ describe('Phase 3 recommendation evidence', () => {
       store.saveAlbums([record]);
       const queue = buildCorroborationQueue(store, now);
       expect(queue).toHaveLength(1);
-      expect(queue[0]).toMatchObject({ qualifyingSources: ['pitchfork'], missingSources: ['metacritic', 'fantano'] });
+      expect(queue[0]).toMatchObject({ qualifyingSources: ['pitchfork'], missingSources: ['fantano'] });
       expect(queue[0]!.searchLinks.map(({ source }) => source)).toEqual(queue[0]!.missingSources);
-      for (const { source, url } of queue[0]!.searchLinks) {
+      for (const { url } of queue[0]!.searchLinks) {
         const search = new URL(url);
         expect(search.origin).toBe('https://www.google.com');
         expect(search.pathname).toBe('/search');
-        const site = source === 'metacritic' ? 'metacritic.com' : 'www.youtube.com';
-        expect(search.searchParams.get('q')).toContain(`site:${site} "${record.artist}" "${record.title}"`);
+        expect(search.searchParams.get('q')).toContain(`site:www.youtube.com "${record.artist}" "${record.title}"`);
       }
     });
   });

@@ -3,6 +3,8 @@ const STATE = { ok: '已收录', skipped: '已跳过', challenge: '需要验证'
 const RUN = {
   scheduled: '已排队，即将开始',
   running: '进行中',
+  waiting_challenge: '当前页正在等待你手动完成验证，通过后会自动收录并继续下一页。',
+  cancelled: '已停止',
   waiting_window: '等待打开 Chrome 窗口后自动继续',
   done: '已完成',
   challenge: '遇到验证，已暂停（请在留下的标签页里手动完成）'
@@ -16,10 +18,45 @@ function show(text, cls) {
   box.textContent = text;
 }
 
+let weeklyBusy = false;
+const activeStatuses = ['scheduled', 'running', 'waiting_challenge', 'waiting_window'];
+function renderWeekly(weekly, run) {
+  const active = activeStatuses.includes(run?.status);
+  const weeklyRun = run?.phase === 'weekly' ? run : null;
+  const charts = weekly?.chartTargets ?? [];
+  const details = weekly?.detailTargets ?? [];
+  $('weekly-freshness').textContent = weekly
+    ? `RYM 最近收录 ${time(weekly.lastRymCaptureAt)} · AOTY 最近收录 ${time(weekly.lastAotyCaptureAt)}。${weekly.isDue ? ' 建议本周补抓。' : ''}`
+    : '连接服务端后可查看巡检队列。';
+  $('weekly-queue-summary').textContent = weekly
+    ? `核心榜单 ${charts.length} 页 · 差 1 票候选详情 ${details.length} 页（共 ${weekly.nearMissCount} 张候选）· 上限 ${weekly.maxPages} 页`
+    : '';
+  $('weekly-queue').replaceChildren(...(weekly?.targets ?? []).map((item) => {
+    const li = document.createElement('li');
+    li.textContent = `${item.source.toUpperCase()} · ${item.label}`;
+    return li;
+  }));
+  $('weekly-all').disabled = weeklyBusy || active || !weekly?.targets?.length;
+  $('weekly-charts').disabled = weeklyBusy || active || !charts.length;
+  $('weekly-charts').textContent = `仅巡检核心榜单（${weekly ? charts.length : 3} 页）`;
+  $('weekly-stop').disabled = weeklyBusy || !weeklyRun || !active;
+  const summary = $('weekly-run');
+  if (!weeklyRun) {
+    summary.textContent = active ? '另一项巡检正在进行。' : '';
+    return;
+  }
+  const status = weeklyRun.status === 'challenge' ? '等待验证超过 10 分钟，巡检已结束。' : RUN[weeklyRun.status];
+  const position = ['running', 'waiting_challenge'].includes(weeklyRun.status)
+    ? Math.min(weeklyRun.index + 1, weeklyRun.queue.length) : weeklyRun.index;
+  const skipped = weeklyRun.results.filter(({ state }) => state === 'skipped').length;
+  summary.textContent = `${status} · ${position}/${weeklyRun.queue.length} 页 · 成功收录 ${weeklyRun.capturedCount} 页 · 跳过 ${skipped} 页 · 新增 ${weeklyRun.addedTotal}、更新 ${weeklyRun.updatedTotal}`;
+}
+
 async function render() {
   const s = await chrome.storage.local.get(['server', 'token', 'config', 'run', 'recent', 'lastContact', 'lastError', 'lastRunDate']);
   if (document.activeElement !== $('server')) $('server').value = s.server || '';
   if (document.activeElement !== $('token')) $('token').value = s.token || '';
+  renderWeekly(s.config?.weeklyCheckup, s.run);
   const refresh = s.config?.refresh;
   const backfill = s.config?.detailBackfill;
   const formatRunSummary = (run) => {
@@ -35,7 +72,7 @@ async function render() {
     ['巡检状态', refresh ? (refresh.enabled ? `已开启，每天 ${refresh.hour}:00 后执行` : '未开启') : '尚未读取「听点好的」配置'],
     ['巡检页面', refresh?.targets?.length ? refresh.targets.join('\n') : '—'],
     ['详情补抓', backfill?.enabled ? `已开启（每批 ${backfill.batchSize} 页 · 待补 ${backfill.pendingCount ?? 0} 个链接 · 榜后自动接力并每 30 分钟续补）` : '未开启'],
-    ['上次巡检', formatRunSummary(s.run)],
+    ['上次巡检', formatRunSummary(s.run?.phase === 'weekly' ? null : s.run)],
     ['最近联系', s.lastError ? `${time(s.lastContact)}（失败：${s.lastError}）` : time(s.lastContact)]
   ];
   $('refresh').replaceChildren(...rows.flatMap(([k, v]) => {
@@ -129,5 +166,31 @@ $('backfill').addEventListener('click', async () => {
   await render();
 });
 
+async function weeklyAction(message) {
+  if (weeklyBusy) return;
+  weeklyBusy = true;
+  const error = $('weekly-error');
+  error.hidden = true;
+  try {
+    const result = await chrome.runtime.sendMessage(message);
+    if (result?.error) throw new Error(result.error);
+  } catch (err) {
+    error.textContent = err.message;
+    error.hidden = false;
+  } finally {
+    weeklyBusy = false;
+    await render();
+  }
+}
+
+$('weekly-all').addEventListener('click', () => weeklyAction({ type: 'weekly-checkup', mode: 'all' }));
+$('weekly-charts').addEventListener('click', () => weeklyAction({ type: 'weekly-checkup', mode: 'charts' }));
+$('weekly-stop').addEventListener('click', () => weeklyAction({ type: 'cancel-run' }));
+
 chrome.storage.onChanged.addListener(render);
-render();
+void render();
+void chrome.storage.local.get(['server', 'token']).then(async ({ server, token }) => {
+  if (!server || !token) return;
+  const result = await chrome.runtime.sendMessage({ type: 'config-now' });
+  if (result?.error) show(result.error, 'error');
+}).catch(() => show('无法读取服务端巡检配置', 'error'));

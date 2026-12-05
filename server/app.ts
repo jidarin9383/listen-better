@@ -22,7 +22,7 @@ import { parseCustomCapturedPage } from './sources/custom-parser.js';
 import { getSourceDefinition } from './sources/registry.js';
 import { PatrolService } from './patrol.js';
 import { SERVER_FETCH_SOURCES, EXTENSION_ONLY_MESSAGE } from './sources/index.js';
-import { ExtensionService, EXTENSION_PREFIX, MAX_REFRESH_TARGETS, capturableSource, resolveTarget } from './extension.js';
+import { ExtensionService, EXTENSION_PREFIX, MAX_REFRESH_TARGETS, buildWeeklyCheckup, capturableSource, resolveTarget } from './extension.js';
 import { isDirectlyLoadableCover, resolvePublicCover } from './covers.js';
 import { buildListenLinks, readListenLinksCacheMap, resolveAlbumListenLinks } from './links.js';
 import { DefaultLlmClient, getAiApiKey, getAiSettings, saveAiSettings, type LlmClient } from './ai/client.js';
@@ -41,7 +41,7 @@ import { generateRecommendationsSmart, readLatestPersona } from './ai/curator.js
 import { importPersonalData, listImportBatches } from './personal/imports.js';
 import { addManualFavorite, recordAlbumFeedback } from './personal/feedback.js';
 import { addAvoidanceOverride, resetTasteLearning } from './personal/learning.js';
-import { buildCorroborationQueue, buildTasteProfile, computeAllAlbumFitScores, computeTasteData } from './personal/profile.js';
+import { buildCorroborationQueue, buildTasteProfile, computeAllAlbumFitScores, computeTasteData, readCorroborationDirectUrls } from './personal/profile.js';
 import { enrichArtistGenres, listArtistMetadataSummary, saveManualArtistGenres } from './personal/enrichment.js';
 import { autoCorroborateAlbums } from './personal/corroborate.js';
 import { listRecommendationSets } from './recommendations/ranker.js';
@@ -620,9 +620,22 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  app.get('/api/runs',async()=>store.runs());
  // Administrator side of the Chrome extension: pairing and scheduled refresh settings.
  const priorityAlbumIds=():Set<string>=>new Set((listRecommendationSets(store,1)[0]?.items??[]).map(item=>item.album.id));
- app.get('/api/extension',async()=>extension.state(store.albums(),priorityAlbumIds()));
+ const weeklyCheckup = (albums: ReturnType<Store['albums']>) => {
+  const now = new Date();
+  const directUrlMap = readCorroborationDirectUrls(store);
+  return buildWeeklyCheckup({
+   albums, now, directUrlMap, settings: store.settings(), reports: extension.state().reports,
+   corroborationItems: buildCorroborationQueue(store, now, albums.length, directUrlMap),
+   isRecent: url => extension.recentlyCaptured(url, now.getTime())
+  });
+ };
+ const getAdminExtensionState = () => {
+  const albums=store.albums();
+  return extension.state(albums,priorityAlbumIds(),weeklyCheckup(albums));
+ };
+ app.get('/api/extension',async()=>getAdminExtensionState());
  app.post('/api/extension/token',async()=>({token:extension.issueToken()}));
- app.delete('/api/extension/token',async()=>{extension.revoke();return extension.state(store.albums(),priorityAlbumIds());});
+ app.delete('/api/extension/token',async()=>{extension.revoke();return getAdminExtensionState();});
  const refreshSchema=z.object({enabled:z.boolean(),hour:integer(0,23),targets:z.array(z.string().trim().min(1).max(300)).max(MAX_REFRESH_TARGETS),detailBackfill:z.boolean().optional(),detailBatchSize:integer(1,6).optional()});
  app.put('/api/extension/refresh',async(req,reply)=>{
   const parsed=refreshSchema.safeParse(req.body);
@@ -632,13 +645,14 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   if(invalid)return reply.code(400).send({error:`不支持的页面：${invalid}。请先在「巡检页面配置」注册自定义域名或使用受支持的内置音乐站点`});
   extension.saveRefresh(parsed.data);
   patrol.syncFromExtensionTargets(parsed.data.targets);
-  return extension.state(store.albums(),priorityAlbumIds());
+  return getAdminExtensionState();
  });
  // Extension side (bearer token, see onRequest hook).
  app.get('/api/ext/config',async(req)=>{
   const version=req.headers['x-listen-better-extension']??req.headers['x-album-relay-extension'];
   extension.seen(typeof version==='string'?version:undefined);
-  return extension.config(store.albums(),{customOrigins:patrol.getCustomExtensionOrigins(),priorityAlbumIds:priorityAlbumIds()});
+  const albums=store.albums();
+  return extension.config(albums,{customOrigins:patrol.getCustomExtensionOrigins(),priorityAlbumIds:priorityAlbumIds(),weeklyCheckup:weeklyCheckup(albums)});
  });
  const extensionPage=z.object({url:z.string().url().max(2000),html:z.string().min(1).max(EXTENSION_BODY_LIMIT)});
  app.post('/api/ext/capture',{bodyLimit:EXTENSION_BODY_LIMIT},async(req,reply)=>{
