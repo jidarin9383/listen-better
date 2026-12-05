@@ -84,8 +84,11 @@ it.each([
    )).toBe(true);
    expect(addCalls).toBe(1);
    expect((await app.inject({method:'POST',url:'/api/automation/run',headers:{cookie}})).statusCode).toBe(200);
-   await vi.advanceTimersByTimeAsync(0);
-   expect((await app.inject({url:'/api/runs',headers:{cookie}})).json()).toHaveLength(2);
+   await vi.waitFor(async () => {
+    const completed = (await app.inject({url:'/api/runs',headers:{cookie}})).json();
+    expect(completed).toHaveLength(2);
+    expect(completed.every((run: {status: string}) => run.status === 'succeeded')).toBe(true);
+   }, { timeout: 3000 });
    expect(addCalls).toBe(1);
   } else {
    const settings=(await app.inject({url:'/api/settings',headers:{cookie}})).json();

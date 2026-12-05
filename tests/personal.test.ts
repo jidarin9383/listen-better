@@ -784,12 +784,14 @@ describe('personal taste database, imports, feedback and 7+3 discovery', () => {
 
       const res = await autoCorroborateAlbums(store, {
         fetchImpl: mockFetch,
-        catalogDelayMs: 0
+        catalogDelayMs: 0,
+        musicBrainzDelayMs: 0,
+        lastfmApiKey: null
       });
 
       expect(res.mergedDuplicates).toBe(1);
       expect([...new Set(requests.map((url) => new URL(url).hostname))].sort())
-        .toEqual(['api.deezer.com', 'itunes.apple.com', 'query.wikidata.org']);
+        .toEqual(['api.deezer.com', 'itunes.apple.com', 'musicbrainz.org', 'query.wikidata.org']);
       expect(res.datesOrFormatsFilled).toBe(1);
       expect(res.pitchforkMatched).toBe(0);
       expect(res.directUrlsResolved).toBe(1); // Kali Malone direct RYM URL cached

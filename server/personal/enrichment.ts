@@ -1,3 +1,4 @@
+import { setTimeout as waitForMusicBrainz } from 'node:timers/promises';
 import type { ArtistGenreCandidate, ArtistGenreSummary, EnrichmentResult } from '../../shared/personal.js';
 import type { Store } from '../store.js';
 import { normalizeIdentity } from '../sources/parsers.js';
@@ -255,7 +256,23 @@ function buildNameLiteralQueries(name: string): { literal: string; key: string }
   return out;
 }
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+let musicBrainzQueue = Promise.resolve();
+let lastMusicBrainzStart = -Infinity;
+
+export function fetchMusicBrainz(fetchImpl: typeof fetch, url: string, delayMs: number, userAgent: string, timeoutMs = REQUEST_TIMEOUT_MS): Promise<Response> {
+  const request = musicBrainzQueue.then(async () => {
+    const spacing = fetchImpl === fetch ? Math.max(1000, delayMs || 0) : delayMs;
+    const wait = spacing - (performance.now() - lastMusicBrainzStart);
+    if (wait > 0) await waitForMusicBrainz(Math.ceil(wait));
+    lastMusicBrainzStart = performance.now();
+    return fetchImpl(url, {
+      headers: { 'User-Agent': userAgent, Accept: 'application/json' },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  });
+  musicBrainzQueue = request.then(() => undefined, () => undefined);
+  return request;
+}
 
 export async function enrichArtistGenres(
   store: Store,
@@ -607,16 +624,14 @@ export async function enrichArtistGenres(
   mbQueue.sort((a, b) => b.artist.weight - a.artist.weight);
   const mbSlice = mbQueue.slice(0, maxMbLookups);
   for (let i = 0; i < mbSlice.length; i++) {
-    if (i > 0 && mbDelayMs > 0) await sleep(mbDelayMs);
     const item = mbSlice[i]!;
     let okPayload: { genres?: { name?: string; count?: number }[] } | null = null;
     let hardNotFound = false;
     let throttledOrDown = false;
     try {
-      const res = await fetchImpl(`${MUSICBRAINZ_ARTIST_URL}${encodeURIComponent(item.mbid)}?inc=genres&fmt=json`, {
-        headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
-      });
+      const res = await fetchMusicBrainz(
+        fetchImpl, `${MUSICBRAINZ_ARTIST_URL}${encodeURIComponent(item.mbid)}?inc=genres&fmt=json`, mbDelayMs, USER_AGENT
+      );
       if (res.ok) {
         okPayload = (await res.json()) as { genres?: { name?: string; count?: number }[] };
       } else if (res.status === 404) {

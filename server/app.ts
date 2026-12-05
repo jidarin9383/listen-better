@@ -43,7 +43,7 @@ import { addManualFavorite, recordAlbumFeedback } from './personal/feedback.js';
 import { addAvoidanceOverride, resetTasteLearning } from './personal/learning.js';
 import { buildCorroborationQueue, buildTasteProfile, computeAllAlbumFitScores, computeTasteData, readCorroborationDirectUrls } from './personal/profile.js';
 import { enrichArtistGenres, listArtistMetadataSummary, saveManualArtistGenres } from './personal/enrichment.js';
-import { autoCorroborateAlbums } from './personal/corroborate.js';
+import { autoCorroborateAlbums, getLastfmApiKeyStatus, saveLastfmApiKey } from './personal/corroborate.js';
 import { listRecommendationSets } from './recommendations/ranker.js';
 import { TelegramService } from './telegram/service.js';
 
@@ -289,7 +289,12 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   if(['/api/health','/api/session','/api/setup','/api/login'].includes(pathname))return;
   if(!auth.authenticate(req.cookies[AUTH_COOKIE_NAME]))return reply.code(401).send({error:'请先登录'});
  });
- app.setErrorHandler((error,_req,reply)=>{const e=error as {statusCode?:number;message?:string};const status=e.statusCode&&e.statusCode>=400&&e.statusCode<500?e.statusCode:500;reply.code(status).send({error:status===500?'操作失败，请检查配置和运行记录':e.message??'请求无效'});});
+ app.setErrorHandler((error,req,reply)=>{
+  const e=error as {statusCode?:number;message?:string};
+  const status=e.statusCode&&e.statusCode>=400&&e.statusCode<500?e.statusCode:500;
+  const isLastfmSettings=req.url.split('?')[0]==='/api/metadata/lastfm';
+  reply.code(status).send({error:status===500?'操作失败，请检查配置和运行记录':isLastfmSettings?'Last.fm 配置无效':e.message??'请求无效'});
+ });
  app.get('/api/health',async(_req,reply)=>{
   try{
    store.database.prepare('SELECT 1').get();
@@ -527,6 +532,18 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   const generated=await generateRecommendationsSmart(store,parsed.data,aiClient);
   return presentRecommendationSet(generated);
  });
+ app.get('/api/metadata/lastfm',async()=>getLastfmApiKeyStatus(store));
+ const lastfmSettingsSchema=z.object({apiKey:z.string().trim().min(1).max(1024).optional(),clear:z.boolean().optional()});
+ app.put('/api/metadata/lastfm',async(req,reply)=>{
+  const parsed=lastfmSettingsSchema.safeParse(req.body);
+  if(!parsed.success)return reply.code(400).send({error:'Last.fm 配置无效'});
+  try{
+   return saveLastfmApiKey(store,parsed.data);
+  }catch{
+   return reply.code(500).send({error:'Last.fm 配置保存失败'});
+  }
+ });
+
  app.get('/api/ai',async()=>({settings:getAiSettings(store)}));
  const aiSettingsSchema=z.object({
   enabled:z.boolean(),
