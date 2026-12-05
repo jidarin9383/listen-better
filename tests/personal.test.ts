@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { acclaimRankScore } from '../server/ai/playlist.js';
 import { createApp } from '../server/app.js';
 import { dedupeCollaborativeAlbums, isCollaborativeSameRelease, saveCapture } from '../server/capture.js';
 import { NeteaseClient } from '../server/netease.js';
@@ -849,7 +850,7 @@ describe('Phase 3 recommendation evidence', () => {
       evidence('aoty', 82, 100)
     ]);
     expect(formatQualifyingSources(record, record.sources.map((item) => item.source))).toBe(
-      'Metacritic 85 (8评) · Fantano 8/10 · 艺人雷达 直通 · Stereogum 推荐 · RYM 3.8 · AOTY 82'
+      'Metacritic 85 (8评) · Fantano 8/10 · 艺人雷达 常听艺人新专 · Stereogum 推荐 · RYM 3.8 · AOTY 82'
     );
     expect(formatQualifyingSources(candidate('no-votes', [evidence('metacritic', 82, 100)]), ['metacritic']))
       .toBe('Metacritic 82');
@@ -858,8 +859,13 @@ describe('Phase 3 recommendation evidence', () => {
     radarOnly.decision = decide(radarOnly, defaultSettings, '2026-11-16');
     record.sources = record.sources.filter((item) => item.source !== 'rym');
     record.decision = decide(record, defaultSettings, '2026-11-16');
+    const corroborated = candidate('radar-with-quality', [
+      evidence('listenbrainz', null, 0), evidence('pitchfork', 8, 10)
+    ]);
+    corroborated.decision = decide(corroborated, defaultSettings, '2026-11-16');
+    expect(generateDescription([corroborated])).toContain('入选理由：常听艺人新专雷达 + 质量印证，Pitchfork 达标');
     const description = generateDescription([record, radarOnly]);
-    for (const label of ['Été / 雨?', 'Metacritic 85/100（8评）', 'Fantano 8/10', 'Stereogum 编辑推荐', '常听艺人新专雷达直通']) {
+    for (const label of ['Été / 雨?', 'Metacritic 85/100（8评）', 'Fantano 8/10', 'Stereogum 编辑推荐', '常听艺人新专雷达']) {
       expect(description).toContain(label);
     }
     expect(description).not.toMatch(/null|undefined|NaN|�/);
@@ -882,6 +888,50 @@ describe('Phase 3 recommendation evidence', () => {
     expect(quality([metacritic, rym, { ...aoty, votes: 1000 }, ...extras])).toBe(baseline + 1);
   });
 
+  it('uses the four-review Metacritic score as the representative and counts consensus by cluster', () => {
+    const mc = { ...evidence('metacritic', 70, 100), criticVotes: 4 };
+    const pf = evidence('pitchfork', 10, 10);
+    const community = evidence('aoty', 80, 100);
+    const radar = evidence('listenbrainz', 100, 100);
+    const third = evidence('douban', 8, 10);
+    const quality = (sources: Observation[], qualifying = sources.map(({ source }) => source)) =>
+      computeAlbumQualityScore(candidate('cluster-quality', sources), qualifying);
+    expect(quality([mc, pf, community, radar])).toBe(6);
+    expect(quality([{ ...mc, criticVotes: 3 }, pf, community])).toBe(10);
+    expect(quality([mc, pf, community, radar, third])).toBe(8);
+    expect(quality([mc, pf, radar], ['metacritic', 'pitchfork', 'listenbrainz'])).toBe(1);
+  });
+
+  it('does not give monthly curation extra acclaim for same-cluster or radar evidence', () => {
+    const pf = evidence('pitchfork', 8.4, 10);
+    const mc = { ...evidence('metacritic', 80, 100), votes: 4 };
+    const radar = evidence('listenbrainz', null, 0);
+    const acclaim = (sources: Observation[]) => {
+      const record = candidate('monthly-acclaim', sources);
+      record.decision = decide(record, defaultSettings, '2026-11-16');
+      expect(record.decision.status).toBe('selected');
+      return acclaimRankScore(record);
+    };
+    expect(acclaim([pf, mc, radar])).toBe(acclaim([pf]));
+  });
+
+  it('passes fit source trust through and adds the reference boost only at three independent clusters', async () => {
+    await withStore((store) => {
+      const mc = { ...evidence('metacritic', 80, 100), votes: 4 };
+      const pf = evidence('pitchfork', 8, 10);
+      const douban = evidence('douban', 8, 10);
+      const rym = { ...evidence('rym', 4, 5), votes: 500 };
+      store.saveAlbums([candidate('two', [mc, pf, douban]), candidate('three', [mc, pf, douban, rym])]);
+      const taste = computeTasteData(store, now);
+      taste.learning.weights.sourceTrust = { pitchfork: 1.24 };
+      const ranked = Object.fromEntries(scoreEligibleCandidates(store, taste, now).map((item) => [item.album.id, item]));
+      expect(ranked.two).toMatchObject({ sourceTrustMultiplier: 1.24, referenceBoost: 0 });
+      expect(ranked.three).toMatchObject({
+        sourceTrustMultiplier: 1.24, referenceBoost: Math.round(3 * taste.learning.weights.wQuality)
+      });
+    });
+  });
+
   it('boosts confirmed Metacritic and radar evidence without treating missing votes as reviews', async () => {
     await withStore((store) => {
       const mc = evidence('metacritic', 85, 100);
@@ -889,7 +939,8 @@ describe('Phase 3 recommendation evidence', () => {
         candidate('no-votes', [mc, evidence('pitchfork', 8.4, 10)]),
         candidate('seven', [{ ...mc, criticVotes: 7 }]),
         candidate('eight', [{ ...mc, criticVotes: 8 }]),
-        candidate('radar', [evidence('listenbrainz', null, 0)])
+        candidate('radar', [evidence('listenbrainz', null, 0), evidence('pitchfork', 8, 10)]),
+        candidate('radar-only', [evidence('listenbrainz', null, 0)])
       ]);
       const taste = computeTasteData(store, now);
       const ranked = new Map(scoreEligibleCandidates(store, taste, now).map((entry) => [entry.album.id, entry.referenceBoost]));

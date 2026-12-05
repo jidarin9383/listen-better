@@ -4,7 +4,7 @@ import { normalizeLongReview } from '../../shared/review-evidence.js';
 import type { AiProviderKind, Album, MonthlyAiDraft, MonthlyAiDraftItem, Playlist, Settings, SourceName } from '../../shared/types.js';
 import type { AlbumFitSummary, TastePersona } from '../../shared/personal.js';
 import { computeAllAlbumFitScores } from '../personal/profile.js';
-import { decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
+import { countIndependentClusters, decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
 import { playlistName } from '../planner.js';
 import { generateDescription } from '../reasons.js';
 import type { Store } from '../store.js';
@@ -85,7 +85,7 @@ function formatQualifyingBrief(album: Album): string {
 }
 
 export function acclaimRankScore(album: Album): number {
-  let score = (album.decision?.qualifyingSources.length ?? 0) * 15;
+  let score = countIndependentClusters(album.decision?.qualifyingSources ?? []) * 15;
   for (const obs of album.sources) {
     if (obs.status !== 'ok' || obs.score === null) continue;
     if (obs.source === 'rym') score += obs.score * 10 + (obs.votes && obs.votes >= 1000 ? 6 : 0);

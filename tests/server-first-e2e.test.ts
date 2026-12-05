@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createApp } from '../server/app.js';
 import type { RssPatrolRunResult } from '../server/patrol.js';
+import { Store } from '../server/store.js';
 import type { RecommendationSet } from '../shared/personal.js';
 import { hasAlbumReviewEvidence } from '../shared/review-evidence.js';
 import type { Album, ExtensionState, MonthlyAiDraft, PatrolTarget } from '../shared/types.js';
@@ -56,6 +57,12 @@ function patrolFixture(input: Parameters<typeof fetch>[0]): Response {
     case 'https://thequietus.com/columns/quietus-reviews/album-of-the-week/':
       return new Response(`<article class="post-card"><h2><a href="${quietusDetail}">Echo Chamber by Signal Choir</a></h2>
         <time datetime="${releaseDate}">November 27, 2026</time></article>`);
+    case 'https://daily.bandcamp.com/album-of-the-day':
+      return new Response(`<div class="list-article">
+        <div class="article-info-text">ALBUM OF THE DAY · November 27, 2026</div>
+        <a class="title" href="/album-of-the-day/night-atlas-glass-lake">Night Atlas, “Glass Lake”</a>
+      </div>`);
+    case 'https://daily.bandcamp.com/album-of-the-day/night-atlas-glass-lake':
     case stereogumDetail:
     case quietusDetail:
       return new Response(null, { status: 404 });
@@ -104,21 +111,21 @@ it('collects, selects, recommends and drafts a monthly playlist without pairing 
     const unpaired = { paired: false, refresh: { enabled: false, detailBackfill: false } };
     expect(await request<ExtensionState>('/api/extension')).toMatchObject(unpaired);
     const { targets } = await request<{ targets: PatrolTarget[] }>('/api/patrol/targets');
-    expect(targets).toHaveLength(8);
+    expect(targets).toHaveLength(9);
     expect(targets.every(({ enabled, transport }) => enabled && transport === 'server')).toBe(true);
     expect(targets.map(({ sourceId }) => sourceId).sort()).toEqual([
-      'douban', 'fantano', 'listenbrainz', 'metacritic', 'pitchfork', 'pitchfork', 'stereogum', 'the_quietus'
+      'bandcamp_daily', 'douban', 'fantano', 'listenbrainz', 'metacritic', 'pitchfork', 'pitchfork', 'stereogum', 'the_quietus'
     ]);
     expect(await request<Album[]>('/api/albums')).toEqual([]);
     await request('/api/personal/favorites', { artist: 'Radiohead' });
 
     const run = await request<RssPatrolRunResult>('/api/patrol/run', { includeRss: true });
-    expect(run).toMatchObject({ targetsChecked: 8, targetsSucceeded: 7, albumsParsed: 7, added: 6 });
-    expect(run.results).toHaveLength(8);
+    expect(run).toMatchObject({ targetsChecked: 9, targetsSucceeded: 8, albumsParsed: 8, added: 6 });
+    expect(run.results).toHaveLength(9);
     expect(run.results.find(({ sourceId }) => sourceId === 'douban')).toMatchObject({
       state: 'challenge', albums: 0, message: expect.stringMatching(/403|限流/)
     });
-    expect(run.results.filter(({ state, albums }) => state === 'ok' && albums === 1)).toHaveLength(7);
+    expect(run.results.filter(({ state, albums }) => state === 'ok' && albums === 1)).toHaveLength(8);
     expect(patrolFetch.mock.calls.some(([url]) => String(url) === bnmDetail)).toBe(true);
 
     const albums = await request<Album[]>('/api/albums');
@@ -129,8 +136,7 @@ it('collects, selects, recommends and drafts a monthly playlist without pairing 
     const selections = [
       { title: 'Open Signal', sources: ['metacritic'], reason: '高口碑佳作入选', labels: ['Metacritic 85', '12评'] },
       { title: 'Blue Current', sources: ['pitchfork'], reason: '高口碑佳作入选', labels: ['Pitchfork', 'BNM'] },
-      { title: 'Echo Chamber', sources: ['fantano', 'the_quietus'], reason: '跨站高分入选', labels: ['Fantano 8/10', 'The Quietus'] },
-      { title: 'Far Horizon', sources: ['listenbrainz'], reason: '常听艺人新专雷达直通', labels: ['艺人雷达 直通'] }
+      { title: 'Echo Chamber', sources: ['fantano', 'the_quietus'], reason: '跨站高分入选', labels: ['Fantano 8/10', 'The Quietus'] }
     ];
     for (const { title, sources, reason } of selections) {
       const album = byTitle.get(title)!;
@@ -140,8 +146,16 @@ it('collects, selects, recommends and drafts a monthly playlist without pairing 
         sources.map((source) => [source, 'server-fetch'])
       );
     }
-    expect(byTitle.get('Far Horizon')).toMatchObject({ artist: 'Radiohead', format: 'LP' });
-    expect(byTitle.get('Glass Lake')?.sources[0]).toMatchObject({ source: 'stereogum', collectionMethod: 'server-fetch' });
+    expect(byTitle.get('Far Horizon')).toMatchObject({
+      artist: 'Radiohead', format: 'LP',
+      decision: { status: 'pending', qualifyingSources: ['listenbrainz'] }
+    });
+    expect(byTitle.get('Glass Lake')).toMatchObject({
+      decision: { status: 'pending', qualifyingSources: expect.arrayContaining(['bandcamp_daily', 'stereogum']) },
+      sources: expect.arrayContaining(['bandcamp_daily', 'stereogum'].map((source) =>
+        expect.objectContaining({ source, collectionMethod: 'server-fetch' })
+      ))
+    });
     expect(byTitle.get('North Line')?.sources[0]).toMatchObject({ source: 'pitchfork', url: latestDetail });
     expect(byTitle.get('Open Signal')?.sources[0]).toMatchObject({ editorialSummary: metacriticSummary, score: 85, votes: 12 });
     expect(byTitle.get('Blue Current')?.sources[0]).toMatchObject({
@@ -172,6 +186,76 @@ it('collects, selects, recommends and drafts a monthly playlist without pairing 
     );
     expect(draft.description.trim()).toContain('Open Signal');
     expect(await request<ExtensionState>('/api/extension')).toMatchObject(unpaired);
+  } finally {
+    try {
+      await app?.close();
+    } finally {
+      vi.useRealTimers();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  }
+});
+
+it.each(['v2', 'v3'])('migrates legacy radar-only decisions and clears the preview once from patrol %s', async (version) => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'lb-v3-radar-'));
+  vi.setSystemTime(new Date('2026-12-04T12:00:00Z'));
+  let app: Awaited<ReturnType<typeof createApp>> | undefined;
+  try {
+    const store = new Store(dataDir);
+    try {
+      store.setValue('patrol-server-first-v1', 'true');
+      store.setValue('patrol-server-first-v2', 'true');
+      if (version === 'v3') store.setValue('patrol-server-first-v3', 'true');
+      store.setValue('latest-preview', JSON.stringify({ usable: true, version: 'legacy' }));
+      for (const version of [2, 3, 4]) store.setValue(`policy-migrated-v${version}`, 'true');
+      store.setValue('albums-normalized-clean-v1', 'true');
+      store.saveAlbums([{
+        id: 'legacy-radar', artist: 'Radiohead', title: 'Far Horizon', format: 'LP',
+        releaseDate, genres: [], excluded: false,
+        sources: [{
+          source: 'listenbrainz', status: 'ok', score: null, scale: 0, votes: null,
+          url: 'https://listenbrainz.org/', observedAt: new Date().toISOString(), collectionMethod: 'server-fetch'
+        }],
+        decision: { status: 'selected', qualifyingSources: ['listenbrainz'], reasons: ['常听艺人新专雷达直通'] }
+      }]);
+    } finally {
+      store.close();
+    }
+    app = await createApp({ dataDir, scheduler: false });
+    const setup = await app.inject({ method: 'POST', url: '/api/setup', payload: { password: randomUUID() } });
+    expect(setup.statusCode).toBe(200);
+    const response = await app.inject({
+      method: 'GET', url: '/api/albums', headers: { cookie: setup.headers['set-cookie'] as string }
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json<Album[]>()).toEqual([
+      expect.objectContaining({ id: 'legacy-radar', decision: expect.objectContaining({ status: 'pending' }) })
+    ]);
+    await app.close();
+    app = undefined;
+
+    const newlyGeneratedPreview = JSON.stringify({ usable: true, version: 'current' });
+    const migrated = new Store(dataDir);
+    let migratedAlbums: Album[];
+    try {
+      expect(migrated.getValue('latest-preview')).toBe('');
+      migratedAlbums = migrated.albums();
+      expect(migratedAlbums[0]?.decision?.status).toBe('pending');
+      migrated.setValue('latest-preview', newlyGeneratedPreview);
+    } finally {
+      migrated.close();
+    }
+
+    app = await createApp({ dataDir, scheduler: false });
+    await app.close();
+    app = undefined;
+    const reopened = new Store(dataDir);
+    try {
+      expect(reopened.getValue('latest-preview')).toBe(newlyGeneratedPreview);
+      expect(reopened.albums()).toEqual(migratedAlbums);
+    } finally {
+      reopened.close();
+    }
   } finally {
     try {
       await app?.close();

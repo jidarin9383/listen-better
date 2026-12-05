@@ -3,7 +3,8 @@ import { formatSourceScore } from '../../shared/format.js';
 import type { RecommendationItem, RecommendationSet } from '../../shared/personal.js';
 import type { Album, SourceName } from '../../shared/types.js';
 import type { Store } from '../store.js';
-import { decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
+import { countIndependentClusters, decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
+import { getSourceKind } from '../sources/registry.js';
 import { normalizeIdentity } from '../sources/parsers.js';
 import { computeAlbumFitScore, computeTasteData, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
 
@@ -26,7 +27,7 @@ export function formatQualifyingSources(album: Album, sources: SourceName[]): st
   return sources
     .map((name) => {
       const label = sourceLabels[name] ?? name.toUpperCase();
-      if (name === 'listenbrainz') return `${label} 直通`;
+      if (name === 'listenbrainz') return `${label} 常听艺人新专`;
       const o = album.sources.find((s) => s.source === name && s.status === 'ok');
       if (!o || o.score === null) return o?.editorialPick ? `${label} 推荐` : label;
       if (name === 'metacritic') {
@@ -37,6 +38,18 @@ export function formatQualifyingSources(album: Album, sources: SourceName[]): st
       return `${label} ${formatSourceScore(o.score, o.scale)}${o.bestNewMusic ? ' BNM' : ''}`;
     })
     .join(' · ');
+}
+
+function formatConsensusReasons(sources: SourceName[]): string[] {
+  const critics = sources.filter((source) => {
+    const kind = getSourceKind(source);
+    return kind === 'critic' || kind === 'aggregate';
+  });
+  const communities = sources.filter((source) => getSourceKind(source) === 'community');
+  const reasons: string[] = [];
+  if (countIndependentClusters(critics) >= 2) reasons.push('评论家共识');
+  if (countIndependentClusters(communities) >= 2) reasons.push('社区共识');
+  return reasons;
 }
 
 export interface ScoredCandidate {
@@ -133,8 +146,8 @@ export function scoreEligibleCandidates(
       (s) => s.source === 'metacritic' && s.score !== null &&
         s.score >= 85 && (s.votes ?? s.criticVotes ?? 0) >= 8
     );
-    const hasRadar = decision.qualifyingSources.includes('listenbrainz');
-    const baseRef = (isSaved ? 8 : 0) + (hasBnm ? 4 : 0) + (decision.qualifyingSources.length >= 3 ? 3 : 0)
+    const hasRadar = freshSources.some((s) => s.source === 'listenbrainz');
+    const baseRef = (isSaved ? 8 : 0) + (hasBnm ? 4 : 0) + (countIndependentClusters(decision.qualifyingSources) >= 3 ? 3 : 0)
       + (hasCriticConsensus || hasRadar ? 3 : 0);
     const referenceBoost = Math.min(15, Math.round(baseRef * weights.wQuality));
 
@@ -152,7 +165,7 @@ export function scoreEligibleCandidates(
       referenceBoost,
       negativePenalty: fit.negativePenalty,
       exposurePenalty,
-      sourceTrustMultiplier: 1.0,
+      sourceTrustMultiplier: fit.sourceTrustMultiplier,
       fitScore: fit.score,
       preferenceScore,
       matchedArtists: fit.matchedArtists,
@@ -243,7 +256,8 @@ export function generateRecommendations(
   const prefSorted = [...prefPool].sort((a, b) => {
     if (!profile.coldStart && b.preferenceScore !== a.preferenceScore) return b.preferenceScore - a.preferenceScore;
     if (b.fitScore !== a.fitScore) return b.fitScore - a.fitScore;
-    if (b.qualifyingSources.length !== a.qualifyingSources.length) return b.qualifyingSources.length - a.qualifyingSources.length;
+    const clusterDifference = countIndependentClusters(b.qualifyingSources) - countIndependentClusters(a.qualifyingSources);
+    if (clusterDifference) return clusterDifference;
     if (b.qualityScore !== a.qualityScore) return b.qualityScore - a.qualityScore;
     return a.album.id.localeCompare(b.album.id);
   });
@@ -273,6 +287,7 @@ export function generateRecommendations(
       if (c.matchedDescriptors.length) reasons.push(`贴近你喜欢的 ${c.matchedDescriptors.slice(0, 2).join(' / ')} 听感`);
       if (c.isSaved) reasons.push('已在你的「想听」清单中');
     }
+    reasons.push(...formatConsensusReasons(c.qualifyingSources));
     const scoreLine = formatQualifyingSources(c.album, c.qualifyingSources);
     if (scoreLine) reasons.push(scoreLine);
 
@@ -316,7 +331,7 @@ export function generateRecommendations(
       const explorationBonus = Math.min(
         30,
         (novelGenres.length ? 14 : 4) +
-          (c.qualifyingSources.length >= 2 ? 6 : 0) +
+          (countIndependentClusters(c.qualifyingSources) >= 2 ? 6 : 0) +
           (c.album.sources.some((s) => s.bestNewMusic) ? 5 : 0)
       );
       const exploreNet = explorationBonus + c.qualityScore - Math.round(c.negativePenalty * 0.6) - c.exposurePenalty;
@@ -343,8 +358,9 @@ export function generateRecommendations(
       profile.coldStart || !c.album.genres.length ? 'low' : 'medium';
     const matchIndex = c.fitScore;
     const reasons: string[] = [
-      e.novelGenres.length ? `拓展尝试 ${e.novelGenres.slice(0, 3).join(' / ')}` : '跨站高口碑新锐之选'
+      e.novelGenres.length ? `拓展尝试 ${e.novelGenres.slice(0, 3).join(' / ')}` : '新专探索之选'
     ];
+    reasons.push(...formatConsensusReasons(c.qualifyingSources));
     const scoreLine = formatQualifyingSources(c.album, c.qualifyingSources);
     if (scoreLine) reasons.push(scoreLine);
 
@@ -378,7 +394,7 @@ export function generateRecommendations(
   const byFitDesc = (a: RecommendationItem, b: RecommendationItem) =>
     b.matchIndex - a.matchIndex ||
     (b.breakdown.qualityScore ?? 0) - (a.breakdown.qualityScore ?? 0) ||
-    b.qualifyingSources.length - a.qualifyingSources.length ||
+    countIndependentClusters(b.qualifyingSources) - countIndependentClusters(a.qualifyingSources) ||
     a.album.id.localeCompare(b.album.id);
   prefItems.sort(byFitDesc);
   exploreItems.sort(byFitDesc);

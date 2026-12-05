@@ -10,7 +10,8 @@ import { importPersonalData } from '../server/personal/imports.js';
 import { fetchAndParseFantano, parseFantanoFeed } from '../server/sources/fantano.js';
 import { fetchAndParseListenBrainzRadar, parseListenBrainzFreshReleases } from '../server/sources/listenbrainz.js';
 import { fetchAndParseMetacritic, parseMetacriticMusicResponse } from '../server/sources/metacritic.js';
-import { DEFAULT_SERVER_PATROL_TARGETS, matchBuiltInSourceByUrl } from '../server/sources/registry.js';
+import { CaptureError } from '../server/sources/parsers.js';
+import { DEFAULT_SERVER_PATROL_TARGETS, getSourceDefinition, matchBuiltInSourceByUrl } from '../server/sources/registry.js';
 import { Store } from '../server/store.js';
 
 const mcUrl = 'https://backend.metacritic.com/finder/metacritic/web';
@@ -76,6 +77,42 @@ function seedProfile(store: Store) {
 }
 
 describe('Metacritic', () => {
+  it.each([
+    { payload: null, message: /缺少 data.items 数组/ },
+    { payload: { data: {} }, message: /缺少 data.items 数组/ },
+    { payload: { data: { items: {} } }, message: /缺少 data.items 数组/ },
+    { payload: mcPayload(null, { type: 'movie' }), message: /未识别到 music-album/ }
+  ])('raises a CaptureError for an incompatible response ($payload)', ({ payload, message }) => {
+    const parse = () => parseMetacriticMusicResponse(payload, mcUrl, { now });
+    expect(parse).toThrow(CaptureError);
+    expect(parse).toThrow(message);
+  });
+
+  it('distinguishes an empty chart from recognized albums rejected by filtering', () => {
+    expect(parseMetacriticMusicResponse(mcPayload(), mcUrl, { now })).toMatchObject({ albums: [], warnings: [] });
+    expect(parseMetacriticMusicResponse(mcPayload(mcItem({ title: '' })), mcUrl, { now })).toMatchObject({
+      albums: [], warnings: [expect.stringContaining('没有条目通过')]
+    });
+  });
+
+  it('reports an incompatible Metacritic response as a patrol error', async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json(mcPayload({ type: 'movie' })));
+    const dir = mkdtempSync(join(tmpdir(), 'lb-metacritic-structure-'));
+    const store = new Store(dir);
+    try {
+      const patrol = new PatrolService(store, new ExtensionService(store), { fetchImpl, skipDns: true });
+      const target = patrol.listTargets().find(({ sourceId }) => sourceId === 'metacritic')!;
+      const result = await patrol.runServerPatrol({ targetId: target.id });
+      expect(result).toMatchObject({
+        targetsChecked: 1, targetsSucceeded: 0, albumsParsed: 0,
+        results: [{ state: 'error', sourceId: 'metacritic', message: expect.stringContaining('未识别到 music-album') }]
+      });
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('maps editorial evidence, recognizes reissues, and keeps the exact age boundary', () => {
     const result = parseMetacriticMusicResponse(mcPayload(
       mcItem({ title: 'Night Drive (2026 Remaster)', releaseDate: '2025-12-16',
@@ -99,7 +136,6 @@ describe('Metacritic', () => {
       sources: [{ score: 87, scale: 100, votes: 12, criticScore: 87, criticVotes: 12,
         editorialSummary: 'Review text', url: 'https://www.metacritic.com/music/night-drive/slowdive/' }]
     });
-    expect(parseMetacriticMusicResponse({ data: { items: false } }, mcUrl, { now }).albums).toEqual([]);
   });
 
   it('filters plain live and soundtrack labels', () => {
@@ -290,17 +326,30 @@ const newTargets = DEFAULT_SERVER_PATROL_TARGETS.filter(({ sourceId }) =>
   newSources.some((source) => source === sourceId)
 );
 
-it('migrates a v1 installation on boot, preserves custom settings, and remains idempotent', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'lb-source-v2-'));
+it('registers Bandcamp Daily as an enabled default server target', () => {
+  expect(getSourceDefinition('bandcamp_daily')?.transport).toBe('server');
+  expect(DEFAULT_SERVER_PATROL_TARGETS.filter(({ sourceId }) => sourceId === 'bandcamp_daily')).toEqual([
+    expect.objectContaining({ transport: 'server', enabled: true, parserMode: 'builtin' })
+  ]);
+});
+
+it.each(['v1', 'v2', 'v2-only'])('migrates a %s installation to v3 and preserves custom settings across boots', async (version) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-source-v3-'));
   const fetchImpl = vi.fn<typeof fetch>();
-  const oldTargets = DEFAULT_SERVER_PATROL_TARGETS.filter((target) => !newTargets.includes(target))
+  const oldTargets = DEFAULT_SERVER_PATROL_TARGETS.filter((target) => !newTargets.includes(target) && target.sourceId !== 'bandcamp_daily')
     .slice(1).map((target) => ({ ...target, enabled: false, cadence: 'weekly' }));
+  const serverBandcamp = DEFAULT_SERVER_PATROL_TARGETS.find(({ sourceId }) => sourceId === 'bandcamp_daily')!;
+  const bandcamp = { ...serverBandcamp, id: 'old-bandcamp', label: 'My Bandcamp', cadence: 'weekly' };
+  const expected = [...oldTargets, bandcamp, ...newTargets];
   const customized = { enabled: false, scoreThreshold: 91, negativeThreshold: 72 };
   try {
     const seed = new Store(dir);
     try {
-      seed.setValue('patrol-server-first-v1', 'true');
-      seed.setValue('patrol-targets', JSON.stringify(oldTargets));
+      if (version !== 'v2-only') seed.setValue('patrol-server-first-v1', 'true');
+      if (version !== 'v1') seed.setValue('patrol-server-first-v2', 'true');
+      seed.setValue('patrol-targets', JSON.stringify([...oldTargets, {
+        ...bandcamp, transport: 'extension', enabled: false
+      }]));
       seed.saveSettings({ ...seed.settings(), extraSources: { metacritic: customized } });
     } finally {
       seed.close();
@@ -314,15 +363,16 @@ it('migrates a v1 installation on boot, preserves custom settings, and remains i
         const patrol = new PatrolService(store, new ExtensionService(store));
         expect(store.getValue('patrol-server-first-v1')).toBe('true');
         expect(store.getValue('patrol-server-first-v2')).toBe('true');
-        expect(patrol.listTargets()).toEqual([...oldTargets, ...newTargets]);
-        expect(patrol.listTargets().slice(-3).map(({ sourceId }) => sourceId)).toEqual(newSources);
+        expect(patrol.listTargets()).toEqual(expected);
+        expect(store.getValue('patrol-server-first-v3')).toBe('true');
         expect(store.settings().extraSources).toMatchObject({
           metacritic: customized,
+          bandcamp_daily: { enabled: true, countTowardSelection: true },
           fantano: { enabled: true, scoreThreshold: 8, negativeThreshold: 5 },
           listenbrainz: { enabled: true, countTowardSelection: true }
         });
         patrol.migrateToServerFirstTargets(true);
-        expect(patrol.listTargets()).toEqual([...oldTargets, ...newTargets]);
+        expect(patrol.listTargets()).toEqual(expected);
       } finally {
         store.close();
       }

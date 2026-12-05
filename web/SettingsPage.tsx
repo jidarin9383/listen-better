@@ -999,7 +999,7 @@ export function SettingsPage({
                             <ToggleSwitchRow
                               checked={cur.enabled}
                               onCheckedChange={(checked) => updateExtra({ enabled: checked })}
-                              label="常听艺人新专雷达直通（命中常听艺人 LP/EP 直接入围，若有低分媒评仍标分歧）"
+                              label="常听艺人新专雷达（命中后需至少一个质量来源印证才入围，遇到偏低评分会标记为分歧）"
                               className="mt-2 text-xs"
                             />
                           ) : isEditorial ? (

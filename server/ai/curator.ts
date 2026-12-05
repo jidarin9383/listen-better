@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { RecommendationItem, RecommendationSet, TastePersona } from '../../shared/personal.js';
 import type { Album } from '../../shared/types.js';
 import type { Store } from '../store.js';
+import { countIndependentClusters } from '../policy.js';
 import { normalizeIdentity } from '../sources/parsers.js';
 import { computeTasteData, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
 import {
@@ -187,7 +188,7 @@ function selectAiCandidateWindow(eligible: ScoredCandidate[]): ScoredCandidate[]
     (a, b) =>
       b.preferenceScore - a.preferenceScore ||
       b.fitScore - a.fitScore ||
-      b.qualifyingSources.length - a.qualifyingSources.length ||
+      countIndependentClusters(b.qualifyingSources) - countIndependentClusters(a.qualifyingSources) ||
       b.qualityScore - a.qualityScore ||
       a.album.id.localeCompare(b.album.id)
   );
@@ -198,8 +199,8 @@ function selectAiCandidateWindow(eligible: ScoredCandidate[]): ScoredCandidate[]
   const explorePool = byPref
     .filter((c) => !pickedIds.has(c.album.id) && c.negativePenalty < 35)
     .sort((a, b) => {
-      const scoreA = a.qualifyingSources.length * 6 + a.qualityScore - a.negativePenalty - a.exposurePenalty;
-      const scoreB = b.qualifyingSources.length * 6 + b.qualityScore - b.negativePenalty - b.exposurePenalty;
+      const scoreA = countIndependentClusters(a.qualifyingSources) * 6 + a.qualityScore - a.negativePenalty - a.exposurePenalty;
+      const scoreB = countIndependentClusters(b.qualifyingSources) * 6 + b.qualityScore - b.negativePenalty - b.exposurePenalty;
       return scoreB - scoreA || b.fitScore - a.fitScore;
     })
     .slice(0, 8);
@@ -349,7 +350,7 @@ export async function generateRecommendationsSmart(
     const byMatchDesc = (a: RecommendationItem, b: RecommendationItem) =>
       b.matchIndex - a.matchIndex ||
       (b.breakdown.qualityScore ?? 0) - (a.breakdown.qualityScore ?? 0) ||
-      b.qualifyingSources.length - a.qualifyingSources.length ||
+      countIndependentClusters(b.qualifyingSources) - countIndependentClusters(a.qualifyingSources) ||
       a.album.id.localeCompare(b.album.id);
     prefItems.sort(byMatchDesc);
     exploreItems.sort(byMatchDesc);

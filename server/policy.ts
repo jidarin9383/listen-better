@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { formatSourceScore } from '../shared/format.js';
 import type { Album, CoreSourceName, Decision, Observation, Settings, SourceName } from '../shared/types.js';
-import { getSourceDefinition, getSourceLabel } from './sources/registry.js';
+import { getSourceCluster, getSourceDefinition, getSourceKind, getSourceLabel } from './sources/registry.js';
 export const SCRAPE_TTL_MS = 6 * 3600000;
 export const CAPTURE_TTL_MS = 30 * 86_400_000;
 export const SERVER_FETCH_TTL_MS = 90 * 86_400_000;
@@ -27,6 +27,7 @@ export const defaultSettings: Settings = {
     metacritic: { enabled: true, scoreThreshold: 80, negativeThreshold: 65 },
     fantano: { enabled: true, scoreThreshold: 8, negativeThreshold: 5 },
     douban: { enabled: true, scoreThreshold: 8.0, negativeThreshold: 6.5 },
+    bandcamp_daily: { enabled: true, countTowardSelection: true },
     stereogum: { enabled: true, countTowardSelection: true },
     the_quietus: { enabled: true, countTowardSelection: true },
     listenbrainz: { enabled: true, countTowardSelection: true }
@@ -68,6 +69,18 @@ export function isSourceEnabled(settings: Settings, source: SourceName): boolean
   return Boolean(settings.extraSources?.[source]?.enabled);
 }
 
+export function countIndependentClusters(sources: SourceName[]): number {
+  const clusters = new Set<string>();
+  const editorialClusters = new Set<string>();
+  for (const source of sources) {
+    const kind = getSourceKind(source);
+    if (kind === 'personal' || source.startsWith('custom:')) continue;
+    const cluster = getSourceCluster(source);
+    (kind === 'editorial' ? editorialClusters : clusters).add(cluster);
+  }
+  return clusters.size + Number([...editorialClusters].some((cluster) => !clusters.has(cluster)));
+}
+
 export function decide(album:Album,settings:Settings,today:string):Decision {
  const result=(status:Decision['status'],reasons:string[],qualifyingSources:SourceName[]=[],negativeSources?:SourceName[]):Decision=>({
   status,
@@ -89,7 +102,7 @@ export function decide(album:Album,settings:Settings,today:string):Decision {
  const highLabels:string[]=[],lowLabels:string[]=[];
  const allowSingle=settings.allowSingleSourceAcclaim??true;
  for(const s of album.sources){
-  if(s.status!=='ok')continue;
+  if(s.status!=='ok'||s.source.startsWith('custom:'))continue;
   if(isCoreSource(s.source)){
    if(!settings.sources[s.source]||s.score===null)continue;
    const label=SOURCE_DISPLAY_LABELS[s.source];
@@ -134,7 +147,6 @@ export function decide(album:Album,settings:Settings,today:string):Decision {
    const label=SOURCE_DISPLAY_LABELS[s.source]??getSourceLabel(s.source);
    if(s.source==='listenbrainz'){
     radarDirect = true;
-    if(extraCfg.countTowardSelection!==false)passing.add(s.source);
    }else if(def?.role==='editorial'||(!def&&s.editorialPick)){
     if(extraCfg.countTowardSelection){
      passing.add(s.source);
@@ -167,12 +179,19 @@ export function decide(album:Album,settings:Settings,today:string):Decision {
  }
  const qualified=[...passing];
  const lowList=[...negative];
+ const independentClusterCount=countIndependentClusters(qualified);
  if(radarDirect){
-  const radarQualified = [...new Set([...passing, 'listenbrainz'])];
+  const radarQualified = [...qualified, 'listenbrainz'];
   if(negative.size){
    return result('disagreement',[`常听艺人新专雷达 vs 偏低站：${lowLabels.join('、')}`],radarQualified,lowList);
   }
-  return result('selected',[passing.size>=settings.minSources?'跨站高分入选':'常听艺人新专雷达直通'],radarQualified);
+  if(independentClusterCount>=settings.minSources){
+   return result('selected',['跨站高分入选','常听艺人新专雷达'],radarQualified);
+  }
+  if(independentClusterCount>=1||strongSingle.size>0){
+   return result('selected',['常听艺人新专雷达 + 质量印证'],radarQualified);
+  }
+  return result('pending',['常听艺人新专，等待质量信号印证'],radarQualified);
  }
  if(negative.size&&passing.size){
   return result('disagreement',[`高分站：${highLabels.join('、')} vs 偏低站：${lowLabels.join('、')}`],qualified,lowList);
@@ -180,7 +199,7 @@ export function decide(album:Album,settings:Settings,today:string):Decision {
  if(negative.size){
   return result('pending',[`仅收单站偏低评分：${lowLabels.join('、')}`],[],lowList);
  }
- if(passing.size>=settings.minSources){
+ if(independentClusterCount>=settings.minSources){
   if(!hasDate&&passing.size===1&&passing.has('pitchfork')&&!strongSingle.has('pitchfork')){
    return result('pending',['等待确认发行时间'],qualified);
   }
