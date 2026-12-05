@@ -1,3 +1,4 @@
+import { resolveAlbumVocabEvidence } from '../shared/taste-vocab.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { hasAlbumReviewEvidence } from '../shared/review-evidence.js';
 import type { Album, ExtensionRefresh, ExtensionReport, ExtensionState, Settings, SourceName, WeeklyCheckupItem, WeeklyCheckupState } from '../shared/types.js';
@@ -109,18 +110,18 @@ export function buildWeeklyCheckup({
   );
  }
 
- const detailTargets: WeeklyCheckupItem[] = [];
+ const detailCap = Math.min(7, maxPages - chartTargets.length);
+ const detailCandidates: { target: WeeklyCheckupItem; score: number; exploratory: boolean }[] = [];
  const seenUrls = new Set<string>();
  const seenAlbums = new Set<string>();
  let nearMissCount = 0;
- for (const { album, missingSources, qualifyingSources } of corroborationItems) {
+ for (const { album, missingSources, qualifyingSources, personalScore, matchedArtists, matchedGenres } of corroborationItems) {
   if (!missingSources.some(source => source === 'rym' || source === 'aoty')) continue;
   const clusterCount = countIndependentClusters(qualifyingSources);
   if (clusterCount !== settings.minSources - 1 && !(clusterCount === 0 && qualifyingSources.includes('listenbrainz'))) continue;
   if (seenAlbums.has(album.id)) continue;
   seenAlbums.add(album.id);
   nearMissCount++;
-  if (detailTargets.length >= Math.min(7, maxPages - chartTargets.length)) continue;
   const cached = directUrlMap.get(album.id);
   for (const source of missingSources) {
    if ((source !== 'rym' && source !== 'aoty') || !settings.sources[source]) continue;
@@ -137,11 +138,29 @@ export function buildWeeklyCheckup({
    const clean = new URL(url);
    clean.hash = '';
    seenUrls.add(clean.origin + clean.pathname.replace(/\/$/, ''));
-   detailTargets.push({ url: clean.href, source, kind: 'detail', label: `${album.artist} — ${album.title}`, albumId: album.id });
+   const evidence = resolveAlbumVocabEvidence(album);
+   detailCandidates.push({
+    target: { url: clean.href, source, kind: 'detail', label: `${album.artist} — ${album.title}`, albumId: album.id },
+    score: personalScore,
+    exploratory: !matchedArtists?.length && !matchedGenres?.length ||
+      ![...evidence.styles.values(), ...evidence.buckets.values()].some(({ tier }) => tier !== 'weak')
+   });
    break;
   }
  }
 
+ const ranked = detailCandidates.length > detailCap
+  ? [...detailCandidates].sort((a, b) => b.score - a.score)
+  : detailCandidates;
+ const exploreQuota = detailCap > 0 ? Math.min(2, Math.max(1, Math.floor(detailCap / 3))) : 0;
+ const reserved = detailCandidates.length > detailCap
+  ? ranked.filter(({ exploratory }) => exploratory).slice(0, exploreQuota)
+  : [];
+ const selected = new Set([
+  ...ranked.filter(candidate => !reserved.includes(candidate)).slice(0, detailCap - reserved.length),
+  ...reserved
+ ]);
+ const detailTargets = ranked.filter(candidate => selected.has(candidate)).map(({ target }) => target);
  const targets = [...chartTargets, ...detailTargets].slice(0, maxPages);
  const dates = enabled.map(source => Date.parse(latest[source] ?? ''));
  const daysSinceLastCapture = dates.length && dates.every(Number.isFinite)

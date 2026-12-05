@@ -88,6 +88,8 @@ export function ForYouPage({
                 rank: item.rank,
                 fitScore,
                 fitTier: fitScores?.[album.id]?.tier,
+                sparseEvidence: fitScores?.[album.id]?.sparseEvidence,
+                evidenceConfidence: fitScores?.[album.id]?.evidenceConfidence,
                 reason: item.reasons.find((r) => !/^(?:AOTY|RYM|Pitchfork|公开口碑)/.test(r)) ?? item.reasons[0]
               };
             })
@@ -101,6 +103,8 @@ export function ForYouPage({
               rank: idx + 1,
               fitScore: fitScores?.[album.id]?.score,
               fitTier: fitScores?.[album.id]?.tier,
+              sparseEvidence: fitScores?.[album.id]?.sparseEvidence,
+              evidenceConfidence: fitScores?.[album.id]?.evidenceConfidence,
               reason: undefined
             }));
 
@@ -225,8 +229,11 @@ export function ForYouPage({
     ...(profile?.avoidedDescriptors ?? []).slice(0, 3).map((d) => d.name)
   ];
   const learning = profile?.learning;
+  const calibrationSummary = profile?.calibrationSummary;
   const hasTasteData = Boolean((profile && !profile.coldStart) || persona || topArtists.length > 0 || avoidedPreview.length > 0);
   const showOnboarding = !extensionPaired && selectedAlbums.length === 0;
+  const weeklyPrefCount = weeklyItems.filter((x) => x.slotType === 'preference').length;
+  const weeklyExploreCount = weeklyItems.filter((x) => x.slotType === 'exploration').length;
 
   return (
     <>
@@ -287,6 +294,11 @@ export function ForYouPage({
 
             {hasTasteData ? (
               <>
+                {calibrationSummary?.configured && (
+                  <span className="badge badge-pass">
+                    已校准{calibrationSummary.hardAvoidanceCount > 0 ? ` · 硬避雷 ${calibrationSummary.hardAvoidanceCount}` : ''}
+                  </span>
+                )}
                 {previewTags.map((tag) => (
                   <span className="clean-genre-chip" key={tag}>
                     {tag}
@@ -301,14 +313,18 @@ export function ForYouPage({
               </>
             ) : (
               <span className="field-hint" style={{ fontSize: 'var(--text-xs)' }}>
-                暂未导入常听记录，当前优先展示各站高分共识新专
+                还没设置偏好，先看看高分新专
               </span>
             )}
           </div>
 
           <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => go('settings', 'taste')}>
-              管理偏好
+            <button
+              type="button"
+              className={`btn ${hasTasteData ? 'btn-ghost' : 'btn-primary'} btn-sm`}
+              onClick={() => go('settings', 'taste')}
+            >
+              {hasTasteData ? '口味校准' : '去校准口味'}
             </button>
             {hasTasteData && (
               <button
@@ -425,6 +441,12 @@ export function ForYouPage({
               本周精选
             </h2>
             {weeklyItems.length > 0 && (
+              <span className="clean-genre-chip mono-num">
+                核心 {weeklyPrefCount} · 探索 {weeklyExploreCount}
+                {latestSet?.engine === 'ai' ? ' · AI' : ''}
+              </span>
+            )}
+            {weeklyItems.length > 0 && (
               <span className="kb-hint-bar" aria-hidden="true">
                 快捷键：J / K 切换 · L 喜欢 · S 想听 · E 已听 · Enter 详情
               </span>
@@ -478,7 +500,7 @@ export function ForYouPage({
 
         {weeklyItems.length > 0 ? (
           <div className="clean-card-grid">
-            {weeklyItems.map(({ album, slotType, reason, fitScore, fitTier }) => (
+            {weeklyItems.map(({ album, slotType, reason, fitScore, fitTier, sparseEvidence, evidenceConfidence }) => (
               <AlbumCard
                 key={album.id}
                 album={album}
@@ -487,6 +509,8 @@ export function ForYouPage({
                 reason={reason}
                 fitScore={fitScore}
                 fitTier={fitTier}
+                sparseEvidence={sparseEvidence}
+                evidenceConfidence={evidenceConfidence}
                 aiEnabled={personal?.aiEnabled}
                 busyKey={busy}
                 isFocused={focusedId === album.id}
@@ -531,6 +555,8 @@ export function ForYouPage({
                 album={album}
                 fitScore={fitScores?.[album.id]?.score}
                 fitTier={fitScores?.[album.id]?.tier}
+                sparseEvidence={fitScores?.[album.id]?.sparseEvidence}
+                evidenceConfidence={fitScores?.[album.id]?.evidenceConfidence}
                 aiEnabled={personal?.aiEnabled}
                 busyKey={busy}
                 isFocused={focusedId === album.id}

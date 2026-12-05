@@ -398,4 +398,17 @@ export function runMigrations(db: DatabaseSync, dataDir: string, legacyAlbums: A
       throw e;
     }
   }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const columns = new Set(
+      (db.prepare('PRAGMA table_info(album_reviews_ai)').all() as { name: string }[]).map(({ name }) => name)
+    );
+    if (!columns.has('sonic_tags_json')) db.exec('ALTER TABLE album_reviews_ai ADD COLUMN sonic_tags_json TEXT');
+    if (!columns.has('sonic_extract_hash')) db.exec('ALTER TABLE album_reviews_ai ADD COLUMN sonic_extract_hash TEXT');
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }

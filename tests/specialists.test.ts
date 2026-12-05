@@ -32,7 +32,8 @@ describe('Angry Metal Guy', () => {
       '<p>Rating: <b>4.0</b>/5.0</p>')), amgFeed);
     expect(capture.albums).toEqual([expect.objectContaining({
       artist: 'Iron Choir', title: 'Night Forge – Part II', genres: ['Black Metal', 'Doom Metal'],
-      sources: [expect.objectContaining({ score: 4, scale: 5, url, collectionMethod: 'server-fetch' })]
+      sources: [expect.objectContaining({ score: 4, scale: 5, url, collectionMethod: 'server-fetch',
+        rawGenres: ['Black Metal', 'Doom Metal'], tagEvidenceLevel: 'album' })]
     })]);
   });
 
@@ -45,6 +46,9 @@ describe('Angry Metal Guy', () => {
       item('Iron Choir – Dust Review', url, ['2026'])
     ), amgFeed);
     expect(capture.albums.map(({ title, sources }) => [title, sources[0]?.score])).toEqual([['Embers', 4.5]]);
+    expect(capture.albums[0]).toMatchObject({
+      genres: ['Metal'], sources: [expect.objectContaining({ rawGenres: ['Metal'], tagEvidenceLevel: 'media-prior' })]
+    });
   });
 
   it.each([
@@ -66,6 +70,10 @@ describe('RapReviews', () => {
       item('Dust Lines :: Tour', rapDetail, ['News']),
       item('Dust Lines :: No link', '', ['Review'])
     ), rapFeed);
+    for (const album of capture.albums) {
+      expect(album.genres).toEqual(['Hip Hop']);
+      expect(album.sources[0]).toMatchObject({ rawGenres: ['Hip Hop'], tagEvidenceLevel: 'media-prior' });
+    }
     expect(capture.albums.map(({ artist, title, format, sources }) =>
       [artist, title, format, sources[0]?.score, sources[0]?.detailCaptured])).toEqual([
       ['Dust Lines', 'Side Street', 'LP', null, false],
@@ -127,6 +135,16 @@ describe('RapReviews', () => {
 });
 
 describe('Post-Trash', () => {
+  it('does not infer Indie Rock from publication or category', () => {
+    const capture = parsePostTrashFeed(feed(item('Dust Lines – Side Street | Album Review',
+      'https://post-trash.com/news/2026/11/side-street-album-review', ['Indie Rock'])), postFeed);
+    expect(capture.albums).toHaveLength(1);
+    const album = capture.albums[0]!;
+    expect(album.genres).not.toContain('Indie Rock');
+    expect(album.sources[0]?.rawGenres ?? []).not.toContain('Indie Rock');
+    expect(album.sources[0]?.tagEvidenceLevel).toBeUndefined();
+  });
+
   it('strips outer quotation marks, upgrades official HTTP links and requires the album-review suffix', () => {
     const url = 'http://post-trash.com/news/2026/11/27/glass-lake';
     const capture = parsePostTrashFeed(feed(

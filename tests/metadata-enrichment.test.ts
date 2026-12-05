@@ -63,6 +63,7 @@ describe('MusicBrainz release groups', () => {
     expect(new Headers(init?.headers).get('User-Agent')).toMatch(/^ListenBetter\/.+https:\/\/github\.com\//);
     expect(store.albums()[0]).toMatchObject({ releaseDate: direct.releaseDate, format: 'LP', genres: ['Dream Pop'] });
     expect(cache()).toMatchObject([{ cache_key: 'mb_rg:album', status: 'ok' }]);
+    expect(store.albums()[0]?.descriptors ?? []).toEqual([]);
     await run(fetchMock, { now: new Date(+now + week - 1) });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     await run(fetchMock, { now: new Date(+now + week) });
@@ -124,15 +125,46 @@ describe('MusicBrainz release groups', () => {
       observedAt: now.toISOString(), status: 'ok' as const, descriptors: ['lush']
     }));
     store.saveAlbums([album({ sources, genres: ['Art Pop'], descriptors: ['ethereal'] })]);
-    const tags = ['  DREAM   POP ', 'Dream Pop', '2026', 'seen live', 'A Band', 'A Record', 'lush'];
+    const tags = ['  DREAM   POP ', 'Dream Pop', '2026', 'seen live', 'A Band', 'A Record'];
     await run(async () => Response.json({ 'release-groups': [
       group({ tags: tags.map((name) => ({ name, count: 3 })) })
     ] }));
     const enriched = store.albums()[0]!;
     expect(enriched.genres).toContain('Art Pop');
-    expect(enriched.descriptors).toEqual(['ethereal', 'dream pop']);
+    expect(enriched.genres.map((genre) => genre.toLowerCase())).toContain('dream pop');
+    expect(enriched.descriptors).toEqual(['ethereal']);
+    expect(enriched.enrichmentTags).toEqual([{
+      source: 'musicbrainz_release_group', level: 'album', rawGenres: ['DREAM   POP'],
+      observedAt: now.toISOString()
+    }]);
     expect(enriched.sources.map((source) => source.descriptors)).toEqual([['lush'], ['lush']]);
     expect(cache()[0]?.payload_json).not.toMatch(/seen live|2026"[,\]]|a band|a record/);
+  });
+
+  it('falls back to artist genres for weak priors while respecting album-level and legacy genres', async () => {
+    store.database.prepare(`
+      INSERT INTO artist_metadata (artist_norm, artist_name, genres_json, status, updated_at)
+      VALUES (?, ?, ?, 'manual', ?)
+    `).run('aband', 'A Band', '["doom metal"]', now.toISOString());
+    const weakPrior = {
+      ...direct.sources[0]!, source: 'angry_metal_guy', rawGenres: ['Metal'], tagEvidenceLevel: 'media-prior' as const
+    };
+    store.saveAlbums([
+      album({ genres: ['Metal'], sources: [weakPrior] }),
+      album({ id: 'strong', title: 'Strong Evidence', genres: ['Black Metal'],
+        sources: [{ ...weakPrior, rawGenres: ['Black Metal'], tagEvidenceLevel: 'album' }] }),
+      album({ id: 'legacy', title: 'Legacy Evidence', genres: ['Art Pop'] })
+    ]);
+    const fetchMock = vi.fn<typeof fetch>();
+    await run(fetchMock, { maxMusicBrainzLookups: 0 });
+    const byId = new Map(store.albums().map((entry) => [entry.id, entry]));
+    expect(byId.get('album')).toMatchObject({
+      genres: ['Metal', 'Doom Metal'],
+      enrichmentTags: [{ source: 'artist_metadata', level: 'artist', rawGenres: ['doom metal'], observedAt: now.toISOString() }]
+    });
+    for (const id of ['album', 'strong', 'legacy']) expect(byId.get(id)?.descriptors ?? []).toEqual([]);
+    for (const id of ['strong', 'legacy']) expect(byId.get(id)?.enrichmentTags ?? []).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it.each(['HTTP 503', 'network rejection', 'timeout', 'HTTP 429'] as const)(

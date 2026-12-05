@@ -1,7 +1,7 @@
 import { dedupeCollaborativeAlbums, isEditorialOnlyAlbum, primaryArtistNorm } from '../capture.js';
 import { decide, todayInTimezone } from '../policy.js';
 import { origins, normalizeIdentity } from '../sources/parsers.js';
-import type { Album } from '../../shared/types.js';
+import type { Album, TagProvenanceEntry } from '../../shared/types.js';
 import type { Store } from '../store.js';
 import { canonicalizeGenre, fetchMusicBrainz } from './enrichment.js';
 
@@ -276,8 +276,10 @@ function createMusicBrainzBatch(fetchImpl: typeof fetch, delayMs: number) {
   };
 }
 
-function sourceDescriptors(album: Album): string[] {
-  return album.sources.flatMap((source) => source.descriptors ?? []);
+function hasMusicBrainzGenres(album: Album): boolean {
+  return Boolean(album.enrichmentTags?.some((entry) =>
+    entry.source === 'musicbrainz_release_group' && entry.level === 'album' && entry.rawGenres?.length
+  ));
 }
 
 async function lookupMusicBrainz(
@@ -318,9 +320,8 @@ async function lookupMusicBrainz(
 
   const group = matches[0];
   if (!group) return null;
-  const descriptorCount = (album.descriptors?.length ?? 0) + sourceDescriptors(album).length;
   if (typeof group.id === 'string' && group.id && !group.genres?.length && !group.tags?.length &&
-      (!album.genres.length || descriptorCount < 8)) {
+      !hasMusicBrainzGenres(album)) {
     const detail = await lookup(group.id);
     if (detail === undefined) return { group, cacheable: false };
     if (detail) return { group: { ...group, genres: detail.genres, tags: detail.tags }, cacheable: true };
@@ -333,19 +334,19 @@ function cleanCommunityTags(rows: CommunityTag[], album: Album): string[] {
   const tags = new Map<string, string>();
   for (const row of rows) {
     if (typeof row?.name !== 'string') continue;
-    const raw = row.name.trim().replace(/\s+/g, ' ').toLowerCase();
+    const raw = row.name.trim();
     const genre = canonicalizeGenre(raw);
     const key = normalizeIdentity(genre ?? '');
     if (genre && key && !identities.has(normalizeIdentity(raw)) && !identities.has(key) &&
         !COMMUNITY_TAG_NOISE.test(raw) && !tags.has(key)) {
-      tags.set(key, genre.toLowerCase());
+      tags.set(key, raw);
     }
   }
   return [...tags.values()];
 }
 
-function appendTags(existing: string[], incoming: string[], limit: number, alreadyPresent: string[] = []): string[] {
-  const seen = new Set([...existing, ...alreadyPresent].map(normalizeIdentity));
+function appendTags(existing: string[], incoming: string[], limit: number): string[] {
+  const seen = new Set(existing.map(normalizeIdentity));
   const combined = [...existing];
   for (const value of incoming) {
     if (seen.size >= limit || combined.length >= limit) break;
@@ -358,20 +359,66 @@ function appendTags(existing: string[], incoming: string[], limit: number, alrea
   return combined;
 }
 
-function applyCommunityTags(album: Album, tags: string[], genreLimit: number, fillGenres: boolean, fillDescriptors: boolean): boolean {
-  const descriptors = album.descriptors ?? [];
-  const genres = fillGenres
-    ? appendTags(album.genres, tags.map(canonicalizeGenre).filter((tag): tag is string => tag !== null), genreLimit)
-    : album.genres;
-  const nextDescriptors = fillDescriptors
-    ? appendTags(descriptors, tags.filter((tag) => tag.length <= 40), 8, sourceDescriptors(album))
-    : descriptors;
-  if (genres.length === album.genres.length && nextDescriptors.length === descriptors.length) return false;
-  if (genres.length > album.genres.length) album.genres = genres;
-  if (nextDescriptors.length > descriptors.length) album.descriptors = nextDescriptors;
+function recordGenreEvidence(album: Album, entry: TagProvenanceEntry): void {
+  album.enrichmentTags = [
+    ...(album.enrichmentTags ?? []).filter((previous) => previous.source !== entry.source || previous.level !== entry.level),
+    entry
+  ];
+}
+
+function applyCommunityTags(album: Album, tags: string[], observedAt: string): boolean {
+  if (!tags.length) return false;
+  const genres = tags.map(canonicalizeGenre).filter((tag): tag is string => tag !== null);
+  album.genres = appendTags(album.genres, genres, 6);
+  recordGenreEvidence(album, { source: 'musicbrainz_release_group', level: 'album', rawGenres: tags, observedAt });
   return true;
 }
 
+function lacksAlbumGenres(album: Album): boolean {
+  const evidence = [...album.sources.map((obs) => ({ level: obs.genreEvidenceLevel ?? obs.tagEvidenceLevel, rawGenres: obs.rawGenres })),
+    ...(album.enrichmentTags ?? [])];
+  if (evidence.some((entry) => entry.level === 'album' && entry.rawGenres?.length)) return false;
+  const fallbackGenres = new Set(evidence.filter((entry) => entry.level === 'artist' || entry.level === 'media-prior')
+    .flatMap((entry) => entry.rawGenres ?? []).map((genre) => normalizeIdentity(canonicalizeGenre(genre) ?? genre)));
+  // Preserve legacy genres whose evidence level is unknown.
+  return album.genres.every((genre) => fallbackGenres.has(normalizeIdentity(canonicalizeGenre(genre) ?? genre)));
+}
+
+function applyArtistGenreFallback(store: Store, albums: Album[], observedAt: string): string[] {
+  const targets = albums.filter((album) => !album.excluded && album.format !== 'Reissue' &&
+    lacksAlbumGenres(album) && !album.enrichmentTags?.some((entry) =>
+      entry.source === 'artist_metadata' && entry.level === 'artist' && entry.rawGenres?.length
+    ));
+  if (!targets.length) return [];
+  const lookup = store.database.prepare(`
+    SELECT genres_json FROM artist_metadata
+    WHERE artist_norm = ? AND status IN ('resolved', 'manual') AND genres_json <> ''
+  `);
+  const enriched: string[] = [];
+  for (const album of targets) {
+    for (const artistNorm of new Set([normalizeIdentity(album.artist), primaryArtistNorm(album.artist)])) {
+      if (!artistNorm) continue;
+      const row = lookup.get(artistNorm) as { genres_json: string } | undefined;
+      if (!row) continue;
+      let raw: unknown;
+      try {
+        raw = JSON.parse(row.genres_json);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(raw)) continue;
+      const rawGenres = [...new Set(raw.filter((genre): genre is string =>
+        typeof genre === 'string' && Boolean(canonicalizeGenre(genre))
+      ))];
+      if (!rawGenres.length) continue;
+      album.genres = appendTags(album.genres, rawGenres.map((genre) => canonicalizeGenre(genre)!), Infinity);
+      recordGenreEvidence(album, { source: 'artist_metadata', level: 'artist', rawGenres, observedAt });
+      enriched.push(album.id);
+      break;
+    }
+  }
+  return enriched;
+}
 export async function autoCorroborateAlbums(
   store: Store,
   options: CorroborateOptions = {}
@@ -501,7 +548,7 @@ export async function autoCorroborateAlbums(
   const mbPriority = (album: Album): number => {
     const original = initialMetadata.get(album.id);
     if (!original?.releaseDate || original.format === 'Unknown') return 0;
-    if (!album.genres.length || (!album.descriptors?.length && !sourceDescriptors(album).length)) return 1;
+    if (lacksAlbumGenres(album)) return 1;
     const status = decide(album, settings, today).status;
     return status === 'out_of_window' ? 3 : 2;
   };
@@ -544,7 +591,7 @@ export async function autoCorroborateAlbums(
     const rows = [group.genres, group.tags].flatMap((list) => Array.isArray(list) ? list : []);
     const tags = cleanCommunityTags(rows.filter((row) => Number(row?.count) >= 1)
       .sort((a, b) => Number(b.count) - Number(a.count)), album);
-    if (applyCommunityTags(album, tags, 6, true, true)) tagsEnriched.add(album.id);
+    if (applyCommunityTags(album, tags, nowIso)) tagsEnriched.add(album.id);
     if (album.releaseDate !== previousDate || album.format !== previousFormat || tagsEnriched.has(album.id)) dirtyAlbums = true;
     if (cacheable) {
       pendingCacheWrites.set(key, {
@@ -562,6 +609,11 @@ export async function autoCorroborateAlbums(
       mergedDuplicates += postDeduped.mergedCount;
       dirtyAlbums = true;
     }
+  }
+
+  for (const id of applyArtistGenreFallback(store, albums, nowIso)) {
+    tagsEnriched.add(id);
+    dirtyAlbums = true;
   }
 
   // Wikidata direct RYM (P8392) / AOTY (P7067) release URL lookup for 1-source pending & editorial discovery picks

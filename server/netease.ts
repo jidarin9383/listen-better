@@ -39,6 +39,58 @@ function chinaCatalogDay(timestamp: number): number {
 }
 
 function track(v:unknown):Track { const t=object(v); if(typeof t.id!=='string'||typeof t.originalId!=='number'||typeof t.name!=='string') throw new Error('网易云曲目格式不兼容');return {id:t.id,originalId:t.originalId,name:t.name,...(typeof t.duration==='number'?{duration:t.duration}:{})}; }
+interface NeteaseNamedItem { originalId: number; id: string; name: string }
+interface NeteaseArtist { originalId: number; name: string }
+
+export interface NeteaseUserSong extends NeteaseNamedItem {
+  duration?: number;
+  liked?: boolean;
+  artists: NeteaseArtist[];
+  album: NeteaseNamedItem;
+}
+
+export interface NeteaseAlbumHistoryEntry {
+  playTime: number;
+  record: NeteaseNamedItem & {
+    artists: NeteaseArtist[];
+    genre?: string;
+    language?: string;
+    publishTime?: number;
+  };
+}
+
+export interface NeteaseListenRankingEntry {
+  playCount: number;
+  score: number;
+  song: NeteaseUserSong;
+}
+
+export interface NeteaseFavoritePlaylistMeta extends NeteaseNamedItem {
+  trackCount: number;
+}
+
+function isNamedItem(value: unknown): value is NeteaseNamedItem {
+  const item = object(value);
+  return Number.isSafeInteger(item.originalId) && typeof item.id === 'string' && typeof item.name === 'string';
+}
+
+function hasArtists(value: unknown): boolean {
+  const { artists } = object(value);
+  return Array.isArray(artists) && artists.every(value => {
+    const artist = object(value);
+    return Number.isSafeInteger(artist.originalId) && typeof artist.name === 'string';
+  });
+}
+
+function isUserSong(value: unknown): value is NeteaseUserSong {
+  return isNamedItem(value) && hasArtists(value) && isNamedItem(object(value).album);
+}
+
+function nativeRows<T>(value: unknown, valid: (row: unknown) => row is T): T[] {
+  if (!Array.isArray(value) || !value.every(valid)) throw new Error('响应格式不兼容');
+  return value;
+}
+
 export class NeteaseClient {
   private queue:Promise<unknown>=Promise.resolve(); private lastFinished=0; private children=new Set<ChildProcess>(); private closed=false;
   private connection:ConnectionStatus={configured:false,loggedIn:false,message:'尚未连接网易云',loginState:'idle'};
@@ -197,6 +249,71 @@ export class NeteaseClient {
     if(new Set(tracks.map(t=>t.id)).size!==tracks.length)return null;
     return { id: found.id, originalId: found.originalId, name: found.name, artist: album.artist, releaseDate, tracks };
   }
+  private async nativeRead<T>(stream: string, read: () => Promise<T>): Promise<T> {
+    try {
+      return await read();
+    } catch {
+      throw new Error(`网易云${stream}读取失败，请检查授权、分页上限或 CLI 返回格式`);
+    }
+  }
+
+  async favoritePlaylist(): Promise<NeteaseFavoritePlaylistMeta> {
+    return this.nativeRead('红心歌单', async () => {
+      const data = await this.api(['user', 'favorite'], []);
+      const { trackCount } = object(data);
+      if (!isNamedItem(data) || !data.id.trim() || typeof trackCount !== 'number' ||
+          !Number.isSafeInteger(trackCount) || trackCount < 0) {
+        throw new Error('红心歌单格式不兼容');
+      }
+      return { ...data, trackCount };
+    });
+  }
+
+  async favoriteTracks(): Promise<{ playlist: NeteaseFavoritePlaylistMeta; tracks: NeteaseUserSong[] }> {
+    const playlist = await this.favoritePlaylist();
+    return this.nativeRead('红心曲目', async () => {
+      const tracks: NeteaseUserSong[] = [];
+      const limit = 200;
+      for (let offset = 0; offset < 20_000; offset += limit) {
+        const data = await this.api(['playlist', 'tracks'], [
+          '--playlistId', playlist.id, '--limit', String(limit), '--offset', String(offset)
+        ]);
+        const page = nativeRows(data, isUserSong);
+        tracks.push(...page);
+        if (page.length < limit) return { playlist, tracks };
+      }
+      throw new Error('超出红心歌单分页上限');
+    });
+  }
+
+  async albumHistory(limit = 300): Promise<NeteaseAlbumHistoryEntry[]> {
+    return this.nativeRead('专辑历史', async () => {
+      const data = object(await this.api(['user', 'album-history'], ['--limit', String(limit)]));
+      return nativeRows(data.records, (value): value is NeteaseAlbumHistoryEntry => {
+        const { playTime, record } = object(value);
+        return typeof playTime === 'number' && isNamedItem(record) && hasArtists(record);
+      });
+    });
+  }
+
+  async songHistory(limit = 300): Promise<NeteaseUserSong[]> {
+    return this.nativeRead('曲目历史', async () => {
+      const data = object(await this.api(['user', 'history'], ['--limit', String(limit)]));
+      return nativeRows(data.songListVo, isUserSong);
+    });
+  }
+
+  async listenRanking(type: 0 | 1, limit = 100): Promise<NeteaseListenRankingEntry[]> {
+    return this.nativeRead(type === 0 ? '全时听歌排行' : '近一周听歌排行', async () => {
+      const data = await this.api(['user', 'listen-ranking'], ['--type', String(type), '--limit', String(limit)]);
+      return nativeRows(data, (value): value is NeteaseListenRankingEntry => {
+        const { playCount, score, song } = object(value);
+        return typeof playCount === 'number' && Number.isFinite(playCount) &&
+          typeof score === 'number' && Number.isFinite(score) && isUserSong(song);
+      });
+    });
+  }
+
   async tracks(id:string):Promise<Track[]>{const result:Track[]=[];for(let offset=0;offset<100000;offset+=500){const data=await this.api(['playlist','tracks'],['--playlistId',id,'--limit','500','--offset',String(offset)]);if(!Array.isArray(data))throw new Error('网易云歌单格式不兼容');result.push(...data.map(track));if(data.length<500)return result;}throw new Error('网易云歌单过大，停止同步以保护原内容');}
   async create(name:string):Promise<{id:string;originalId:number}>{const data=object(await this.api(['playlist','create'],['--playlistName',name]));if(typeof data.id!=='string'||typeof data.originalId!=='number')throw new Error('网易云未返回歌单编号');return {id:data.id,originalId:data.originalId};}
   async add(id:string,ids:string[]):Promise<void>{if(ids.length>100)throw new Error('每批最多添加100首曲目');if(ids.length)await this.api(['playlist','add'],['--playlistId',id,'--songIdList',JSON.stringify(ids)]);}

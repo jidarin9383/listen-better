@@ -1,5 +1,13 @@
 export type CoreSourceName = 'aoty' | 'rym' | 'pitchfork';
 export type SourceName = string;
+export type TagEvidenceLevel = 'album' | 'artist' | 'media-prior';
+export interface TagProvenanceEntry {
+  source: SourceName;
+  level: TagEvidenceLevel;
+  rawGenres?: string[];
+  rawDescriptors?: string[];
+  observedAt: string;
+}
 export type SourceState = 'unknown' | 'ok' | 'missing' | 'blocked' | 'error' | 'running';
 export interface ReviewSnippet {
   author?: string;
@@ -16,6 +24,11 @@ export interface Observation {
   criticScore?: number | null;
   criticVotes?: number | null;
   descriptors?: string[];
+  rawGenres?: string[];
+  rawDescriptors?: string[];
+  tagEvidenceLevel?: TagEvidenceLevel;
+  genreEvidenceLevel?: TagEvidenceLevel;
+  descriptorEvidenceLevel?: TagEvidenceLevel;
   editorialSummary?: string;
   editorialPick?: boolean;
   reviewSnippets?: ReviewSnippet[];
@@ -46,10 +59,16 @@ export interface CapturedStreamingLinks {
   appleMusic?: string;
   bandcamp?: string;
 }
+export interface ExtractedSonicTag {
+  id: string;
+  evidence: string;
+}
 export interface AlbumAiReview {
   albumId: string;
   evidenceHash: string;
   evidenceLevel: 'full' | 'scores_only';
+  extractedSonicTags?: ExtractedSonicTag[];
+  sonicExtractHash?: string;
   shortReview: string;
   longReview: string;
   audienceSummary?: string;
@@ -79,6 +98,7 @@ export interface Album {
   listeningStatus?: ListeningStatus;
   decision?: Decision; match?: MatchedAlbum | null; admittedMonth?: string; rationale?: string;
   descriptors?: string[];
+  enrichmentTags?: TagProvenanceEntry[];
   capturedLinks?: CapturedStreamingLinks;
   listenLinks?: ListenLinks;
   aiReview?: AlbumAiReview | null;

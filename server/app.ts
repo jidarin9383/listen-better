@@ -6,12 +6,13 @@ import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Album, AlbumAiReview, ConnectionStatus, CoreSourceName, ExtensionCaptureResult, Overview, RunMode, Settings, SourceName, SourceStatus } from '../shared/types.js';
-import type { CorroborationRunResult, PersonalOverview, RecommendationSet } from '../shared/personal.js';
+import type { CorroborationRunResult, PersonalOverview, RecommendationSet, TasteCalibrationResponse } from '../shared/personal.js';
 import { AuthService, AUTH_COOKIE_NAME, AUTH_COOKIE_OPTIONS } from './auth.js';
 import { AutomationCoordinator } from './automation.js';
 import { Store } from './store.js';
 import { SourceService } from './sources/index.js';
 import { NeteaseClient } from './netease.js';
+import { getNeteaseSyncStatus, NeteaseSyncError, syncNeteaseTaste } from './personal/netease-sync.js';
 import { Runner } from './runner.js';
 import { Scheduler } from './scheduler.js';
 import { decide, todayInTimezone } from './policy.js';
@@ -41,7 +42,8 @@ import { generateRecommendationsSmart, readLatestPersona } from './ai/curator.js
 import { importPersonalData, listImportBatches } from './personal/imports.js';
 import { addManualFavorite, recordAlbumFeedback } from './personal/feedback.js';
 import { addAvoidanceOverride, resetTasteLearning } from './personal/learning.js';
-import { buildCorroborationQueue, buildTasteProfile, computeAllAlbumFitScores, computeTasteData, readCorroborationDirectUrls } from './personal/profile.js';
+import { buildCorroborationQueue, buildTasteProfile, computeAllAlbumFitScores, computeTasteData, readCorroborationDirectUrls, readTasteCalibration } from './personal/profile.js';
+import { buildCalibrationAnchors, defaultTasteCalibration, resetTasteCalibration, saveTasteCalibration } from './personal/calibration.js';
 import { enrichArtistGenres, listArtistMetadataSummary, saveManualArtistGenres } from './personal/enrichment.js';
 import { autoCorroborateAlbums } from './personal/corroborate.js';
 import { listRecommendationSets } from './recommendations/ranker.js';
@@ -445,6 +447,7 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   const taste=computeTasteData(store);
   const profile=taste.profile;
   return {
+   calibration:readTasteCalibration(store),
    profile,
    batches:listImportBatches(store),
    recommendations:listRecommendationSets(store).map(presentRecommendationSet),
@@ -452,10 +455,67 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
    corroborationQueue:buildCorroborationQueue(store).map(c=>({...c,album:presentAlbum(c.album,covers,linksMap,reviewsMap)})),
    persona:readLatestPersona(store,profile.revision),
    aiEnabled:getAiSettings(store).enabled,
+   neteaseSync:getNeteaseSyncStatus(store),
    fitScores:computeAllAlbumFitScores(store,taste)
   };
  };
+ const calibrationVoteSchema=z.object({
+  vote:z.enum(['like','dislike','unheard','unsure']),
+  scope:z.enum(['artist','sound','both']).optional(),
+  votedAt:z.string().max(64).optional(),
+  artist:z.string().trim().min(1).max(200),
+  title:z.string().trim().min(1).max(200),
+  genres:z.array(z.string().trim().min(1).max(80)).max(12).optional(),
+  descriptors:z.array(z.string().trim().min(1).max(80)).max(12).optional()
+ });
+ const calibrationSchema=z.object({
+  preferredBuckets:z.array(z.string().trim().min(1).max(60)).max(16).optional(),
+  preferredStyles:z.array(z.string().trim().min(1).max(60)).max(48).optional(),
+  preferredSonicPoles:z.array(z.string().trim().min(1).max(60)).max(24).optional(),
+  hardAvoidances:z.array(z.string().trim().min(1).max(60)).max(16).optional(),
+  albumVotes:z.record(z.string().trim().min(1).max(200),calibrationVoteSchema).optional()
+ });
+ app.get('/api/personal/calibration',async():Promise<TasteCalibrationResponse>=>{
+  const saved=readTasteCalibration(store);
+  const config=saved??defaultTasteCalibration();
+  return {config,anchors:buildCalibrationAnchors(store,saved,store.covers())};
+ });
+ app.put('/api/personal/calibration',async(req,reply)=>{
+  const parsed=calibrationSchema.safeParse(req.body??{});
+  if(!parsed.success)return reply.code(400).send({error:'口味校准参数无效'});
+  return withAlbumLock(reply,()=>{
+   const config=saveTasteCalibration(store,{
+    ...parsed.data,
+    albumVotes:parsed.data.albumVotes
+     ?Object.fromEntries(Object.entries(parsed.data.albumVotes).map(([id,entry])=>[id,{...entry,votedAt:entry.votedAt??new Date().toISOString()}]))
+     :undefined
+   });
+   automation?.scheduleAfterTasteChange(true);
+   return {config,anchors:buildCalibrationAnchors(store,config,store.covers()),overview:getPersonalOverview()};
+  });
+ });
+ app.delete('/api/personal/calibration',async(_req,reply)=>{
+  return withAlbumLock(reply,()=>{
+   const config=resetTasteCalibration(store);
+   automation?.scheduleAfterTasteChange(false);
+   return {config,anchors:buildCalibrationAnchors(store,null,store.covers()),overview:getPersonalOverview()};
+  });
+ });
  app.get('/api/personal/overview',async():Promise<PersonalOverview>=>getPersonalOverview());
+ app.get('/api/personal/netease/sync-status',async()=>getNeteaseSyncStatus(store));
+ app.post('/api/personal/netease/sync',async(_req,reply)=>{
+  return sourceAction(reply,async()=>{
+   try {
+    const sync=await syncNeteaseTaste(store,netease);
+    return {sync,overview:getPersonalOverview()};
+   } catch(error) {
+    if(error instanceof NeteaseSyncError){
+     return reply.code(error.statusCode).send({error:error.message,streamWarnings:error.streamWarnings});
+    }
+    throw error;
+   }
+  });
+ });
  app.post('/api/personal/corroborate',async(_req,reply)=>{
   return sourceAction(reply,async():Promise<CorroborationRunResult>=>{
    const stats=await autoCorroborateAlbums(store);
@@ -529,7 +589,7 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  });
  app.get('/api/recommendations',async()=>listRecommendationSets(store).map(presentRecommendationSet));
  app.post('/api/recommendations/generate',async(req,reply)=>{
-  const parsed=z.object({preferenceSlots:integer(1,20).optional(),explorationSlots:integer(0,10).optional()}).safeParse(req.body??{});
+  const parsed=z.object({preferenceSlots:integer(0,7).optional(),explorationSlots:integer(0,3).optional()}).safeParse(req.body??{});
   if(!parsed.success)return reply.code(400).send({error:'推荐数量参数无效'});
   const generated=await generateRecommendationsSmart(store,parsed.data,aiClient);
   return presentRecommendationSet(generated);

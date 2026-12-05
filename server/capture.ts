@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { sanitizeReviewSnippets } from '../shared/review-evidence.js';
-import type { Album, ChartCapture, CaptureReceipt, Observation, SourceName } from '../shared/types.js';
+import type { Album, ChartCapture, CaptureReceipt, Observation, SourceName, TagEvidenceLevel, TagProvenanceEntry } from '../shared/types.js';
 import type { Store } from './store.js';
 import { decide, todayInTimezone } from './policy.js';
 import {
@@ -76,8 +76,84 @@ export function isCollaborativeSameRelease(
   return titleA.length >= 2;
 }
 
+const tagEvidenceStrength = { album: 3, artist: 2, 'media-prior': 1 } as const;
+
+function evidenceStrength(level?: TagEvidenceLevel): number {
+  return level ? tagEvidenceStrength[level] ?? 0 : 0;
+}
+
+function weakerEvidenceLevel(a?: TagEvidenceLevel, b?: TagEvidenceLevel): TagEvidenceLevel | undefined {
+  if (!a || !b) return undefined;
+  return evidenceStrength(a) <= evidenceStrength(b) ? a : b;
+}
+
+function setOptionalLevel<K extends 'tagEvidenceLevel' | 'genreEvidenceLevel' | 'descriptorEvidenceLevel'>(
+  obs: Observation,
+  key: K,
+  level: TagEvidenceLevel | undefined
+): void {
+  if (level !== undefined) obs[key] = level;
+  else delete obs[key];
+}
+
+function pickTagChannel(
+  oldTags: string[] | undefined,
+  oldLevel: TagEvidenceLevel | undefined,
+  freshTags: string[] | undefined,
+  freshLevel: TagEvidenceLevel | undefined
+): { tags: string[] | undefined; level: TagEvidenceLevel | undefined; hasTags: boolean } {
+  const oldHas = Boolean(oldTags?.length);
+  const freshHas = Boolean(freshTags?.length);
+  const oldEff = oldHas ? oldLevel : undefined;
+  const freshEff = freshHas ? freshLevel : undefined;
+  const oldS = evidenceStrength(oldEff);
+  const freshS = evidenceStrength(freshEff);
+
+  if (oldS > freshS) {
+    return { tags: oldTags?.slice(), level: oldEff, hasTags: oldHas };
+  }
+  if (freshS > oldS) {
+    return { tags: freshTags?.slice(), level: freshEff, hasTags: freshHas };
+  }
+  if (freshHas) {
+    return { tags: freshTags!.slice(), level: freshEff, hasTags: true };
+  }
+  if (oldHas) {
+    return { tags: oldTags!.slice(), level: oldEff, hasTags: true };
+  }
+  return { tags: freshTags ? freshTags.slice() : oldTags?.slice(), level: undefined, hasTags: false };
+}
+
 export function mergeObservation(oldObs: Observation | undefined, freshObs: Observation): Observation {
   const next = structuredClone(freshObs);
+  const freshGLvl = next.rawGenres?.length ? (next.genreEvidenceLevel ?? next.tagEvidenceLevel) : undefined;
+  const freshDLvl = next.rawDescriptors?.length ? (next.descriptorEvidenceLevel ?? next.tagEvidenceLevel) : undefined;
+  const oldGLvl = oldObs?.rawGenres?.length ? (oldObs.genreEvidenceLevel ?? oldObs.tagEvidenceLevel) : undefined;
+  const oldDLvl = oldObs?.rawDescriptors?.length ? (oldObs.descriptorEvidenceLevel ?? oldObs.tagEvidenceLevel) : undefined;
+
+  const mergedG = pickTagChannel(oldObs?.rawGenres, oldGLvl, next.rawGenres, freshGLvl);
+  const mergedD = pickTagChannel(oldObs?.rawDescriptors, oldDLvl, next.rawDescriptors, freshDLvl);
+
+  if (mergedG.tags !== undefined) next.rawGenres = mergedG.tags;
+  else delete next.rawGenres;
+  if (mergedD.tags !== undefined) next.rawDescriptors = mergedD.tags;
+  else delete next.rawDescriptors;
+
+  const hasG = mergedG.hasTags;
+  const hasD = mergedD.hasTags;
+  const gLvl = mergedG.level;
+  const dLvl = mergedD.level;
+
+  if (hasG && hasD && gLvl !== dLvl) {
+    setOptionalLevel(next, 'genreEvidenceLevel', gLvl);
+    setOptionalLevel(next, 'descriptorEvidenceLevel', dLvl);
+    setOptionalLevel(next, 'tagEvidenceLevel', weakerEvidenceLevel(gLvl, dLvl));
+  } else {
+    setOptionalLevel(next, 'tagEvidenceLevel', hasG ? gLvl : hasD ? dLvl : undefined);
+    delete next.genreEvidenceLevel;
+    delete next.descriptorEvidenceLevel;
+  }
+
   if (oldObs?.detailCaptured && !next.detailCaptured) {
     next.detailCaptured = true;
     if (next.criticScore === undefined && oldObs.criticScore !== undefined) next.criticScore = oldObs.criticScore;
@@ -105,15 +181,34 @@ function pickPreferredObservation(a: Observation, b: Observation): Observation {
   return mergeObservation(loser, winner);
 }
 
+function mergeEnrichmentTags(target: Album, incoming: Album): void {
+  if (!incoming.enrichmentTags?.length) return;
+  const entries = new Map<string, TagProvenanceEntry>();
+  for (const entry of [...(target.enrichmentTags ?? []), ...incoming.enrichmentTags]) {
+    const key = JSON.stringify([entry.source, entry.level]);
+    const previous = entries.get(key);
+    const rawGenres = previous?.rawGenres ?? entry.rawGenres;
+    const rawDescriptors = previous?.rawDescriptors ?? entry.rawDescriptors;
+    const newest = previous && Date.parse(previous.observedAt) > Date.parse(entry.observedAt) ? previous : entry;
+    entries.set(key, {
+      ...newest,
+      ...(rawGenres ? { rawGenres: [...new Set([...(previous?.rawGenres ?? []), ...(entry.rawGenres ?? [])])] } : {}),
+      ...(rawDescriptors ? {
+        rawDescriptors: [...new Set([...(previous?.rawDescriptors ?? []), ...(entry.rawDescriptors ?? [])])]
+      } : {})
+    });
+  }
+  target.enrichmentTags = [...entries.values()];
+}
+
 function mergeAlbumRecords(target: Album, incoming: Album): void {
   const targetWasEditorial = isEditorialOnlyAlbum(target);
   const incomingIsEditorial = isEditorialOnlyAlbum(incoming);
 
   const bySource = new Map<SourceName, Observation>();
-  for (const obs of target.sources) bySource.set(obs.source, obs);
-  for (const obs of incoming.sources) {
+  for (const obs of [...target.sources, ...incoming.sources]) {
     const prev = bySource.get(obs.source);
-    bySource.set(obs.source, prev ? pickPreferredObservation(prev, obs) : structuredClone(obs));
+    bySource.set(obs.source, prev ? pickPreferredObservation(prev, obs) : mergeObservation(undefined, obs));
   }
   target.sources = [...bySource.values()];
   if ((!target.releaseDate || (targetWasEditorial && !incomingIsEditorial)) && incoming.releaseDate) {
@@ -125,6 +220,7 @@ function mergeAlbumRecords(target: Album, incoming: Album): void {
   if (incoming.descriptors?.length) {
     target.descriptors = [...new Set([...(target.descriptors ?? []), ...incoming.descriptors])];
   }
+  mergeEnrichmentTags(target, incoming);
   if (incoming.capturedLinks) {
     target.capturedLinks = { ...target.capturedLinks, ...incoming.capturedLinks };
   }
@@ -175,7 +271,26 @@ export function saveCapture(store: Store, input: ChartCapture): CaptureReceipt {
     const settings = store.settings();
     const receipt: CaptureReceipt = { ...structuredClone(input), id: randomUUID(), added: 0, updated: 0 };
 
-    for (const rawFresh of input.albums) {
+    for (const rawFresh of receipt.albums) {
+      const obs = rawFresh.sources.length === 1 ? rawFresh.sources[0] : undefined;
+      if (obs) {
+        const descriptors = obs.descriptors ?? rawFresh.descriptors;
+        const backfilledGenres = obs.rawGenres === undefined && Boolean(rawFresh.genres?.length);
+        const backfilledDescriptors = obs.rawDescriptors === undefined && Boolean(descriptors?.length);
+        if (backfilledGenres) obs.rawGenres = [...rawFresh.genres];
+        if (backfilledDescriptors) obs.rawDescriptors = [...descriptors!];
+        const defaultLevel: TagEvidenceLevel = obs.source === 'rapreviews' ? 'media-prior' : 'album';
+        if (obs.genreEvidenceLevel !== undefined || obs.descriptorEvidenceLevel !== undefined) {
+          if (backfilledGenres && obs.genreEvidenceLevel === undefined && obs.tagEvidenceLevel === undefined) {
+            obs.genreEvidenceLevel = defaultLevel;
+          }
+          if (backfilledDescriptors && obs.descriptorEvidenceLevel === undefined && obs.tagEvidenceLevel === undefined) {
+            obs.descriptorEvidenceLevel = defaultLevel;
+          }
+        } else if (obs.rawGenres?.length || obs.rawDescriptors?.length) {
+          obs.tagEvidenceLevel ??= defaultLevel;
+        }
+      }
       const fresh = cleanCapturedAlbum(rawFresh);
       if (!fresh) {
         receipt.warnings.push(`${rawFresh.artist} — ${rawFresh.title}：识别为专栏或非专辑新闻条目，已过滤`);
@@ -221,9 +336,9 @@ export function saveCapture(store: Store, input: ChartCapture): CaptureReceipt {
       if (old) {
         const oldWasEditorial = isEditorialOnlyAlbum(old);
         const freshIsEditorial = isEditorialOnlyAlbum(fresh);
-        const prevObs = old.sources.find((o) => o.source === input.source);
-        const mergedObs = fresh.sources.map((f) => mergeObservation(prevObs, f));
-        old.sources = old.sources.filter((o) => o.source !== input.source).concat(mergedObs);
+        const freshSources = new Set(fresh.sources.map((o) => o.source));
+        const mergedObs = fresh.sources.map((f) => mergeObservation(old.sources.find((o) => o.source === f.source), f));
+        old.sources = old.sources.filter((o) => !freshSources.has(o.source)).concat(mergedObs);
 
         if ((!old.releaseDate || (oldWasEditorial && !freshIsEditorial)) && fresh.releaseDate) {
           old.releaseDate = fresh.releaseDate;
@@ -232,10 +347,13 @@ export function saveCapture(store: Store, input: ChartCapture): CaptureReceipt {
         old.coverUrl ||= fresh.coverUrl;
         old.genres = normalizeGenres([...old.genres, ...fresh.genres], old.artist, old.title);
         if (fresh.descriptors?.length) old.descriptors = [...new Set([...(old.descriptors ?? []), ...fresh.descriptors])];
+        mergeEnrichmentTags(old, fresh);
         if (fresh.capturedLinks) old.capturedLinks = { ...old.capturedLinks, ...fresh.capturedLinks };
         receipt.updated++;
       } else {
-        albums.push(structuredClone(fresh));
+        const created = structuredClone(fresh);
+        created.sources = created.sources.map((f) => mergeObservation(undefined, f));
+        albums.push(created);
         receipt.added++;
       }
     }
@@ -269,7 +387,9 @@ export function mergeCaptureConflict(store: Store, captureId: string, observatio
       old.rationale = '已人工确认版本并合并跨站评分证据';
       receipt.updated++;
     } else {
-      albums.push(structuredClone(item));
+      const created = structuredClone(item);
+      created.sources = created.sources.map((f) => mergeObservation(undefined, f));
+      albums.push(created);
       receipt.added++;
     }
     receipt.conflicts = (receipt.conflicts ?? []).filter((c) => c.sources[0]?.url !== observationUrl);

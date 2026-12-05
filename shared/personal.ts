@@ -109,7 +109,28 @@ export interface CorroborationItem {
   searchLinks: { source: SourceName; url: string }[];
 }
 
+export interface TasteCalibrationConfig {
+  version: string;
+  updatedAt: string;
+  preferredBuckets: string[];
+  preferredStyles: string[];
+  preferredSonicPoles: string[];
+  hardAvoidances: string[];
+  albumVotes: Record<string, {
+    vote: 'like' | 'dislike' | 'unheard' | 'unsure';
+    scope?: 'artist' | 'sound' | 'both';
+    votedAt: string;
+    artist: string;
+    title: string;
+    genres?: string[];
+    descriptors?: string[];
+  }>;
+}
+
 export interface TasteProfile {
+  vocabVersion?: string;
+  scoringVersion?: string;
+  calibrationSummary?: { configured: boolean; hardAvoidanceCount: number; albumVoteCount: number; updatedAt: string | null };
   revision: string;
   generatedAt: string;
   coldStart: boolean;
@@ -145,6 +166,9 @@ export interface RecommendationBreakdown {
 }
 
 export interface AlbumFitSummary {
+  scoringVersion?: string;
+  evidenceConfidence?: 'high' | 'medium' | 'low';
+  sparseEvidence?: boolean;
   sourceTrustMultiplier: number;
   score: number;
   tier: 'high' | 'medium' | 'low';
@@ -197,7 +221,55 @@ export interface RecommendationSet {
   persona?: TastePersona | null;
 }
 
+export interface NeteaseAlbumAttribution {
+  albumKey: string;
+  artist: string;
+  title: string;
+  candidateId: string | null;
+  evidence: 'exposure' | 'positive_favorite' | 'positive_multi_track' | 'positive_cross_day_replay';
+  updatedAt: string;
+}
+
+export interface NeteaseSyncResult {
+  baselineEstablishedAt: string;
+  lastSyncAt: string;
+  newEventsAdded: number;
+  newSignalsAdded: number;
+  newConversions: number;
+  uniqueMatched: number;
+  ambiguous: number;
+  unmatched: number;
+  streamWarnings: string[];
+}
+
+export interface NeteaseSyncStatus {
+  baselineEstablishedAt: string | null;
+  lastSyncAt: string | null;
+  attributions: NeteaseAlbumAttribution[];
+  lastSummary: NeteaseSyncResult | null;
+}
+
+export interface CalibrationAnchorAlbum {
+  id: string;
+  artist: string;
+  title: string;
+  releaseDate?: string;
+  coverUrl?: string;
+  genres: string[];
+  descriptors: string[];
+  bucketId?: string;
+  sourceHint?: string;
+  inLibrary: boolean;
+}
+
+export interface TasteCalibrationResponse {
+  config: TasteCalibrationConfig;
+  anchors: CalibrationAnchorAlbum[];
+}
+
 export interface PersonalOverview {
+  calibration?: TasteCalibrationConfig | null;
+  neteaseSync?: NeteaseSyncStatus | null;
   profile: TasteProfile;
   batches: ImportBatchSummary[];
   recommendations: RecommendationSet[];

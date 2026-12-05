@@ -2,11 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { formatSourceScore } from '../../shared/format.js';
 import type { RecommendationItem, RecommendationSet } from '../../shared/personal.js';
 import type { Album, SourceName } from '../../shared/types.js';
+import { evaluateHardAvoidance, normalizeTasteTerm, resolveGenreTokens, resolveSonicPoleIds, type HardAvoidanceResult } from '../../shared/taste-vocab.js';
+import { listAvoidanceOverrides } from '../personal/learning.js';
 import type { Store } from '../store.js';
 import { countIndependentClusters, decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
 import { getSourceKind } from '../sources/registry.js';
 import { normalizeIdentity } from '../sources/parsers.js';
-import { computeAlbumFitScore, computeTasteData, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
+import { computeAlbumFitScore, computeTasteData, readTasteCalibration, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
 
 const sourceLabels: Record<string, string> = {
   aoty: 'AOTY',
@@ -103,19 +105,62 @@ export function readUnclickedImpressionCounts(store: Store, nowMs: number): Map<
   return map;
 }
 
+export function filterHardAvoidedCandidates(
+  store: Store,
+  albums: Album[],
+  taste: ComputedTasteData
+): { allowed: Album[]; excluded: { album: Album; result: HardAvoidanceResult }[] } {
+  const overrides = listAvoidanceOverrides(store);
+  const genreKeys = new Set<string>();
+  const sonicKeys = new Set<string>();
+  for (const override of overrides) {
+    if (override.startsWith('genre:')) {
+      const key = override.slice('genre:'.length);
+      const { styleIds, bucketIds } = resolveGenreTokens(key);
+      for (const id of [key, ...styleIds, ...bucketIds]) genreKeys.add(normalizeTasteTerm(id));
+    }
+    if (override.startsWith('descriptor:')) {
+      const key = override.slice('descriptor:'.length);
+      for (const id of [key, ...resolveSonicPoleIds(key)]) sonicKeys.add(normalizeTasteTerm(id));
+    }
+  }
+  const hardAvoidances = (readTasteCalibration(store)?.hardAvoidances ?? []).filter(
+    (id) => !genreKeys.has(normalizeTasteTerm(id)) && !sonicKeys.has(normalizeTasteTerm(id))
+  );
+  const avoidedGenres = (taste.profile.avoidedGenres ?? [])
+    .filter(({ key, name }) => ![key, name].some((value) => genreKeys.has(normalizeTasteTerm(value))))
+    .map(({ key }) => key);
+  const allowed: Album[] = [];
+  const excluded: { album: Album; result: HardAvoidanceResult }[] = [];
+
+  for (const album of albums) {
+    const result = evaluateHardAvoidance(album, hardAvoidances, avoidedGenres);
+    result.matches = result.matches.flatMap((match) => {
+      const evidence = match.evidence.filter((fact) => {
+        if (fact.tier !== 'strong') return false;
+        const { styleIds, bucketIds } = resolveGenreTokens(fact.raw);
+        return ![fact.raw, ...styleIds, ...bucketIds].some((key) => genreKeys.has(normalizeTasteTerm(key))) &&
+          ![fact.raw, ...resolveSonicPoleIds(fact.raw)].some((key) => sonicKeys.has(normalizeTasteTerm(key)));
+      });
+      return evidence.length ? [{ ...match, evidence }] : [];
+    });
+    result.excluded = result.matches.length > 0;
+    if (result.excluded) excluded.push({ album, result });
+    else allowed.push(album);
+  }
+  return { allowed, excluded };
+}
+
 export function scoreEligibleCandidates(
   store: Store,
   taste: ComputedTasteData,
   now = new Date()
 ): ScoredCandidate[] {
   const nowMs = now.getTime();
-  const { artistScoreMap, genreScoreMap, descriptorScoreMap, candidateStates, learning } = taste;
-  void artistScoreMap;
-  void genreScoreMap;
-  void descriptorScoreMap;
+  const { candidateStates, learning } = taste;
   const settings = store.settings();
   const today = todayInTimezone(settings.schedule.timezone, now);
-  const albums = store.albums();
+  const { allowed: albums } = filterHardAvoidedCandidates(store, store.albums(), taste);
   const impressionCounts = readUnclickedImpressionCounts(store, nowMs);
   const weights = learning.weights;
 
@@ -215,20 +260,15 @@ export function recordRecommendationImpressions(store: Store, set: Recommendatio
 }
 
 export function resolveSlotDistribution(
-  learning: ComputedTasteData['learning'],
+  _learning: ComputedTasteData['learning'],
   options: { preferenceSlots?: number; explorationSlots?: number }
 ): { prefLimit: number; exploreLimit: number } {
-  if (options.preferenceSlots !== undefined || options.explorationSlots !== undefined) {
-    return {
-      prefLimit: Math.max(1, Math.min(20, options.preferenceSlots ?? 7)),
-      exploreLimit: Math.max(0, Math.min(10, options.explorationSlots ?? 3))
-    };
-  }
-  if (learning.activeAdaptiveWeights) {
-    const exploreLimit = Math.max(1, Math.min(4, Math.round(10 * learning.weights.explorationRatio)));
-    return { prefLimit: 10 - exploreLimit, exploreLimit };
-  }
-  return { prefLimit: 7, exploreLimit: 3 };
+  const clampSlots = (value: number | undefined, max: number) =>
+    Number.isNaN(value) ? max : Math.max(0, Math.min(max, Math.trunc(value ?? max)));
+  return {
+    prefLimit: clampSlots(options.preferenceSlots, 7),
+    exploreLimit: clampSlots(options.explorationSlots, 3)
+  };
 }
 
 export function listRecommendationSets(store: Store, limit = 12): RecommendationSet[] {
@@ -243,7 +283,20 @@ export function generateRecommendations(
   options: { preferenceSlots?: number; explorationSlots?: number; now?: Date } = {}
 ): RecommendationSet {
   const now = options.now ?? new Date();
-  const taste = computeTasteData(store, now);
+  const set = rankRecommendations(store, computeTasteData(store, now), now, options);
+  store.database
+    .prepare('INSERT INTO recommendation_sets(id, created_at, profile_revision, payload_json) VALUES (?, ?, ?, ?)')
+    .run(set.id, set.createdAt, set.profileRevision, JSON.stringify(set));
+  recordRecommendationImpressions(store, set);
+  return set;
+}
+
+export function rankRecommendations(
+  store: Store,
+  taste: ComputedTasteData,
+  now: Date,
+  options: { preferenceSlots?: number; explorationSlots?: number } = {}
+): RecommendationSet {
   const { profile, learning } = taste;
   const { prefLimit, exploreLimit } = resolveSlotDistribution(learning, options);
   const eligible = scoreEligibleCandidates(store, taste, now);
@@ -406,7 +459,7 @@ export function generateRecommendations(
   exploreItems.sort(byFitDesc);
   const chosen = [...prefItems, ...exploreItems].map((item, idx) => ({ ...item, rank: idx + 1 }));
 
-  const set: RecommendationSet = {
+  return {
     id: randomUUID(),
     createdAt: now.toISOString(),
     profileRevision: profile.revision,
@@ -418,11 +471,4 @@ export function generateRecommendations(
     notes,
     items: chosen
   };
-
-  store.database
-    .prepare('INSERT INTO recommendation_sets(id, created_at, profile_revision, payload_json) VALUES (?, ?, ?, ?)')
-    .run(set.id, set.createdAt, set.profileRevision, JSON.stringify(set));
-  recordRecommendationImpressions(store, set);
-
-  return set;
 }

@@ -7,6 +7,7 @@ import { countIndependentClusters } from '../policy.js';
 import { normalizeIdentity } from '../sources/parsers.js';
 import { computeTasteData, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
 import {
+  filterHardAvoidedCandidates,
   formatQualifyingSources,
   generateRecommendations,
   recordRecommendationImpressions,
@@ -38,24 +39,13 @@ const curatorResponseSchema = z.object({
 });
 
 export function readLatestPersona(store: Store, profileRevision?: string): TastePersona | null {
-  if (profileRevision) {
-    const exact = store.database
-      .prepare('SELECT payload_json FROM ai_taste_personas WHERE profile_revision = ?')
-      .get(profileRevision) as { payload_json: string } | undefined;
-    if (exact) {
-      try {
-        return JSON.parse(exact.payload_json) as TastePersona;
-      } catch {
-        return null;
-      }
-    }
-  }
-  const latest = store.database
-    .prepare('SELECT payload_json FROM ai_taste_personas ORDER BY generated_at DESC LIMIT 1')
-    .get() as { payload_json: string } | undefined;
-  if (!latest) return null;
+  const row = (profileRevision === undefined
+    ? store.database.prepare('SELECT payload_json FROM ai_taste_personas ORDER BY generated_at DESC LIMIT 1').get()
+    : store.database.prepare('SELECT payload_json FROM ai_taste_personas WHERE profile_revision = ?').get(profileRevision)
+  ) as { payload_json: string } | undefined;
+  if (!row) return null;
   try {
-    return JSON.parse(latest.payload_json) as TastePersona;
+    return JSON.parse(row.payload_json) as TastePersona;
   } catch {
     return null;
   }
@@ -75,16 +65,8 @@ export async function getOrCreateTastePersona(
   taste: ComputedTasteData,
   client: LlmClient
 ): Promise<TastePersona> {
-  const existing = store.database
-    .prepare('SELECT payload_json FROM ai_taste_personas WHERE profile_revision = ?')
-    .get(taste.profile.revision) as { payload_json: string } | undefined;
-  if (existing) {
-    try {
-      return JSON.parse(existing.payload_json) as TastePersona;
-    } catch {
-      // Regenerate if cached JSON is malformed.
-    }
-  }
+  const existing = readLatestPersona(store, taste.profile.revision);
+  if (existing) return existing;
 
   const settings = getAiSettings(store);
   const albums = store.albums();
@@ -287,7 +269,14 @@ export async function generateRecommendationsSmart(
       schema: curatorResponseSchema
     });
 
-    const byId = new Map(eligible.map((c) => [c.album.id, c]));
+    const byId = new Map(candidateWindow.map((c) => [c.album.id, c]));
+    // Feedback and avoidance settings may have changed while awaiting the model.
+    const latestTaste = computeTasteData(store, now);
+    const latestAlbums = new Map(store.albums().map((album) => [album.id, album]));
+    const { excluded } = filterHardAvoidedCandidates(
+      store, candidateWindow.map(({ album }) => latestAlbums.get(album.id) ?? album), latestTaste
+    );
+    const excludedIds = new Set(excluded.map(({ album }) => album.id));
     const primaryArtistKey = (album: Album) => splitArtistNorms(album.artist)[0] ?? normalizeIdentity(album.artist);
     const usedIds = new Set<string>();
     const usedArtists = new Set<string>();
@@ -297,7 +286,7 @@ export async function generateRecommendationsSmart(
     for (const dec of aiDecision.items) {
       if (dec.slotType === 'hold') continue;
       const cand = byId.get(dec.albumId);
-      if (!cand) continue;
+      if (!cand || excludedIds.has(dec.albumId)) continue;
       // Hard post-LLM guardrail: never force heavily penalized albums into preference slots.
       if (dec.slotType === 'preference' && cand.negativePenalty >= 25) continue;
       if (cand.negativePenalty >= 35) continue;

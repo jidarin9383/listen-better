@@ -99,3 +99,26 @@ it('filters search, foreign, insecure, recent and duplicate detail URLs and caps
     ...overflow.slice(0, 4).map(({ album }) => [album.id, rym(album.id)])
   ]);
 });
+
+it('reorders legal detail pages by fit while reserving two slots for low-evidence discovery', () => {
+  const familiar = Array.from({ length: 9 }, (_, index) => {
+    const entry = item(`familiar-${index}`);
+    return {
+      ...entry, album: { ...entry.album, genres: ['Dream Pop'] },
+      matchedGenres: ['Dream Pop'], personalScore: 20 + index
+    };
+  });
+  const discoveries = [item('discovery-a'), item('discovery-b')];
+  const alreadyScored = {
+    ...item('already-scored', [observation(rym('already-scored'), 1)]),
+    personalScore: 100, missingSources: ['rym']
+  };
+  const entries = [alreadyScored, ...familiar, ...discoveries];
+  const weekly = build({
+    corroborationItems: entries,
+    directUrlMap: new Map(entries.map(({ album }) => [album.id, { rymUrl: rym(album.id) }]))
+  });
+  expect(weekly.detailTargets.map(({ albumId }) => albumId)).toEqual([
+    ...familiar.slice(-5).reverse().map(({ album }) => album.id), 'discovery-a', 'discovery-b'
+  ]);
+});

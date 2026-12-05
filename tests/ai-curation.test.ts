@@ -5,12 +5,17 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { DefaultLlmClient, extractJsonText, GEMINI_DEFAULT_BASE_URL, saveAiSettings, DEFAULT_AI_SETTINGS, type GeminiClientFactory, type LlmClient, type LlmJsonRequest } from '../server/ai/client.js';
 import { curateMonthlyPlaylistAlbums, generateAiPlaylistDescription } from '../server/ai/playlist.js';
-import { readAiReviewsMap, ReviewQueue } from '../server/ai/reviews.js';
+import { computeSonicExtractionHash, generateAlbumAiReview, readAiReviewsMap, ReviewQueue } from '../server/ai/reviews.js';
 import { createApp } from '../server/app.js';
 import { NeteaseClient, type CommandRunner } from '../server/netease.js';
 import { Runner } from '../server/runner.js';
 import { importPersonalData } from '../server/personal/imports.js';
 import { albumId, decide, defaultSettings } from '../server/policy.js';
+import { generateRecommendationsSmart, getOrCreateTastePersona } from '../server/ai/curator.js';
+import { computeTasteData, TASTE_CALIBRATION_KEY } from '../server/personal/profile.js';
+import { generateRecommendations, scoreEligibleCandidates } from '../server/recommendations/ranker.js';
+import { resolveAlbumVocabEvidence } from '../shared/taste-vocab.js';
+import type { TasteCalibrationConfig } from '../shared/personal.js';
 import { Store } from '../server/store.js';
 import { hasAlbumReviewEvidence, normalizeLongReview, parseLongReviewBlocks } from '../shared/review-evidence.js';
 import type { AiConnectionCheck, AiSettings, Album } from '../shared/types.js';
@@ -1306,4 +1311,155 @@ describe('Ollama / AI configuration, audience+critic reviews, taste curator, and
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+const calibrationFixture = (now: Date): TasteCalibrationConfig => ({
+  version: 'v1', updatedAt: now.toISOString(), preferredBuckets: [], preferredStyles: ['dream_pop'],
+  preferredSonicPoles: [], hardAvoidances: [], albumVotes: {}
+});
+
+const personaFixture = {
+  summary: 'A fixture persona drawn to dreamy arrangements.',
+  sonicSignatures: ['Atmospheric'], preferredGenres: ['Dream Pop'],
+  avoidances: [], explorationAngles: ['Acoustic arrangements']
+};
+
+it('applies 7+3 and strong-only hard avoidance in both engines and rejects a real out-of-window ID', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-curator-contract-'));
+  const store = new Store(dir);
+  try {
+    const calibration = { ...calibrationFixture(new Date()), hardAvoidances: ['extreme_metal'] };
+    store.setValue(TASTE_CALIBRATION_KEY, JSON.stringify(calibration));
+    saveAiSettings(store, { ...DEFAULT_AI_SETTINGS, enabled: true });
+    const ordinary = Array.from({ length: 30 }, (_, index) => makeAlbum(`Artist ${index}`, 'Album', ['Dream Pop']));
+    const strong = makeAlbum('Strong metal', 'Album', ['Black Metal']);
+    strong.sources[0]!.rawGenres = ['Black Metal'];
+    strong.sources[0]!.genreEvidenceLevel = 'album';
+    const medium = makeAlbum('Medium metal', 'Album', ['Black Metal']);
+    const weak = makeAlbum('Weak metal', 'Album', []);
+    weak.sources[0]!.rawGenres = ['Black Metal'];
+    weak.sources[0]!.genreEvidenceLevel = 'media-prior';
+    store.saveAlbums([...ordinary, strong, medium, weak]);
+    const now = new Date();
+    const limits = { now, preferenceSlots: 20, explorationSlots: 10 };
+    const eligibleIds = scoreEligibleCandidates(store, computeTasteData(store, now), now).map(({ album }) => album.id);
+    expect(eligibleIds).toContain(medium.id);
+    expect(eligibleIds).toContain(weak.id);
+    expect(eligibleIds).not.toContain(strong.id);
+    const heuristic = generateRecommendations(store, limits);
+    expect(heuristic.eligibleCount).toBe(eligibleIds.length);
+
+    let windowIds: string[] = [];
+    let outsideId: string | undefined;
+    const ai: LlmClient = {
+      checkConnection: async () => { throw new Error('Unexpected connection check'); },
+      completeJson: async ({ schema, user }) => {
+        const packet = JSON.parse(user) as { candidates?: { albumId: string }[] };
+        if (!packet.candidates) return schema.parse(personaFixture);
+        windowIds = packet.candidates.map(({ albumId }) => albumId);
+        outsideId = eligibleIds.find(id => !windowIds.includes(id));
+        const pick = (albumId: string, slotType: 'preference' | 'exploration') => ({
+          albumId, slotType, matchIndex: 90, confidence: 'high', reasons: ['Fixture recommendation']
+        });
+        return schema.parse({ items: [
+          pick(strong.id, 'preference'), pick(outsideId!, 'preference'),
+          ...windowIds.slice(0, 9).map(id => pick(id, 'preference')),
+          ...windowIds.slice(9, 14).map(id => pick(id, 'exploration'))
+        ] });
+      }
+    };
+    const curated = await generateRecommendationsSmart(store, limits, ai);
+    expect(curated.engine).toBe('ai');
+    expect(outsideId).toBeDefined();
+    expect(windowIds).not.toContain(strong.id);
+    expect(curated.items.every(({ album }) => windowIds.includes(album.id))).toBe(true);
+    for (const set of [heuristic, curated]) {
+      expect(set.items.filter(({ slotType }) => slotType === 'preference')).toHaveLength(7);
+      expect(set.items.filter(({ slotType }) => slotType === 'exploration')).toHaveLength(3);
+      expect(set.items.map(({ album }) => album.id)).not.toContain(strong.id);
+    }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('invalidates the persona cache when only the chosen avoidance boundary changes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-persona-boundary-'));
+  const store = new Store(dir);
+  try {
+    const now = new Date();
+    const config = calibrationFixture(now);
+    const personaCalls = vi.fn();
+    const completeJson: LlmClient['completeJson'] = async ({ schema }) => {
+      personaCalls();
+      return schema.parse(personaFixture);
+    };
+    const client: LlmClient = {
+      completeJson, checkConnection: async () => { throw new Error('Unexpected connection check'); }
+    };
+    store.setValue(TASTE_CALIBRATION_KEY, JSON.stringify(config));
+    const initial = computeTasteData(store, now);
+    await getOrCreateTastePersona(store, initial, client);
+    await getOrCreateTastePersona(store, initial, client);
+    expect(personaCalls).toHaveBeenCalledTimes(1);
+    store.setValue(TASTE_CALIBRATION_KEY, JSON.stringify({ ...config, hardAvoidances: ['harsh_noise'] }));
+    const updated = computeTasteData(store, now);
+    expect(updated.profile.revision).not.toBe(initial.profile.revision);
+    await getOrCreateTastePersona(store, updated, client);
+    expect(personaCalls).toHaveBeenCalledTimes(2);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('extracts grounded weak sonic tags in one review call and hashes text independently from scores and votes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-sonic-extract-'));
+  const store = new Store(dir);
+  try {
+    saveAiSettings(store, { ...DEFAULT_AI_SETTINGS, enabled: true });
+    const album = makeAlbum('Fixture Artist', 'Fixture Album', [], { p4kScore: 8, detailCaptured: true });
+    album.sources[2]!.editorialSummary = 'The album uses abrasive textures and dense arrangements.';
+    store.saveAlbums([album]);
+    const calibration = { ...calibrationFixture(new Date()), hardAvoidances: ['harsh_noise'] };
+    store.setValue(TASTE_CALIBRATION_KEY, JSON.stringify(calibration));
+    expect(computeTasteData(store).weakSonicIdsByAlbum?.has(album.id)).toBe(false);
+    const reviewCalls = vi.fn();
+    const completeJson: LlmClient['completeJson'] = async ({ schema }) => {
+      reviewCalls();
+      return schema.parse({
+        shortReview: 'Abrasive textures with dense arrangements.',
+        longReview: '【声音质地】The review highlights abrasive textures and dense arrangements throughout the album.',
+        sonicTags: [
+          { id: 'raw_abrasive', evidence: 'abrasive textures' },
+          { id: 'invalid-id', evidence: 'abrasive textures' },
+          { id: 'atmospheric', evidence: '' },
+          { id: 'dark_brooding', evidence: 'a phrase absent from the source' }
+        ]
+      });
+    };
+    const review = await generateAlbumAiReview(store, album, {
+      completeJson, checkConnection: async () => { throw new Error('Unexpected connection check'); }
+    });
+    expect(reviewCalls).toHaveBeenCalledTimes(1);
+    expect(review.extractedSonicTags).toEqual([{ id: 'raw_abrasive', evidence: 'abrasive textures' }]);
+    const updated = structuredClone(album);
+    updated.sources[0]!.score = 4;
+    updated.sources[0]!.votes = 3000;
+    expect(computeSonicExtractionHash(updated)).toBe(review.sonicExtractHash);
+    store.saveAlbums([updated]);
+    const taste = computeTasteData(store);
+    const ids = taste.weakSonicIdsByAlbum?.get(album.id);
+    expect(ids).toEqual(['raw_abrasive']);
+    expect(resolveAlbumVocabEvidence(updated, ids).sonicPoles.get('raw_abrasive')?.tier).toBe('weak');
+    expect(scoreEligibleCandidates(store, taste).map(candidate => candidate.album.id)).toContain(album.id);
+    updated.sources[2]!.editorialSummary = 'The arrangements are stripped back.';
+    expect(computeSonicExtractionHash(updated)).not.toBe(review.sonicExtractHash);
+    store.saveAlbums([updated]);
+    expect(computeTasteData(store).weakSonicIdsByAlbum?.has(album.id)).toBe(false);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

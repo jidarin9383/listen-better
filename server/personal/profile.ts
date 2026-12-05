@@ -7,10 +7,17 @@ import type {
   FeedbackReaction,
   FeedbackReasonTag,
   MetadataCoverage,
+  TasteCalibrationConfig,
   TasteLearningSummary,
   TasteModelWeights,
   TasteProfile
 } from '../../shared/personal.js';
+import {
+  GENRE_BUCKETS, GENRE_STYLES, HARD_AVOIDANCE_RULES, SONIC_POLES,
+  TASTE_SCORING_VERSION, TASTE_VOCAB_VERSION,
+  normalizeTasteTerm, resolveAlbumVocabEvidence, resolveGenreTokens, resolveSonicPoleIds,
+  type AlbumVocabEvidence, type EvidenceTier, type VocabEvidence
+} from '../../shared/taste-vocab.js';
 import type { Album, SourceName } from '../../shared/types.js';
 import type { Store } from '../store.js';
 import { countIndependentClusters, decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
@@ -18,7 +25,80 @@ import { isCanonicalSourceDetailUrl } from '../links.js';
 import { normalizeIdentity } from '../sources/parsers.js';
 import { CORE_SOURCE_IDS, getSourceCluster, getSourceDefinition, getSourceKind } from '../sources/registry.js';
 import { canonicalizeGenre } from './enrichment.js';
+import { computeSonicExtractionHash } from '../ai/reviews.js';
 import { computeTasteModel, DEFAULT_TASTE_WEIGHTS, listAvoidanceOverrides } from './learning.js';
+
+export const TASTE_CALIBRATION_KEY = 'taste-calibration-v2';
+
+const stylesById = new Map(GENRE_STYLES.map((style) => [style.id, style]));
+const genresById = new Map([...GENRE_BUCKETS, ...GENRE_STYLES].map((genre) => [genre.id, genre]));
+const polesById = new Map(SONIC_POLES.map((pole) => [pole.id, pole]));
+const evidenceWeights: Record<EvidenceTier, number> = { strong: 1, medium: 0.72, weak: 0.38 };
+const negativeEvidenceWeights: Record<EvidenceTier, number> = { strong: 1, medium: 1, weak: evidenceWeights.weak };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value)
+    ? [...new Set(value.filter((item): item is string => typeof item === 'string').map((item) => item.trim()).filter(Boolean))]
+    : [];
+}
+
+export function readTasteCalibration(store: Store): TasteCalibrationConfig | null {
+  const raw = store.getValue(TASTE_CALIBRATION_KEY);
+  if (!raw) return null;
+  try {
+    const config: unknown = JSON.parse(raw);
+    if (!isRecord(config) || typeof config.version !== 'string' || typeof config.updatedAt !== 'string') return null;
+    const albumVotes: TasteCalibrationConfig['albumVotes'] = Object.create(null);
+    if (isRecord(config.albumVotes)) {
+      for (const [id, entry] of Object.entries(config.albumVotes)) {
+        if (!id.trim() || !isRecord(entry)) continue;
+        const { vote, scope, votedAt, artist, title } = entry;
+        if (vote !== 'like' && vote !== 'dislike' && vote !== 'unheard' && vote !== 'unsure') continue;
+        if (typeof votedAt !== 'string' || typeof artist !== 'string' || typeof title !== 'string') continue;
+        if (!artist.trim() || !title.trim()) continue;
+        albumVotes[id] = { vote, votedAt, artist, title };
+        if (scope === 'artist' || scope === 'sound' || scope === 'both') albumVotes[id].scope = scope;
+        if (Array.isArray(entry.genres)) albumVotes[id].genres = strings(entry.genres);
+        if (Array.isArray(entry.descriptors)) albumVotes[id].descriptors = strings(entry.descriptors);
+      }
+    }
+    return {
+      version: config.version,
+      updatedAt: config.updatedAt,
+      preferredBuckets: strings(config.preferredBuckets).filter((id) => genresById.has(id) && !stylesById.has(id)),
+      preferredStyles: strings(config.preferredStyles).filter((id) => stylesById.has(id)),
+      preferredSonicPoles: strings(config.preferredSonicPoles).filter((id) => polesById.has(id)),
+      hardAvoidances: strings(config.hardAvoidances).filter((id) => HARD_AVOIDANCE_RULES.some((rule) => rule.id === id)),
+      albumVotes
+    };
+  } catch {
+    return null;
+  }
+}
+
+function genreIds(raw: string): string[] {
+  const { styleIds, bucketIds } = resolveGenreTokens(raw);
+  return [...styleIds, ...bucketIds];
+}
+
+function normalizeAffinities(map: Map<string, AffinityEntry> | undefined, resolve: (raw: string) => string[]): Map<string, AffinityEntry> {
+  const normalized = new Map<string, AffinityEntry>();
+  for (const [key, entry] of map ?? []) {
+    const ids = resolve(key);
+    for (const id of ids.length ? ids : resolve(entry.name)) {
+      const existing = normalized.get(id);
+      if (!existing || Math.abs(entry.score) > Math.abs(existing.score)
+        || (Math.abs(entry.score) === Math.abs(existing.score) && entry.score < existing.score)) {
+        normalized.set(id, entry);
+      }
+    }
+  }
+  return normalized;
+}
 
 export function splitArtistNorms(artist: string): string[] {
   const rawParts = artist
@@ -59,6 +139,7 @@ export interface ComputedTasteData {
   genreScoreMap: Map<string, AffinityEntry>;
   descriptorScoreMap: Map<string, AffinityEntry>;
   candidateStates: Map<string, CandidateTasteState>;
+  weakSonicIdsByAlbum?: Map<string, string[]>;
   learning: TasteLearningSummary;
 }
 
@@ -72,6 +153,8 @@ export interface AlbumTasteMatch {
   matchedGenres: string[];
   matchedDescriptors: string[];
   penalizedFeatures: string[];
+  evidenceConfidence: NonNullable<AlbumFitSummary['evidenceConfidence']>;
+  sparseEvidence: boolean;
 }
 
 function parseJsonStringArray(raw: string | null | undefined): string[] {
@@ -134,7 +217,8 @@ export function scoreAlbumTaste(
   artistScoreMap: Map<string, AffinityEntry>,
   genreScoreMap: Map<string, AffinityEntry>,
   descriptorScoreMap?: Map<string, AffinityEntry>,
-  weights: TasteModelWeights = DEFAULT_TASTE_WEIGHTS
+  weights: TasteModelWeights = DEFAULT_TASTE_WEIGHTS,
+  extraWeakSonicIds: string[] = []
 ): AlbumTasteMatch {
   const candTokens = splitArtistNorms(album.artist);
   let bestArtistScore = 0;
@@ -157,51 +241,87 @@ export function scoreAlbumTaste(
   }
   const artistAffinity = smoothCap(bestArtistScore * weights.wArtist, 42, 3.2);
 
+  const evidence = resolveAlbumVocabEvidence(album, extraWeakSonicIds);
+  const genrePreferences = normalizeAffinities(genreScoreMap, genreIds);
+  const sonicPreferences = normalizeAffinities(descriptorScoreMap, resolveSonicPoleIds);
+  // A bucket preference takes precedence over a sibling style used as a fallback.
+  const bucketPreferences = new Map([...genrePreferences].filter(([id]) => !stylesById.has(id)));
+  const siblingPreferences = new Map<string, AffinityEntry>();
+  for (const [id, entry] of genrePreferences) {
+    const bucket = stylesById.get(id)?.bucketId;
+    if (!bucket) continue;
+    if (Math.abs(entry.score) > Math.abs(siblingPreferences.get(bucket)?.score ?? 0)) {
+      siblingPreferences.set(bucket, entry);
+    }
+  }
+
+  const strongestRaw = (entry: VocabEvidence) => entry.sources.find((fact) => fact.tier === entry.tier)!.raw;
+  const genreMatches: { score: number; label: string; tier: EvidenceTier }[] = [];
+  const fallbackMatches = new Map<string, (typeof genreMatches)[number]>();
+  const directBuckets = new Set<string>();
+  const childBuckets = new Set([...evidence.styles.keys()].map((id) => stylesById.get(id)!.bucketId));
+  const collectGenreMatch = (id: string, bucket: string, entry: VocabEvidence) => {
+    const direct = genrePreferences.get(id);
+    const bucketPref = bucketPreferences.get(bucket);
+    const affinity = direct ?? bucketPref ?? siblingPreferences.get(bucket);
+    if (!affinity || affinity.score === 0) return;
+    const boundedScore = clamp(affinity.score, -3.5, 3);
+    const effectiveTier: EvidenceTier =
+      direct || bucketPref ? entry.tier : entry.tier === 'strong' ? 'medium' : entry.tier;
+    const tierWeight = (boundedScore < 0 ? negativeEvidenceWeights : evidenceWeights)[effectiveTier];
+    const match = { score: boundedScore * tierWeight * (direct ? 1 : 0.45), label: strongestRaw(entry), tier: effectiveTier };
+    if (direct) {
+      directBuckets.add(bucket);
+      genreMatches.push(match);
+    } else if (Math.abs(match.score) > Math.abs(fallbackMatches.get(bucket)?.score ?? 0)) {
+      fallbackMatches.set(bucket, match);
+    }
+  };
+  for (const [id, entry] of evidence.styles) collectGenreMatch(id, stylesById.get(id)!.bucketId, entry);
+  for (const [id, entry] of evidence.buckets) {
+    if (!childBuckets.has(id)) collectGenreMatch(id, id, entry);
+  }
+  for (const [bucket, match] of fallbackMatches) {
+    if (!directBuckets.has(bucket)) genreMatches.push(match);
+  }
+
   let matchedGenreWeight = 0;
-  let negGenreWeight = 0;
-  const matchedGenres: string[] = [];
-  const seenGenreNorms = new Set<string>();
-  for (const rawGenre of album.genres ?? []) {
-    const clean = canonicalizeGenre(rawGenre) ?? rawGenre;
-    const gn = normalizeIdentity(clean);
-    if (!gn || seenGenreNorms.has(gn)) continue;
-    seenGenreNorms.add(gn);
-    const ge = genreScoreMap.get(gn);
-    if (ge && ge.score > 0) {
-      matchedGenreWeight += Math.min(ge.score, 3);
-      matchedGenres.push(rawGenre);
-    } else if (ge && ge.score < -0.25) {
-      negGenreWeight += Math.min(Math.abs(ge.score), 3.5);
-      const label = `流派:${clean}`;
-      if (!penalizedFeatures.includes(label)) penalizedFeatures.push(label);
+  const negByTier: Record<EvidenceTier, number> = { strong: 0, medium: 0, weak: 0 };
+  const matchedGenres = new Set<string>();
+  for (const { score, label, tier } of genreMatches) {
+    if (score > 0) {
+      matchedGenreWeight += score;
+      matchedGenres.add(label);
+    } else if (score < -0.25) {
+      negByTier[tier] += Math.abs(score) * 8.5;
+      penalizedFeatures.push(`流派:${label}`);
     }
   }
   const genreOverlap = smoothCap(matchedGenreWeight * weights.wGenre, 32, 4.2);
 
   let matchedDescWeight = 0;
-  let negDescWeight = 0;
   const matchedDescriptors: string[] = [];
-  if (descriptorScoreMap && descriptorScoreMap.size > 0) {
-    const seenDescNorms = new Set<string>();
-    for (const rawDesc of collectAlbumDescriptors(album)) {
-      const dn = normalizeIdentity(rawDesc);
-      if (!dn || seenDescNorms.has(dn)) continue;
-      seenDescNorms.add(dn);
-      const de = descriptorScoreMap.get(dn);
-      if (de && de.score > 0.05) {
-        matchedDescWeight += Math.min(de.score, 2.5);
-        matchedDescriptors.push(rawDesc);
-      } else if (de && de.score < -0.25) {
-        negDescWeight += Math.min(Math.abs(de.score), 3.5);
-        const label = `听感:${rawDesc}`;
-        if (!penalizedFeatures.includes(label)) penalizedFeatures.push(label);
-      }
+  for (const [id, entry] of evidence.sonicPoles) {
+    const affinity = clamp(sonicPreferences.get(id)?.score ?? 0, -3.5, 2.5);
+    const score = affinity * (affinity < 0 ? negativeEvidenceWeights : evidenceWeights)[entry.tier];
+    const label = strongestRaw(entry);
+    if (score > 0.05) {
+      matchedDescWeight += score;
+      matchedDescriptors.push(label);
+    } else if (score < -0.25) {
+      negByTier[entry.tier] += Math.abs(score) * 7.5;
+      penalizedFeatures.push(`听感:${label}`);
     }
   }
   const descriptorAffinity = smoothCap(matchedDescWeight * weights.wDescriptor, 16, 2.8);
+  const tiers = [...evidence.styles.values(), ...evidence.buckets.values(), ...evidence.sonicPoles.values()].map((entry) => entry.tier);
+  const artistHit = bestArtistScore > 0 || worstArtistPenalty > 0;
+  const sparseEvidence = !artistHit && !tiers.some((tier) => tier !== 'weak');
 
-  const rawNegPenalty = worstArtistPenalty * 9 + negGenreWeight * 8.5 + negDescWeight * 7.5;
-  const negativePenalty = Math.min(45, Math.round(rawNegPenalty * weights.wNegativePenalty));
+  const wNeg = weights.wNegativePenalty;
+  const weakCap = Math.min(24, negByTier.weak * wNeg);
+  const softCap = Math.min(34, negByTier.medium * wNeg + weakCap);
+  const negativePenalty = Math.min(45, Math.round((worstArtistPenalty * 9 + negByTier.strong) * wNeg + softCap));
 
   const okSources = (album.sources ?? []).filter((s) => s.status === 'ok');
   const trustValues = okSources
@@ -218,9 +338,11 @@ export function scoreAlbumTaste(
     negativePenalty,
     sourceTrustMultiplier,
     matchedArtists,
-    matchedGenres,
+    matchedGenres: [...matchedGenres],
     matchedDescriptors,
-    penalizedFeatures
+    penalizedFeatures: [...new Set(penalizedFeatures)],
+    sparseEvidence,
+    evidenceConfidence: tiers.includes('strong') ? 'high' : sparseEvidence ? 'low' : 'medium'
   };
 }
 
@@ -268,7 +390,8 @@ export function computeAlbumFitScore(
     taste.artistScoreMap,
     taste.genreScoreMap,
     taste.descriptorScoreMap,
-    taste.learning.weights
+    taste.learning.weights,
+    taste.weakSonicIdsByAlbum?.get(album.id)
   );
   const qualityScore = computeAlbumQualityScore(album, opts?.qualifyingSources);
   const isSaved = opts?.isSaved ?? album.listeningStatus === 'saved';
@@ -299,6 +422,9 @@ export function computeAlbumFitScore(
   return {
     score,
     tier,
+    scoringVersion: TASTE_SCORING_VERSION,
+    evidenceConfidence: match.evidenceConfidence,
+    sparseEvidence: match.sparseEvidence,
     artistAffinity: match.artistAffinity,
     genreOverlap: match.genreOverlap,
     descriptorAffinity: match.descriptorAffinity,
@@ -353,6 +479,36 @@ function addEntry(
   map.set(key, cur);
 }
 
+function uniqueGenres(rawTags: Iterable<string>): Map<string, string> {
+  const genres = new Map<string, string>();
+  for (const raw of rawTags) {
+    const ids = genreIds(raw);
+    for (const id of ids) {
+      if (!genres.has(id)) genres.set(id, ids.length === 1 ? raw : genresById.get(id)!.labelEn);
+    }
+  }
+  for (const id of genres.keys()) {
+    const bucket = stylesById.get(id)?.bucketId;
+    if (bucket) genres.delete(bucket);
+  }
+  return genres;
+}
+
+function calibrationVoteEvidence(vote: TasteCalibrationConfig['albumVotes'][string], evidence: AlbumVocabEvidence | null) {
+  const genres = new Map<string, EvidenceTier>();
+  const poles = new Map<string, EvidenceTier>();
+  for (const id of (vote.genres ?? []).flatMap(genreIds)) genres.set(id, 'medium');
+  for (const id of (vote.descriptors ?? []).flatMap(resolveSonicPoleIds)) poles.set(id, 'medium');
+  for (const [id, entry] of evidence?.styles ?? []) genres.set(id, entry.tier);
+  for (const [id, entry] of evidence?.buckets ?? []) genres.set(id, entry.tier);
+  for (const [id, entry] of evidence?.sonicPoles ?? []) poles.set(id, entry.tier);
+  for (const id of genres.keys()) {
+    const bucket = stylesById.get(id)?.bucketId;
+    if (bucket) genres.delete(bucket);
+  }
+  return { genres, poles };
+}
+
 export function computeTasteData(store: Store, now = new Date()): ComputedTasteData {
   const nowMs = now.getTime();
   const db = store.database;
@@ -361,6 +517,30 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
   const today = todayInTimezone(settings.schedule.timezone, now);
   const overrides = listAvoidanceOverrides(store);
   const learning = computeTasteModel(store, now);
+  const calibration = readTasteCalibration(store);
+  const weakSonicIdsByAlbum = new Map<string, string[]>();
+  const albumsById = new Map(albums.map((album) => [album.id, album]));
+  try {
+    const rows = db.prepare(`
+      SELECT album_id, sonic_tags_json, sonic_extract_hash FROM album_reviews_ai
+      WHERE evidence_level = 'full' AND sonic_tags_json IS NOT NULL
+    `).all() as { album_id: string; sonic_tags_json: string; sonic_extract_hash: string | null }[];
+    for (const row of rows) {
+      const album = albumsById.get(row.album_id);
+      if (!album || row.sonic_extract_hash !== computeSonicExtractionHash(album)) continue;
+      try {
+        const tags: unknown = JSON.parse(row.sonic_tags_json);
+        if (!Array.isArray(tags)) continue;
+        const ids = tags.filter((tag) => isRecord(tag) && typeof tag.id === 'string' && polesById.has(tag.id) &&
+          typeof tag.evidence === 'string' && tag.evidence.trim()).map((tag): string => tag.id);
+        if (ids.length) weakSonicIdsByAlbum.set(row.album_id, [...new Set(ids)].slice(0, 4));
+      } catch {
+        // A malformed cache row contributes no evidence.
+      }
+    }
+  } catch {
+    // A database without the additive extraction columns has no cached tags.
+  }
 
   // Known artist -> genres mapping derived from library albums, artist_metadata enrichment & historical signals
   const artistGenres = new Map<string, Map<string, string>>();
@@ -463,6 +643,7 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
   const importedSignalCounts = new Map<string, number>();
   const directGenreMap = new Map<string, AffinityEntry>();
   const descriptorMap = new Map<string, AffinityEntry>();
+  const negativeDescriptorLabels = new Map<string, Map<string, string>>();
   const totalCountRow = db.prepare('SELECT COUNT(*) AS count FROM listening_events').get() as { count: number };
   const totalListenRows = totalCountRow.count;
 
@@ -497,17 +678,14 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
     if (s.source === 'in-app-favorite') {
       addEntry(artistRecent, s.artist_norm, s.artist, w, 0, 0, 1);
     }
-    for (const g of genres) {
-      const clean = canonicalizeGenre(g) ?? g.trim();
-      const gn = normalizeIdentity(clean);
-      if (gn && w !== 0) addEntry(directGenreMap, gn, clean, w * 0.7, 0, 0, 1);
+    if (w !== 0) {
+      for (const [id, label] of uniqueGenres(genres)) addEntry(directGenreMap, id, label, w * 0.7, 0, 0, 1);
     }
   }
 
   let likedCount = 0;
   let dislikedCount = 0;
   let savedCount = 0;
-  const albumsById = new Map(albums.map((a) => [a.id, a]));
 
   for (const st of candidateStates.values()) {
     if (st.reaction === 'liked') likedCount++;
@@ -530,17 +708,25 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
       addEntry(artistRecent, st.artistNorm, artistName, effectiveWeight * mult.artist, 0, 0, 1);
 
       const albumGenres = alb?.genres?.length ? alb.genres : st.genres;
-      for (const g of albumGenres) {
-        const clean = canonicalizeGenre(g) ?? g.trim();
-        const gn = normalizeIdentity(clean);
-        if (gn) addEntry(directGenreMap, gn, clean, effectiveWeight * 0.75 * mult.genre, 0, 0, 1);
+      for (const [id, label] of uniqueGenres(albumGenres)) {
+        addEntry(directGenreMap, id, label, effectiveWeight * 0.75 * mult.genre, 0, 0, 1);
       }
 
-      const descriptors = [...new Set([...(alb ? collectAlbumDescriptors(alb) : []), ...st.descriptors])];
-      for (const d of descriptors) {
-        const clean = d.trim();
-        const dn = normalizeIdentity(clean);
-        if (dn) addEntry(descriptorMap, dn, clean, effectiveWeight * 0.75 * mult.descriptor, 0, 0, 1);
+      const descriptors = [...(alb ? collectAlbumDescriptors(alb) : []), ...st.descriptors];
+      const descriptorWeight = effectiveWeight * 0.75 * mult.descriptor;
+      const descriptorIds = new Set<string>();
+      for (const name of descriptors) {
+        for (const id of resolveSonicPoleIds(name)) {
+          descriptorIds.add(id);
+          if (descriptorWeight < 0) {
+            const labels = negativeDescriptorLabels.get(id) ?? new Map<string, string>();
+            labels.set(normalizeTasteTerm(name), name.trim());
+            negativeDescriptorLabels.set(id, labels);
+          }
+        }
+      }
+      for (const id of descriptorIds) {
+        addEntry(descriptorMap, id, polesById.get(id)!.labelEn, descriptorWeight, 0, 0, 1);
       }
     }
   }
@@ -555,10 +741,40 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
       const sub = artistGenres.get(t);
       if (sub) for (const [gn, gName] of sub) if (!known.has(gn)) known.set(gn, gName);
     }
-    if (!known.size) continue;
-    const share = Math.min(entry.score, 6) * 0.5 / Math.max(1, Math.sqrt(known.size));
-    for (const [gn, gName] of known) {
-      addEntry(directGenreMap, gn, gName, share, 0, 0, 0);
+    const genres = uniqueGenres(known.values());
+    const share = Math.min(entry.score, 6) * 0.5 / Math.max(1, Math.sqrt(genres.size));
+    for (const [id, label] of genres) addEntry(directGenreMap, id, label, share);
+  }
+
+  let calibrated = false;
+  if (calibration) {
+    const { preferredBuckets, preferredStyles, preferredSonicPoles, albumVotes } = calibration;
+    const selectedParents = new Set(preferredStyles.map((id) => stylesById.get(id)!.bucketId));
+    for (const id of [...preferredBuckets.filter((id) => !selectedParents.has(id)), ...preferredStyles]) {
+      addEntry(directGenreMap, id, genresById.get(id)!.labelEn, 3, 0, 0, 1);
+    }
+    for (const id of preferredSonicPoles) addEntry(descriptorMap, id, polesById.get(id)!.labelEn, 2.5, 0, 0, 1);
+    calibrated = Boolean(preferredBuckets.length || preferredStyles.length || preferredSonicPoles.length);
+    for (const [id, vote] of Object.entries(albumVotes)) {
+      if (vote.vote !== 'like' && vote.vote !== 'dislike') continue;
+      calibrated = true;
+      const album = albumsById.get(id);
+      const artist = album?.artist ?? vote.artist;
+      const delta = vote.vote === 'like' ? 2 : -2;
+      if (vote.scope !== 'sound') {
+        addEntry(artistLong, normalizeIdentity(artist), artist, delta, 0, 0, 1);
+        addEntry(artistRecent, normalizeIdentity(artist), artist, delta, 0, 0, 1);
+      }
+      if (vote.scope !== 'artist') {
+        const evidence = album ? resolveAlbumVocabEvidence(album) : null;
+        const sounds = calibrationVoteEvidence(vote, evidence);
+        for (const [genre, tier] of sounds.genres) {
+          addEntry(directGenreMap, genre, genresById.get(genre)!.labelEn, delta * evidenceWeights[tier], 0, 0, 1);
+        }
+        for (const [pole, tier] of sounds.poles) {
+          addEntry(descriptorMap, pole, polesById.get(pole)!.labelEn, delta * evidenceWeights[tier], 0, 0, 1);
+        }
+      }
     }
   }
 
@@ -569,9 +785,10 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
     const kind = override.slice(0, idx);
     const key = override.slice(idx + 1);
     const targetMap = kind === 'genre' ? directGenreMap : kind === 'descriptor' ? descriptorMap : artistLong;
-    const existing = targetMap.get(key);
-    if (existing && existing.score < 0) {
-      existing.score = 0;
+    const ids = kind === 'genre' ? genreIds(key) : kind === 'descriptor' ? resolveSonicPoleIds(key) : [key];
+    for (const id of ids) {
+      const existing = targetMap.get(id);
+      if (existing && existing.score < 0) existing.score = 0;
     }
   }
 
@@ -609,8 +826,35 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
   const topArtistsRecent = sortPositive(artistRecent, 50);
   const topGenres = sortPositive(directGenreMap, 50);
   const topDescriptors = sortPositive(descriptorMap, 30);
-  const avoidedGenres = sortNegative(directGenreMap, 20);
-  const avoidedDescriptors = sortNegative(descriptorMap, 20);
+  const avoidedGenres = new Map(sortNegative(directGenreMap, 20).map((entry) => [entry.key, entry]));
+  // Display the user's feedback terms while scoring each sonic pole once.
+  const avoidedDescriptors = new Map<string, AffinityEntry>();
+  for (const entry of sortNegative(descriptorMap, 20)) {
+    const labels = negativeDescriptorLabels.get(entry.key) ?? [[entry.key, entry.name]];
+    for (const [key, name] of labels) {
+      if (!avoidedDescriptors.has(key)) avoidedDescriptors.set(key, { ...entry, key, name });
+    }
+  }
+  for (const rule of HARD_AVOIDANCE_RULES) {
+    if (!calibration?.hardAvoidances.includes(rule.id) ||
+        overrides.has(`genre:${rule.id}`) || overrides.has(`descriptor:${rule.id}`)) continue;
+    for (const id of rule.genreIds ?? []) {
+      const label = genresById.get(id)!.labelEn;
+      if (!overrides.has(`genre:${id}`) && !overrides.has(`genre:${normalizeTasteTerm(label)}`)) {
+        addEntry(avoidedGenres, id, label, -3);
+      }
+    }
+    for (const raw of rule.rawTerms ?? []) {
+      const key = normalizeTasteTerm(raw);
+      if (!overrides.has(`genre:${key}`)) addEntry(avoidedGenres, key, raw, -3);
+    }
+    for (const id of rule.sonicIds ?? []) {
+      const label = polesById.get(id)!.labelEn;
+      if (!overrides.has(`descriptor:${id}`) && !overrides.has(`descriptor:${normalizeTasteTerm(label)}`)) {
+        addEntry(avoidedDescriptors, id, label, -3);
+      }
+    }
+  }
   const avoidedArtists = sortNegative(artistLong, 20);
 
   const coverage: MetadataCoverage = {
@@ -633,8 +877,12 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
         recent: topArtistsRecent.slice(0, 20),
         genres: topGenres.slice(0, 20),
         descriptors: topDescriptors.slice(0, 15),
-        avoidedGenres: avoidedGenres.slice(0, 10),
-        avoidedDescriptors: avoidedDescriptors.slice(0, 10),
+        vocabVersion: TASTE_VOCAB_VERSION,
+        scoringVersion: TASTE_SCORING_VERSION,
+        calibration,
+        avoidanceOverrides: [...overrides].sort(),
+        avoidedGenres: [...avoidedGenres.values()],
+        avoidedDescriptors: [...avoidedDescriptors.values()],
         avoidedArtists: avoidedArtists.slice(0, 10),
         weights: learning.weights,
         likedCount,
@@ -651,13 +899,21 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
     profile: {
       revision,
       generatedAt: now.toISOString(),
-      coldStart: !hasMeaningfulPersonalEvidence,
+      coldStart: !hasMeaningfulPersonalEvidence && !calibrated,
+      vocabVersion: TASTE_VOCAB_VERSION,
+      scoringVersion: TASTE_SCORING_VERSION,
+      calibrationSummary: {
+        configured: calibrated,
+        hardAvoidanceCount: calibration?.hardAvoidances.length ?? 0,
+        albumVoteCount: Object.keys(calibration?.albumVotes ?? {}).length,
+        updatedAt: calibration?.updatedAt ?? null
+      },
       topArtistsLongTerm,
       topArtistsRecent,
       topGenres,
       topDescriptors,
-      avoidedGenres,
-      avoidedDescriptors,
+      avoidedGenres: [...avoidedGenres.values()],
+      avoidedDescriptors: [...avoidedDescriptors.values()],
       avoidedArtists,
       likedCount,
       dislikedCount,
@@ -669,6 +925,7 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
     genreScoreMap: directGenreMap,
     descriptorScoreMap: descriptorMap,
     candidateStates,
+    weakSonicIdsByAlbum,
     learning
   };
 }
@@ -772,7 +1029,10 @@ export function buildCorroborationQueue(store: Store, now = new Date(), limit = 
     });
     if (!missingSources.length) continue;
 
-    const match = scoreAlbumTaste(album, taste.artistScoreMap, taste.genreScoreMap, taste.descriptorScoreMap, taste.learning.weights);
+    const match = scoreAlbumTaste(
+      album, taste.artistScoreMap, taste.genreScoreMap, taste.descriptorScoreMap,
+      taste.learning.weights, taste.weakSonicIdsByAlbum?.get(album.id)
+    );
     const personalScore = match.artistAffinity + match.genreOverlap + match.descriptorAffinity - match.negativePenalty;
     const peakScore = Math.max(
       0,

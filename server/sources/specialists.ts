@@ -138,7 +138,10 @@ function addAlbum(capture: ChartCapture, source: Specialist, identity: { artist:
   const { artist, title } = identity;
   const id = albumId(artist, title);
   if (capture.albums.some((album) => album.id === id)) return;
-  const { score, summary, coverUrl, genres = [], ep } = metadata;
+  const { score, summary, coverUrl, genres: explicitGenres = [], ep } = metadata;
+  const genres = explicitGenres.length ? explicitGenres
+    : source === 'angry_metal_guy' ? ['Metal']
+    : source === 'rapreviews' ? ['Hip Hop'] : [];
   capture.albums.push({
     id, artist, title, releaseDate: '', format: ep || /\bEP\b/i.test(title) ? 'EP' : 'LP',
     coverUrl, genres, excluded: false,
@@ -146,6 +149,8 @@ function addAlbum(capture: ChartCapture, source: Specialist, identity: { artist:
       source, url, observedAt: capture.observedAt, sourcePageUrl: capture.pageUrl,
       score: score ?? null, scale: source === 'angry_metal_guy' ? 5 : 10, votes: null,
       status: 'ok', collectionMethod: 'server-fetch',
+      rawGenres: [...genres],
+      ...(genres.length ? { tagEvidenceLevel: explicitGenres.length ? 'album' : 'media-prior' } : {}),
       detailCaptured: source !== 'rapreviews' || score !== undefined,
       ...(score !== undefined ? { criticScore: score, criticVotes: 1 } : {}),
       ...(source === 'post_trash' ? { editorialPick: true } : {}),
@@ -188,13 +193,20 @@ export function parseAngryMetalGuyFeed(xml: string, pageUrl: string): ChartCaptu
     if (score === undefined) continue;
     const identityTags = [identity.artist.toLowerCase(), identity.title.toLowerCase()];
     const genres = [...new Set(categories.filter((tag) =>
-      !/^(?:Reviews?|\d{4}|[A-Z][a-z]{2}\d{2}|\d\.\d)$/.test(tag) &&
+      !/^(?:Reviews?|Metal|\d{4}|[A-Z][a-z]{2}\d{2}|\d\.\d)$/i.test(tag) &&
       !identityTags.includes(tag.toLowerCase()) &&
       /\b(?:metal(?:core)?|rock|punk|hardcore|grind(?:core)?|sludge|doom|djent|crust|shoegaze|blackgaze|ambient|drone|noise|industrial|dungeon synth|deathcore|screamo)\b/i.test(tag)
     ))].slice(0, 4);
     addAlbum(capture, source, identity, url, { ...feedReview(item), score, genres });
   }
   return capture;
+}
+
+function rapGenreCategories(categories: string[], identity: { artist: string; title: string }): string[] {
+  const identities = [identity.artist.toLowerCase(), identity.title.toLowerCase()];
+  return [...new Set(categories.filter((tag) => !identities.includes(tag.toLowerCase()) &&
+    /^(?:(?:(?:alternative|conscious|east coast|west coast|hardcore|industrial|instrumental|jazz|old school|southern|underground) )?(?:hip[- ]hop|rap)|boom[- ]bap|trap|drill|grime|g[- ]funk|r&b|neo[- ]soul)$/i.test(tag)
+  ))];
 }
 
 export function parseRapReviewsFeed(xml: string, pageUrl: string): ChartCapture {
@@ -207,7 +219,8 @@ export function parseRapReviewsFeed(xml: string, pageUrl: string): ChartCapture 
     const url = articleUrl(item.link, source);
     if (!identity || !url) continue;
     addAlbum(capture, source, identity, url, {
-      ...feedReview(item), ep: item.categories.some((tag) => /^EP$/i.test(tag))
+      ...feedReview(item), ep: item.categories.some((tag) => /^EP$/i.test(tag)),
+      genres: rapGenreCategories(item.categories, identity)
     });
   }
   return capture;
@@ -247,7 +260,15 @@ export function parseRapReviewsDetail(html: string, detailUrl: string): ChartCap
     ...$('[itemprop="reviewBody"] img, .entry-content img, article img')
       .map((_, image) => $(image).attr('src')).get()
   ]);
-  addAlbum(capture, source, identity, url, { score, summary, coverUrl });
+  const structuredGenres = $('[itemprop="genre"]').map((_, element) =>
+    cleanText($(element).attr('content') ?? $(element).text())
+  ).get().filter(Boolean);
+  const categoryGenres = rapGenreCategories(
+    $('a[rel~="tag"], a[rel~="category"]').map((_, element) => cleanText($(element).text())).get(),
+    identity
+  );
+  const genres = [...new Set([...structuredGenres, ...categoryGenres])];
+  addAlbum(capture, source, identity, url, { score, summary, coverUrl, genres });
   return capture;
 }
 

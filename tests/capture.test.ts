@@ -4,10 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseChart, parseCapturedPage } from '../server/sources/charts.js';
-import { saveCapture } from '../server/capture.js';
+import { dedupeCollaborativeAlbums, saveCapture } from '../server/capture.js';
 import { Store } from '../server/store.js';
 import { decide, defaultSettings } from '../server/policy.js';
 import { autoCorroborateAlbums } from '../server/personal/corroborate.js';
+import type { Album, Observation } from '../shared/types.js';
 import { parseRym } from '../server/sources/parsers.js';
 
 const rymUrl='https://rateyourmusic.com/charts/top/album/2026/1/';
@@ -310,5 +311,137 @@ describe('current chart capture',()=>{
     coverUrl:'https://is1-ssl.mzstatic.com/image/thumb/300x300bb.jpg'
    });
   }finally{store.close();rmSync(dir,{recursive:true,force:true});}
+ });
+});
+
+
+describe('tag provenance on capture', () => {
+ const observedAt = '2026-11-26T00:00:00.000Z';
+ const observation = (source: string): Observation => ({
+  source, observedAt, url: 'https://example.test/chart', score: null, scale: 0, votes: null, status: 'ok'
+ });
+ const album = (overrides: Partial<Album> = {}): Album => ({
+  id: 'record', artist: 'Night Atlas', title: 'Glass Lake', releaseDate: '2026-11-25',
+  format: 'LP', excluded: false, genres: [], sources: [], ...overrides
+ });
+ const capture = (source: string, record: ReturnType<typeof album>) => ({
+  source, observedAt, pageUrl: 'https://example.test/chart', warnings: [], albums: [record]
+ });
+
+ it('backfills unnormalized source words and keeps them isolated across sparse refreshes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'capture-provenance-'));
+  const store = new Store(dir);
+  try {
+   saveCapture(store, capture('rym', album({
+    genres: ['dream pop'], sources: [{ ...observation('rym'), descriptors: ['Sparkling'] }]
+   })));
+   saveCapture(store, capture('aoty', album({
+    genres: ['art pop'], descriptors: ['Introspective'], sources: [observation('aoty')]
+   })));
+   saveCapture(store, capture('rym', album({ sources: [observation('rym')] })));
+   const [record] = store.albums();
+   expect(record?.sources).toHaveLength(2);
+   expect(record?.sources).toEqual(expect.arrayContaining([
+    expect.objectContaining({ source: 'rym', rawGenres: ['dream pop'], rawDescriptors: ['Sparkling'], tagEvidenceLevel: 'album' }),
+    expect.objectContaining({ source: 'aoty', rawGenres: ['art pop'], rawDescriptors: ['Introspective'], tagEvidenceLevel: 'album' })
+   ]));
+   expect(store.database.prepare("SELECT name FROM sqlite_schema WHERE name = 'album_tags'").get()).toBeUndefined();
+  } finally {
+   store.close();
+   rmSync(dir, { recursive: true, force: true });
+  }
+ });
+
+ it('deduplicates tag evidence by source and level when merging album records', () => {
+  const observationWithTags = {
+   ...observation('rym'), rawGenres: ['dream pop'], rawDescriptors: ['Sparkling'], tagEvidenceLevel: 'album' as const
+  };
+  const artistTags = { source: 'artist_metadata', level: 'artist' as const, observedAt, rawGenres: ['art pop'] };
+  const albumTags = { source: 'musicbrainz_release_group', level: 'album' as const, observedAt, rawGenres: ['dream pop'] };
+  const result = dedupeCollaborativeAlbums([
+   album({ sources: [observationWithTags], enrichmentTags: [artistTags, albumTags] }),
+   album({
+    id: 'duplicate', sources: [{ ...observation('rym'), observedAt: '2026-11-27T00:00:00.000Z' }],
+    enrichmentTags: [artistTags, { ...albumTags, rawGenres: ['dream pop', 'shoegaze'] }]
+   })
+  ]);
+  expect(result.mergedCount).toBe(1);
+  expect(result.albums[0]?.sources).toEqual([expect.objectContaining({
+   rawGenres: ['dream pop'], rawDescriptors: ['Sparkling'], tagEvidenceLevel: 'album'
+  })]);
+  expect(result.albums[0]?.enrichmentTags).toEqual([
+   artistTags, { ...albumTags, rawGenres: ['dream pop', 'shoegaze'] }
+  ]);
+ });
+
+ it('keeps album-level subgenre evidence when a later specialist refresh only has a weak prior', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'capture-weak-prior-'));
+  const store = new Store(dir);
+  try {
+   const source = 'angry_metal_guy';
+   saveCapture(store, capture(source, album({
+    genres: ['Black Metal'], sources: [{ ...observation(source), rawGenres: ['Black Metal'], tagEvidenceLevel: 'album' }]
+   })));
+   saveCapture(store, capture(source, album({
+    genres: ['Metal'], sources: [{ ...observation(source), rawGenres: ['Metal'], tagEvidenceLevel: 'media-prior' }]
+   })));
+   expect(store.albums()[0]?.sources[0]).toMatchObject({ rawGenres: ['Black Metal'], tagEvidenceLevel: 'album' });
+  } finally {
+   store.close();
+   rmSync(dir, { recursive: true, force: true });
+  }
+ });
+
+ it('isolates genre and descriptor evidence channels and downgrades legacy tagEvidenceLevel without over-promoting', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'capture-split-evidence-'));
+  const store = new Store(dir);
+  try {
+   const source = 'angry_metal_guy';
+   saveCapture(store, capture(source, album({
+    genres: ['Metal'],
+    sources: [{ ...observation(source), rawGenres: ['Metal'], tagEvidenceLevel: 'media-prior' }]
+   })));
+   saveCapture(store, capture(source, album({
+    descriptors: ['Atmospheric'],
+    sources: [{ ...observation(source), observedAt: '2026-11-27T00:00:00.000Z', rawDescriptors: ['Atmospheric'], tagEvidenceLevel: 'album' }]
+   })));
+   expect(store.albums()[0]?.sources[0]).toMatchObject({
+    rawGenres: ['Metal'],
+    rawDescriptors: ['Atmospheric'],
+    genreEvidenceLevel: 'media-prior',
+    descriptorEvidenceLevel: 'album',
+    tagEvidenceLevel: 'media-prior'
+   });
+
+   store.database.prepare(`
+    INSERT INTO artist_metadata (artist_norm, artist_name, genres_json, status, updated_at)
+    VALUES (?, ?, ?, 'manual', ?)
+   `).run('nightatlas', 'Night Atlas', '["doom metal"]', observedAt);
+   await autoCorroborateAlbums(store, {
+    maxCatalogLookups: 0,
+    maxWikidataUrls: 0,
+    maxMusicBrainzLookups: 0,
+    now: new Date(observedAt)
+   });
+   expect(store.albums()[0]?.genres).toEqual(['Metal', 'Doom Metal']);
+
+   const deduped = dedupeCollaborativeAlbums([
+    album({ sources: [{ ...observation(source), rawDescriptors: ['Atmospheric'], tagEvidenceLevel: 'album' }] }),
+    album({
+     id: 'duplicate',
+     sources: [{ ...observation(source), observedAt: '2026-11-27T00:00:00.000Z', rawGenres: ['Metal'], tagEvidenceLevel: 'media-prior' }]
+    })
+   ]);
+   expect(deduped.albums[0]?.sources[0]).toMatchObject({
+    rawGenres: ['Metal'],
+    rawDescriptors: ['Atmospheric'],
+    genreEvidenceLevel: 'media-prior',
+    descriptorEvidenceLevel: 'album',
+    tagEvidenceLevel: 'media-prior'
+   });
+  } finally {
+   store.close();
+   rmSync(dir, { recursive: true, force: true });
+  }
  });
 });

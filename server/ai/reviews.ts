@@ -6,7 +6,8 @@ import {
   normalizeLongReview,
   sanitizeReviewSnippets
 } from '../../shared/review-evidence.js';
-import type { Album, AlbumAiReview } from '../../shared/types.js';
+import { SONIC_EXTRACTOR_VERSION, SONIC_POLES, TASTE_VOCAB_VERSION } from '../../shared/taste-vocab.js';
+import type { Album, AlbumAiReview, ExtractedSonicTag } from '../../shared/types.js';
 import type { Store } from '../store.js';
 import { getAiApiKey, getAiSettings, type LlmClient } from './client.js';
 
@@ -14,11 +15,14 @@ export { hasAlbumReviewEvidence };
 
 const REVIEW_PROMPT_VERSION = 'v3-evidence-only';
 
+const sonicIds = new Set(SONIC_POLES.map(({ id }) => id));
+
 const reviewOutputSchema = z.object({
   shortReview: z.string().trim().min(12).max(160),
   longReview: z.string().trim().min(40).max(1400),
   audienceSummary: z.string().trim().max(200).optional(),
-  criticSummary: z.string().trim().max(200).optional()
+  criticSummary: z.string().trim().max(200).optional(),
+  sonicTags: z.array(z.object({ id: z.string(), evidence: z.string() })).optional()
 });
 
 export function computeAlbumEvidenceHash(album: Album): string {
@@ -48,6 +52,45 @@ export function computeAlbumEvidenceHash(album: Album): string {
   return createHash('sha256').update(JSON.stringify(normalized)).digest('hex').slice(0, 16);
 }
 
+export function computeSonicExtractionHash(album: Album): string {
+  const text = [
+    ...(album.descriptors ?? []),
+    ...album.sources.flatMap((source) => [
+      ...(source.reviewSnippets ?? []).map(({ text }) => text),
+      source.editorialSummary ?? '',
+      ...(source.descriptors ?? [])
+    ])
+  ].filter(Boolean);
+  return createHash('sha256').update(JSON.stringify({
+    vocab: TASTE_VOCAB_VERSION,
+    extractor: SONIC_EXTRACTOR_VERSION,
+    text: [...new Set(text)].sort()
+  })).digest('hex').slice(0, 16);
+}
+
+function validatedSonicTags(value: unknown, inputText?: string[]): ExtractedSonicTag[] {
+  if (!Array.isArray(value)) return [];
+  const tags = new Map<string, ExtractedSonicTag>();
+  const normalize = (text: string) => text.trim().replace(/\s+/g, ' ').toLowerCase();
+  const inputs = inputText?.map(normalize);
+  for (const tag of value) {
+    if (!tag || typeof tag.id !== 'string' || !sonicIds.has(tag.id) || typeof tag.evidence !== 'string') continue;
+    const evidence = tag.evidence.trim();
+    if (!evidence || tags.has(tag.id) || (inputs && !inputs.some((text) => text.includes(normalize(evidence))))) continue;
+    tags.set(tag.id, { id: tag.id, evidence });
+    if (tags.size === 4) break;
+  }
+  return [...tags.values()];
+}
+
+function parseStoredSonicTags(raw: string): ExtractedSonicTag[] {
+  try {
+    return validatedSonicTags(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
 interface ReviewRow {
   album_id: string;
   evidence_hash: string;
@@ -58,6 +101,8 @@ interface ReviewRow {
   critic_summary: string | null;
   model: string;
   generated_at: string;
+  sonic_tags_json?: string | null;
+  sonic_extract_hash?: string | null;
 }
 
 function rowToReview(row: ReviewRow): AlbumAiReview {
@@ -72,6 +117,8 @@ function rowToReview(row: ReviewRow): AlbumAiReview {
     ...(audienceSummary ? { audienceSummary } : {}),
     ...(criticSummary ? { criticSummary } : {}),
     model: row.model,
+    ...(row.sonic_tags_json ? { extractedSonicTags: parseStoredSonicTags(row.sonic_tags_json) } : {}),
+    ...(row.sonic_extract_hash ? { sonicExtractHash: row.sonic_extract_hash } : {}),
     generatedAt: row.generated_at
   };
 }
@@ -253,15 +300,20 @@ export async function generateAlbumAiReview(
   }
 
   const evidenceHash = computeAlbumEvidenceHash(album);
-  if (!options.force) {
-    const existing = getAiReview(store, album.id);
-    if (existing && existing.evidenceHash === evidenceHash) {
-      return existing;
-    }
+  const sonicExtractHash = computeSonicExtractionHash(album);
+  const existing = getAiReview(store, album.id);
+  if (!options.force && existing?.evidenceHash === evidenceHash && existing.sonicExtractHash === sonicExtractHash) {
+    return existing;
   }
 
   const evidenceLevel: 'full' = 'full';
   const packet = buildReviewEvidencePacket(album);
+  const sonicEvidence = [
+    ...packet.album.descriptors,
+    ...album.sources.flatMap((source) => source.editorialSummary ? [source.editorialSummary] : []),
+    ...packet.audienceReception.snippets.map(({ text }) => text),
+    ...packet.criticReception.snippets.map(({ text }) => text)
+  ];
 
   const system = [
     '你是一位资深独立音乐档案编辑，负责将采集到的海外原站乐评与听众反馈高密度提炼成中文唱片档案笔记，克制、精准、言之有物。',
@@ -280,6 +332,8 @@ export async function generateAlbumAiReview(
     '  【适听与劝退】仅提炼原文或受众反馈中明确提到的偏爱理由或听感门槛。',
     '- audienceSummary: 12–38 字概括输入中 RYM/AOTY 乐迷评语或评分反映的核心反馈；若无听众评论且仅大众高分共识则如实写清「核心乐迷高分认可，暂无具体听众短评摘录」。',
     '- criticSummary: 12–38 字概括输入中 Pitchfork/媒体导语与乐评摘录态度；若输入中无任何媒体评分/导语时诚实写「暂无媒体评分与乐评摘录」。',
+    '- sonicTags: 可选数组，每项为 { "id": "...", "evidence": "..." }，最多 4 项。仅依据 sonicEvidence 的原文，逐字引用直接支撑该 ID 的短语。无依据时返回空数组。',
+    `合法听感 ID 与含义：${SONIC_POLES.map(({ id, labelEn }) => `${id} (${labelEn})`).join('、')}`,
     '再次强调：宁可简短诚实，绝不为了篇幅流畅而编造任何输入中不存在的听感判断。'
   ].join('\n');
 
@@ -287,7 +341,7 @@ export async function generateAlbumAiReview(
     settings,
     apiKey: getAiApiKey(store),
     system,
-    user: JSON.stringify({ evidenceLevel, ...packet }),
+    user: JSON.stringify({ evidenceLevel, ...packet, sonicEvidence }),
     schema: reviewOutputSchema
   });
 
@@ -302,6 +356,10 @@ export async function generateAlbumAiReview(
     longReview: normalizeLongReview(parsed.longReview),
     ...(audienceSummary ? { audienceSummary } : {}),
     ...(criticSummary ? { criticSummary } : {}),
+    extractedSonicTags: parsed.sonicTags === undefined && existing?.sonicExtractHash === sonicExtractHash
+      ? existing.extractedSonicTags ?? []
+      : validatedSonicTags(parsed.sonicTags, sonicEvidence),
+    sonicExtractHash,
     model: settings.model,
     generatedAt: now
   };
@@ -310,8 +368,8 @@ export async function generateAlbumAiReview(
     .prepare(
       `INSERT INTO album_reviews_ai(
         album_id, evidence_hash, evidence_level, short_review, long_review,
-        audience_summary, critic_summary, model, generated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        audience_summary, critic_summary, model, generated_at, sonic_tags_json, sonic_extract_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(album_id) DO UPDATE SET
         evidence_hash = excluded.evidence_hash,
         evidence_level = excluded.evidence_level,
@@ -320,7 +378,9 @@ export async function generateAlbumAiReview(
         audience_summary = excluded.audience_summary,
         critic_summary = excluded.critic_summary,
         model = excluded.model,
-        generated_at = excluded.generated_at`
+        generated_at = excluded.generated_at,
+        sonic_tags_json = excluded.sonic_tags_json,
+        sonic_extract_hash = excluded.sonic_extract_hash`
     )
     .run(
       review.albumId,
@@ -331,7 +391,9 @@ export async function generateAlbumAiReview(
       review.audienceSummary ?? null,
       review.criticSummary ?? null,
       review.model,
-      review.generatedAt
+      review.generatedAt,
+      JSON.stringify(review.extractedSonicTags),
+      sonicExtractHash
     );
 
   return review;
@@ -373,7 +435,7 @@ export class ReviewQueue {
     for (const album of eligible) {
       const cached = existingReviews.get(album.id);
       const hash = computeAlbumEvidenceHash(album);
-      if (cached && cached.evidenceHash === hash) continue;
+      if (cached && cached.evidenceHash === hash && cached.sonicExtractHash === computeSonicExtractionHash(album)) continue;
       if (!this.pendingIds.includes(album.id)) {
         this.pendingIds.push(album.id);
         queuedCount++;

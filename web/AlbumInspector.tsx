@@ -326,7 +326,14 @@ export function AlbumInspector({
             {fitSummary && (
               <div className="fit-breakdown-box">
                 <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
-                  <span className="field-label">口味契合拆解</span>
+                  <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
+                    <span className="field-label">口味契合拆解</span>
+                    {fitSummary.evidenceConfidence && (
+                      <span className={`badge ${fitSummary.sparseEvidence ? 'evidence-muted-badge' : 'badge-excluded'}`}>
+                        证据{fitSummary.evidenceConfidence === 'high' ? '强' : fitSummary.evidenceConfidence === 'medium' ? '中' : '弱'}
+                      </span>
+                    )}
+                  </div>
                   <span className="mono-num text-xs text-muted-foreground">
                     艺人 +{fitSummary.artistAffinity} · 流派 +{fitSummary.genreOverlap} · 听感 +{fitSummary.descriptorAffinity} · 口碑 +{fitSummary.qualityScore}
                     {fitSummary.negativePenalty > 0 ? ` · 避雷 -${fitSummary.negativePenalty}` : ''}

@@ -21,6 +21,8 @@ interface Props {
   reason?: string;
   fitScore?: number;
   fitTier?: 'high' | 'medium' | 'low';
+  sparseEvidence?: boolean;
+  evidenceConfidence?: 'high' | 'medium' | 'low';
   aiEnabled?: boolean;
   busyKey?: string | null;
   isFocused?: boolean;
@@ -78,6 +80,8 @@ export function AlbumCard({
   reason,
   fitScore,
   fitTier,
+  sparseEvidence = false,
+  evidenceConfidence,
   aiEnabled = false,
   busyKey,
   isFocused = false,
@@ -157,6 +161,14 @@ export function AlbumCard({
                 title="综合常听艺人、偏爱流派、听感质感与跨站口碑计算（不含曝光轮换惩罚）"
               >
                 契合 {fitScore}%
+              </span>
+            )}
+            {sparseEvidence && typeof fitScore === 'number' && fitScore > 0 && (
+              <span
+                className="badge evidence-muted-badge"
+                title={`当前证据置信度：${evidenceConfidence === 'high' ? '高' : evidenceConfidence === 'medium' ? '中' : '弱'}（仅弱线索或口碑分，不单独触发硬避雷）`}
+              >
+                证据较少
               </span>
             )}
             {slotType === 'exploration' && <span className="badge badge-split">探索</span>}

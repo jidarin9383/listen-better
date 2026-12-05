@@ -1,15 +1,16 @@
 import { useEffect, useState } from 'react';
-import { ArrowDownToLine, Check, ChevronRight, Headphones, LoaderCircle, Plus, Radio, RotateCcw, Sparkles, Upload, X } from 'lucide-react';
+import { ArrowDownToLine, Check, ChevronRight, Headphones, LoaderCircle, Plus, Radio, RefreshCw, RotateCcw, Sparkles, Upload, X } from 'lucide-react';
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTab } from '@/components/ui/tabs';
-import type { AvoidanceKind, ImportBatchSummary, ImportSource, PersonalOverview } from '../shared/personal';
+import type { AvoidanceKind, ImportBatchSummary, ImportSource, NeteaseAlbumAttribution, NeteaseSyncResult, PersonalOverview } from '../shared/personal';
 import type { AiSettings, ConnectionStatus, CoreSourceName, Run, RunMode, Settings } from '../shared/types';
 import { AiPanel } from './AiPanel';
 import { CapturePanel } from './CapturePanel';
 import { ExtensionPanel } from './ExtensionPanel';
 import { PatrolPanel } from './PatrolPanel';
+import { TasteCalibrationPanel } from './TasteCalibrationPanel';
 import { TelegramPanel } from './TelegramPanel';
 import { getWebSourceMeta, getWebSourceName } from './sourceMeta';
 import type { SettingsTab } from './ForYouPage';
@@ -191,8 +192,26 @@ export function SettingsPage({
   }
 
   const profile = personal?.profile;
+  const neteaseSync = personal?.neteaseSync ?? null;
   const ambiguousArtists = (personal?.artistMetadata ?? []).filter((m) => m.status === 'ambiguous');
   const activeImportMeta = importSourceOptions.find((o) => o.id === importSource) ?? importSourceOptions[0]!;
+
+  const attributionLabel = (evidence: NeteaseAlbumAttribution['evidence']): string => {
+    if (evidence === 'positive_favorite') return '红心收藏';
+    if (evidence === 'positive_cross_day_replay') return '跨日回听';
+    if (evidence === 'positive_multi_track') return '多曲收听';
+    return '已曝光';
+  };
+
+  const handleNeteaseTasteSync = () =>
+    void runLocal('ncm-taste-sync', async () => {
+      const res = await request<{ sync: NeteaseSyncResult; overview: PersonalOverview }>('/personal/netease/sync', {});
+      await onPersonalUpdated();
+      const s = res.sync;
+      notify(
+        `网易云同步完成：新增 ${s.newEventsAdded} 条收听、${s.newSignalsAdded} 条口味信号、${s.newConversions} 张推荐转化。`
+      );
+    });
 
   return (
     <>
@@ -251,10 +270,21 @@ export function SettingsPage({
 
               <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
                 {connection?.loggedIn && (
-                  <button type="button" className="btn btn-primary btn-sm" disabled={!!busy || !!localBusy} onClick={onSyncNow}>
-                    <ArrowDownToLine size={14} />
-                    <span>立即同步歌单</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={!!busy || !!localBusy}
+                      onClick={handleNeteaseTasteSync}
+                    >
+                      {localBusy === 'ncm-taste-sync' ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}
+                      <span>{localBusy === 'ncm-taste-sync' ? '同步口味中…' : '同步听歌口味'}</span>
+                    </button>
+                    <button type="button" className="btn btn-primary btn-sm" disabled={!!busy || !!localBusy} onClick={onSyncNow}>
+                      <ArrowDownToLine size={14} />
+                      <span>立即同步歌单</span>
+                    </button>
+                  </>
                 )}
                 {connection?.configured && !connection?.loggedIn && (
                   <button
@@ -290,6 +320,29 @@ export function SettingsPage({
               <p style={{ fontSize: 'var(--text-sm)', color: 'var(--ink-secondary)', marginBottom: 'var(--sp-4)' }}>
                 {connection.message}
               </p>
+            )}
+
+            {neteaseSync?.lastSyncAt && (
+              <div className="ncm-sync-box" style={{ marginBottom: 'var(--sp-4)' }}>
+                <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                  <span className="field-label">听歌口味同步</span>
+                  <span className="field-hint mono-num" style={{ fontSize: 'var(--text-xs)' }}>
+                    上次：{new Date(neteaseSync.lastSyncAt).toLocaleString('zh-CN')}
+                  </span>
+                </div>
+                {neteaseSync.lastSummary && (
+                  <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
+                    <span className="clean-genre-chip mono-num">收听 +{neteaseSync.lastSummary.newEventsAdded}</span>
+                    <span className="clean-genre-chip mono-num">偏好 +{neteaseSync.lastSummary.newSignalsAdded}</span>
+                    <span className="clean-genre-chip mono-num">转化 +{neteaseSync.lastSummary.newConversions}</span>
+                  </div>
+                )}
+                {neteaseSync.lastSummary?.streamWarnings.length ? (
+                  <div className="ncm-sync-warnings" role="note">
+                    {neteaseSync.lastSummary.streamWarnings.join('；')}
+                  </div>
+                ) : null}
+              </div>
             )}
 
             {settings && (
@@ -467,6 +520,96 @@ export function SettingsPage({
       {/* 2. TASTE SOURCES */}
       {tab === 'taste' && (
         <div className="od-stack" style={{ '--od-gap': '24px' } as React.CSSProperties}>
+          <TasteCalibrationPanel
+            request={request}
+            onPersonalUpdated={onPersonalUpdated}
+            notify={notify}
+            reportError={reportError}
+          />
+
+          <section className="rules-section" aria-labelledby="taste-netease-sync-title">
+            <div className="section-bar">
+              <div className="od-stack" style={{ '--od-gap': '3px' } as React.CSSProperties}>
+                <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
+                  <h2 id="taste-netease-sync-title" className="cjk-heading" style={{ fontSize: 'var(--text-h2)' }}>
+                    网易云听歌同步
+                  </h2>
+                  <span className={`badge ${connection?.loggedIn ? 'badge-pass' : 'badge-excluded'}`}>
+                    {connection?.loggedIn ? '已连接' : '未连接'}
+                  </span>
+                </div>
+                <p className="field-hint" style={{ fontSize: 'var(--text-xs)' }}>
+                  同步红心、最近播放与歌单，自动更新口味。
+                </p>
+              </div>
+              <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
+                {connection?.loggedIn ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!!busy || !!localBusy}
+                    onClick={handleNeteaseTasteSync}
+                  >
+                    {localBusy === 'ncm-taste-sync' ? <LoaderCircle size={13} className="spin" /> : <RefreshCw size={13} />}
+                    <span>{localBusy === 'ncm-taste-sync' ? '同步中…' : '立即同步'}</span>
+                  </button>
+                ) : (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => onTabChange('connect')}>
+                    <span>去连接网易云</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {neteaseSync?.lastSyncAt ? (
+              <div className="od-stack" style={{ '--od-gap': '12px' } as React.CSSProperties}>
+                <div className="learning-metrics-grid">
+                  <div className="learning-metric-box">
+                    <span className="field-hint">上次同步</span>
+                    <strong className="mono-num" style={{ fontSize: '0.84rem' }}>
+                      {new Date(neteaseSync.lastSyncAt).toLocaleString('zh-CN')}
+                    </strong>
+                  </div>
+                  <div className="learning-metric-box">
+                    <span className="field-hint">新增收听 / 偏好 / 转化</span>
+                    <strong className="mono-num">
+                      {neteaseSync.lastSummary
+                        ? `${neteaseSync.lastSummary.newEventsAdded} / ${neteaseSync.lastSummary.newSignalsAdded} / ${neteaseSync.lastSummary.newConversions}`
+                        : '—'}
+                    </strong>
+                  </div>
+                  <div className="learning-metric-box">
+                    <span className="field-hint">已识别专辑</span>
+                    <strong className="mono-num">{neteaseSync.attributions.length} 张</strong>
+                  </div>
+                </div>
+
+                {neteaseSync.lastSummary?.streamWarnings.length ? (
+                  <div className="ncm-sync-warnings" role="note">
+                    {neteaseSync.lastSummary.streamWarnings.join('；')}
+                  </div>
+                ) : null}
+
+                {neteaseSync.attributions.length > 0 && (
+                  <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
+                    {neteaseSync.attributions.slice(0, 10).map((att) => (
+                      <span
+                        key={att.albumKey}
+                        className={`badge ${att.evidence === 'exposure' ? 'badge-excluded' : 'badge-pass'}`}
+                      >
+                        {att.artist}《{att.title}》· {attributionLabel(att.evidence)}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="field-hint" style={{ fontSize: 'var(--text-xs)' }}>
+                尚未同步过，连接网易云后可一键拉取。
+              </p>
+            )}
+          </section>
+
           <section className="rules-section" aria-labelledby="taste-seeds-title">
             <div className="section-bar">
               <h2 id="taste-seeds-title" className="cjk-heading" style={{ fontSize: 'var(--text-h2)' }}>
