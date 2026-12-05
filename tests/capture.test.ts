@@ -13,6 +13,66 @@ import { parseRym } from '../server/sources/parsers.js';
 const rymUrl='https://rateyourmusic.com/charts/top/album/2026/1/';
 const aotyUrl='https://www.albumoftheyear.org/ratings/user-highest-rated/lp/2026/';
 import { rymChart, aotyChart } from './fixtures/charts.js';
+
+const aotyLogAlbumPath='/album/2010013-piss-you-made-me-skin-on-linen.php';
+const aotyLogRow=(scores:string)=>`
+ <div class="albumListRow">
+  <h2 class="albumListTitle"><span class="albumListRank">1.</span> <span class="albumListArtist"><a href="/artist/568723-piss/">PISS</a></span> - <a href="${aotyLogAlbumPath}" itemprop="url">you made me / skin on linen</a></h2>
+  <div class="albumListDate">October 30, 2026</div>
+  ${scores}
+ </div>`;
+const aotyCriticRatingRow='<div class="ratingRow">CRITIC SCORE <span class="rating">96</span> <span class="ratingCount">21 reviews</span></div>';
+const aotyCriticScoreContainer='<div class="albumListScoreContainer"><div class="scoreHeader">CRITIC SCORE</div><div class="scoreValue">96</div><div class="scoreText">21 reviews</div></div>';
+
+describe('AOTY chart score layouts',()=>{
+ it.each([
+  ['4,958',4958,false],
+  ['1.2k',1200,true]
+ ])('captures the logged album with %s user ratings',(votesDisplay,votes,votesApproximate)=>{
+  const userScore=`<div class="ratingRow">USER SCORE <span class="rating">87</span> <span class="ratingCount">${votesDisplay} ratings</span></div>`;
+  const result=parseCapturedPage('aoty',aotyLogRow(aotyCriticRatingRow+userScore),aotyUrl);
+  expect(result).toMatchObject({source:'aoty',pageUrl:aotyUrl,warnings:[]});
+  expect(result.albums).toHaveLength(1);
+  expect(result.albums[0]).toMatchObject({artist:'PISS',title:'you made me / skin on linen',format:'LP',releaseDate:'2026-10-30'});
+  const source=result.albums[0]?.sources[0];
+  expect(source).toMatchObject({source:'aoty',url:new URL(aotyLogAlbumPath,aotyUrl).href,score:87,scale:100,votes,votesDisplay,votesApproximate,collectionMethod:'browser-capture',sourcePageUrl:aotyUrl,status:'ok'});
+  expect(source).not.toHaveProperty('criticScore');
+ });
+
+ it.each([
+  {count:'',votes:null,votesDisplay:''},
+  {count:'4,958',votes:4958,votesDisplay:'4,958'},
+  {count:'4,958 ratings',votes:4958,votesDisplay:'4,958'}
+ ])('captures a single unlabelled score with count "$count"',({count,votes,votesDisplay})=>{
+  const html=aotyLogRow(`<div class="albumListScoreContainer"><div class="scoreValueContainer"><div class="scoreValue">87</div></div>${count?`<div class="scoreText">${count}</div>`:''}</div>`);
+  const source=parseChart('aoty',html,aotyUrl).albums[0]?.sources[0];
+  expect(source).toMatchObject({score:87,votes,votesDisplay,votesApproximate:false});
+  expect(source).not.toHaveProperty('criticScore');
+ });
+
+ it.each([
+  ['labelled rating row',aotyCriticRatingRow],
+  ['labelled score container',aotyCriticScoreContainer],
+  ['unlabelled reviews',aotyCriticScoreContainer.replace('<div class="scoreHeader">CRITIC SCORE</div>','')],
+  ['critic label and reviews beside the score container','<div><div class="scoreHeader">CRITIC SCORE</div><div class="albumListScoreContainer"><div class="scoreValue">96</div></div><div class="scoreText">21 reviews</div></div>']
+ ])('skips a critic-only user-chart row with %s',(_layout,scores)=>{
+  const result=parseChart('aoty',aotyLogRow(scores)+aotyChart,aotyUrl);
+  expect(result.albums.map(album=>album.artist)).toEqual(['Stars']);
+  expect(result.warnings).toHaveLength(1);
+ });
+
+ describe.each(['/ratings/6-highest-rated/2026/1','/must-hear/'])('%s',path=>{
+  it.each([
+   ['rating row',aotyCriticRatingRow],
+   ['score container',aotyCriticScoreContainer]
+  ])('preserves critic fallback for a %s',(_layout,scores)=>{
+   const result=parseChart('aoty',aotyLogRow(scores),new URL(path,aotyUrl).href);
+   expect(result.albums).toHaveLength(1);
+   expect(result.albums[0]?.sources[0]).toMatchObject({score:96,votes:21,votesDisplay:'21',votesApproximate:false,criticScore:96,criticVotes:21});
+  });
+ });
+});
+
 describe('current chart capture',()=>{
  it('extracts one RYM record per release and preserves rounded vote precision',()=>{
   const result=parseChart('rym',rymChart,rymUrl+'?temporary=discard');
