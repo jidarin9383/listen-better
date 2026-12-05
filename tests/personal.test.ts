@@ -785,8 +785,7 @@ describe('personal taste database, imports, feedback and 7+3 discovery', () => {
       const res = await autoCorroborateAlbums(store, {
         fetchImpl: mockFetch,
         catalogDelayMs: 0,
-        musicBrainzDelayMs: 0,
-        lastfmApiKey: null
+        musicBrainzDelayMs: 0
       });
 
       expect(res.mergedDuplicates).toBe(1);

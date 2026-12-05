@@ -31,9 +31,6 @@ export interface CorroborateOptions {
   catalogDelayMs?: number;
   maxMusicBrainzLookups?: number;
   musicBrainzDelayMs?: number;
-  maxLastfmLookups?: number;
-  lastfmDelayMs?: number;
-  lastfmApiKey?: string | null;
   fetchImpl?: typeof fetch;
   now?: Date;
 }
@@ -48,7 +45,6 @@ export interface CorroborationStats {
   musicBrainzMatched?: number;
   reissuesFiltered?: number;
   tagsEnriched?: number;
-  lastfmMatched?: number;
 }
 
 interface CacheEntry<T = unknown> {
@@ -204,34 +200,11 @@ async function lookupDeezerMetadata(
   return { releaseDate, format, ...(coverUrl ? { coverUrl } : {}) };
 }
 
-const LASTFM_KEY = 'lastfm-api-key';
 const MB_RELEASE_GROUP_URL = 'https://musicbrainz.org/ws/2/release-group/';
 const MB_GROUP_SOURCE = /^https:\/\/musicbrainz\.org\/release-group\/([0-9a-f-]{36})\/?$/i;
 const EXCLUDED_MB_SECONDARY_TYPE = /^(?:compilation|live|remix|soundtrack|spokenword|interview|dj-mix|mixtape\/street)$/i;
 const COMMUNITY_TAG_NOISE = /^(?:\d{4}|seen live|albums? i (?:own|have)|favou?rites?|my music|spotify|under \d+ listeners|\d+ albums(?: you must hear.*)?|(?:best|top) (?:\d+ )?albums(?: of .*?)?)$/i;
 const MILLISECONDS_PER_DAY = 86_400_000;
-
-interface LastfmKeyStatus {
-  configured: boolean;
-  source: 'store' | 'env' | 'none';
-}
-
-export function getLastfmApiKeyStatus(store: Store): LastfmKeyStatus {
-  if (store.getValue(LASTFM_KEY)?.trim()) return { configured: true, source: 'store' };
-  if (process.env.LASTFM_API_KEY?.trim()) return { configured: true, source: 'env' };
-  return { configured: false, source: 'none' };
-}
-
-export function getLastfmApiKey(store: Store): string | null {
-  return store.getValue(LASTFM_KEY)?.trim() || process.env.LASTFM_API_KEY?.trim() || null;
-}
-
-export function saveLastfmApiKey(store: Store, input: { apiKey?: string; clear?: boolean }): LastfmKeyStatus {
-  const key = input.apiKey?.trim();
-  if (input.clear) store.deleteValue(LASTFM_KEY);
-  else if (key) store.setValue(LASTFM_KEY, key);
-  return getLastfmApiKeyStatus(store);
-}
 
 interface CommunityTag {
   name?: string;
@@ -355,11 +328,11 @@ async function lookupMusicBrainz(
   return { group, cacheable: true };
 }
 
-function cleanCommunityTags(rows: CommunityTag[], album: Album, secret?: string): string[] {
+function cleanCommunityTags(rows: CommunityTag[], album: Album): string[] {
   const identities = new Set([album.artist, primaryArtistRaw(album.artist), album.title, stripEditionSuffix(album.title)].map(normalizeIdentity));
   const tags = new Map<string, string>();
   for (const row of rows) {
-    if (typeof row?.name !== 'string' || (secret && row.name.toLowerCase().includes(secret.toLowerCase()))) continue;
+    if (typeof row?.name !== 'string') continue;
     const raw = row.name.trim().replace(/\s+/g, ' ').toLowerCase();
     const genre = canonicalizeGenre(raw);
     const key = normalizeIdentity(genre ?? '');
@@ -399,34 +372,6 @@ function applyCommunityTags(album: Album, tags: string[], genreLimit: number, fi
   return true;
 }
 
-async function lookupLastfmTags(album: Album, apiKey: string, fetchImpl: typeof fetch): Promise<string[] | null> {
-  const params = new URLSearchParams({
-    method: 'album.gettoptags',
-    artist: primaryArtistRaw(album.artist),
-    album: album.title,
-    autocorrect: '1',
-    api_key: apiKey,
-    format: 'json'
-  });
-  try {
-    const response = await fetchImpl(`https://ws.audioscrobbler.com/2.0/?${params}`, {
-      headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      redirect: 'error'
-    });
-    if (!response.ok) return null;
-    const data = await response.json() as { error?: unknown; toptags?: { tag?: CommunityTag[] } };
-    const rows = data?.toptags?.tag;
-    if (data?.error || !Array.isArray(rows)) return null;
-    return cleanCommunityTags(rows.filter((tag, index) =>
-      tag?.count == null ? index < 8 : Number(tag.count) >= 15
-    ), album, apiKey);
-  } catch {
-    // Fetch errors may include the request URL and must stay private.
-    return null;
-  }
-}
-
 export async function autoCorroborateAlbums(
   store: Store,
   options: CorroborateOptions = {}
@@ -439,12 +384,9 @@ export async function autoCorroborateAlbums(
   const maxWikidataUrls = options.maxWikidataUrls ?? 25;
   const catalogDelayMs = options.catalogDelayMs ?? 150;
   const maxMusicBrainzLookups = options.maxMusicBrainzLookups ?? (options.maxCatalogLookups === 0 ? 0 : 15);
-  const maxLastfmLookups = options.maxLastfmLookups ?? (options.maxCatalogLookups === 0 ? 0 : 15);
-  const lastfmApiKey = options.lastfmApiKey === undefined ? getLastfmApiKey(store) : options.lastfmApiKey?.trim();
   const tagsEnriched = new Set<string>();
   let musicBrainzMatched = 0;
   let reissuesFiltered = 0;
-  let lastfmMatched = 0;
 
   const settings = store.settings();
   const today = todayInTimezone(settings.schedule.timezone, now);
@@ -622,27 +564,6 @@ export async function autoCorroborateAlbums(
     }
   }
 
-  if (lastfmApiKey && maxLastfmLookups > 0) {
-    const lastfmTargets = albums.filter((a) =>
-      !a.excluded && a.format !== 'Reissue' &&
-      (!a.genres.length || (!a.descriptors?.length && !sourceDescriptors(a).length)) &&
-      !isCachedFresh(`lfm_tags:${a.id}`)
-    ).slice(0, maxLastfmLookups);
-    const delay = options.lastfmDelayMs ?? 250;
-    for (const [index, album] of lastfmTargets.entries()) {
-      if (index > 0 && delay > 0) await sleep(delay);
-      const tags = await lookupLastfmTags(album, lastfmApiKey, fetchImpl);
-      if (!tags) continue;
-      pendingCacheWrites.set(`lfm_tags:${album.id}`, { status: tags.length ? 'ok' : 'not_found', payload: { tags } });
-      if (!tags.length) continue;
-      lastfmMatched++;
-      if (applyCommunityTags(album, tags, 4, !album.genres.length, !album.descriptors?.length && !sourceDescriptors(album).length)) {
-        tagsEnriched.add(album.id);
-        dirtyAlbums = true;
-      }
-    }
-  }
-
   // Wikidata direct RYM (P8392) / AOTY (P7067) release URL lookup for 1-source pending & editorial discovery picks
   const includeExternalUrls = shouldLookupExternalUrls(store, settings.sources.rym || settings.sources.aoty);
   const urlTargets = (includeExternalUrls ? albums : [])
@@ -750,8 +671,6 @@ export async function autoCorroborateAlbums(
       store.saveAlbums(albums);
     }
 
-    db.prepare("DELETE FROM catalog_cache WHERE cache_key GLOB 'lfm_tags:*' AND updated_at <= ?")
-      .run(new Date(nowMs - CACHE_TTL_MS).toISOString());
     const upsertCache = db.prepare(`
       INSERT INTO catalog_cache(cache_key, status, payload_json, updated_at)
       VALUES (?, ?, ?, ?)
@@ -774,7 +693,6 @@ export async function autoCorroborateAlbums(
     directUrlsResolved,
     musicBrainzMatched,
     reissuesFiltered,
-    tagsEnriched: tagsEnriched.size,
-    lastfmMatched
+    tagsEnriched: tagsEnriched.size
   };
 }

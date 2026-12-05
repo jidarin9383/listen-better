@@ -11,7 +11,6 @@ import type { Album } from '../shared/types.js';
 const now = new Date('2026-12-01T00:00:00Z');
 const week = 7 * 86_400_000;
 const mbid = '01234567-89ab-cdef-0123-456789abcdef';
-const key = 'test-only-lastfm-key';
 const album = (overrides: Partial<Album> = {}): Album => ({
   id: 'album', title: 'A Record', artist: 'A Band', releaseDate: '2026-11-15',
   format: 'LP', genres: [], sources: [], excluded: false, ...overrides
@@ -34,11 +33,9 @@ let store: Store;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'listen-better-metadata-'));
   store = new Store(dir);
-  vi.stubEnv('LASTFM_API_KEY', '');
 });
 
 afterEach(() => {
-  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   store.close();
@@ -48,7 +45,7 @@ afterEach(() => {
 const run = (fetchImpl: typeof fetch, options: Parameters<typeof autoCorroborateAlbums>[1] = {}) =>
   autoCorroborateAlbums(store, {
     now, fetchImpl, maxCatalogLookups: 0, maxWikidataUrls: 0,
-    maxMusicBrainzLookups: 15, musicBrainzDelayMs: 0, maxLastfmLookups: 15, lastfmDelayMs: 0,
+    maxMusicBrainzLookups: 15, musicBrainzDelayMs: 0,
     ...options
   });
 const cache = () => store.database.prepare(
@@ -208,87 +205,20 @@ describe('MusicBrainz release groups', () => {
   });
 });
 
-describe('Last.fm community tags and settings', () => {
-  it('does not make requests with no configured key', async () => {
-    store.saveAlbums([album()]);
-    const fetchMock = vi.fn<typeof fetch>();
-    await run(fetchMock, { maxMusicBrainzLookups: 0 });
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
+it('returns 404 for the removed metadata settings route after authentication', async () => {
+  const app = await createApp({ dataDir: dir, scheduler: false });
+  const url = '/api/metadata/lastfm';
+  try {
+    const setup = await app.inject({
+      method: 'POST', url: '/api/setup', payload: { password: 'metadata-route-test-password' }
+    });
+    expect(setup.statusCode).toBe(200);
+    const cookie = String(setup.headers['set-cookie']).split(';')[0]!;
+    const headers = { cookie };
 
-  it('fetches only tags, sanitizes cache contents, and leaves quality decisions unchanged', async () => {
-    const original = album();
-    store.saveAlbums([original]);
-    const fetchMock = vi.fn<typeof fetch>(async () => Response.json({
-      image: [{ '#text': 'https://example.test/cover' }],
-      toptags: { tag: [
-        { name: 'dream pop', count: 40 }, { name: 'DREAM POP', count: 25 },
-        { name: 'seen live', count: 60 }, { name: '2025', count: 55 },
-        { name: 'rare', count: 14 }, { name: key.toUpperCase(), count: 99 }
-      ] }
-    }));
-    const options = { maxMusicBrainzLookups: 0, lastfmApiKey: key };
-    await run(fetchMock, options);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0]!;
-    const parsed = new URL(String(url));
-    expect(parsed.host).toBe('ws.audioscrobbler.com');
-    expect(parsed.searchParams.get('method')).toBe('album.gettoptags');
-    expect(parsed.searchParams.get('api_key')).toBe(key);
-    expect(init?.redirect).toBe('error');
-    const enriched = store.albums()[0]!;
-    expect(enriched).toMatchObject({ genres: ['Dream Pop'], descriptors: ['dream pop'], sources: [] });
-    expect(decide(enriched, store.settings(), '2026-12-01')).toEqual(decide(original, store.settings(), '2026-12-01'));
-    expect(cache()).toMatchObject([{ cache_key: 'lfm_tags:album', status: 'ok', payload_json: '{"tags":["dream pop"]}' }]);
-
-    // Restore missing metadata so the cache, rather than target eligibility, controls the retry.
-    store.saveAlbums([original]);
-    await run(fetchMock, { ...options, now: new Date(+now + week - 1) });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    await run(fetchMock, { ...options, now: new Date(+now + week) });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    await run(fetchMock, { maxMusicBrainzLookups: 0, now: new Date(+now + 2 * week) });
-    expect(cache()).toEqual([]);
-  });
-
-  it.each(['fetch exception', 'API error'] as const)('does not log or cache secrets in a %s', async (failure) => {
-    store.saveAlbums([album()]);
-    const info = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const stats = await run(async (url) => {
-      if (failure === 'fetch exception') throw new Error(String(url));
-      return Response.json({ error: 10, message: key });
-    }, { maxMusicBrainzLookups: 0, lastfmApiKey: key });
-    expect(stats.lastfmMatched).toBe(0);
-    expect(JSON.stringify([stats, cache(), info.mock.calls, warn.mock.calls, error.mock.calls])).not.toContain(key);
-    expect(cache()).toEqual([]);
-  });
-
-  it('requires an authenticated cookie and exposes only none, store, or env status', async () => {
-    const app = await createApp({ dataDir: dir, scheduler: false });
-    const url = '/api/metadata/lastfm';
-    try {
-      const setup = await app.inject({ method: 'POST', url: '/api/setup', payload: { password: 'test-password-only' } });
-      expect(setup.statusCode).toBe(200);
-      const cookie = String(setup.headers['set-cookie']).split(';')[0]!;
-      expect((await app.inject({ url })).statusCode).toBe(401);
-      expect((await app.inject({ method: 'PUT', url, payload: { apiKey: key } })).statusCode).toBe(401);
-      const get = () => app.inject({ url, headers: { cookie } });
-      const put = (payload: object) => app.inject({ method: 'PUT', url, headers: { cookie }, payload });
-      expect((await get()).json()).toEqual({ configured: false, source: 'none' });
-      vi.stubEnv('LASTFM_API_KEY', 'test-only-env-key');
-      expect((await get()).json()).toEqual({ configured: true, source: 'env' });
-      expect((await put({ apiKey: ` ${key} ` })).json()).toEqual({ configured: true, source: 'store' });
-      expect((await get()).json()).toEqual({ configured: true, source: 'store' });
-      const invalid = await put({ apiKey: key.repeat(100) });
-      expect(invalid.statusCode).toBe(400);
-      expect(invalid.body).not.toContain(key);
-      expect((await put({ clear: true })).json()).toEqual({ configured: true, source: 'env' });
-      vi.stubEnv('LASTFM_API_KEY', '');
-      expect((await get()).json()).toEqual({ configured: false, source: 'none' });
-    } finally {
-      await app.close();
-    }
-  });
+    expect((await app.inject({ url, headers })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'PUT', url, headers, payload: { clear: true } })).statusCode).toBe(404);
+  } finally {
+    await app.close();
+  }
 });

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ArrowDownToLine, Check, ChevronRight, Headphones, LoaderCircle, Plus, Radio, RotateCcw, Sparkles, Upload, X } from 'lucide-react';
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -116,77 +116,13 @@ const runStateNames: Record<string, string> = {
 const fmtTime = (iso?: string | null) =>
   iso ? new Date(iso).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
 
-interface LastfmKeyStatus {
-  configured: boolean;
-  source: 'store' | 'env' | 'none';
-}
-
-function MetadataSettings({ request, notify, reportError }: Pick<Props, 'request' | 'notify' | 'reportError'>) {
-  const [status, setStatus] = useState<LastfmKeyStatus | null>(null);
-  const [apiKey, setApiKey] = useState('');
-  const [saving, setSaving] = useState(false);
-  const loadVersion = useRef(0);
-
-  useEffect(() => {
-    let active = true;
-    const version = ++loadVersion.current;
-    request<LastfmKeyStatus>('/metadata/lastfm').then((next) => {
-      if (active && version === loadVersion.current) setStatus(next);
-    }).catch(() => {
-      if (active && version === loadVersion.current) reportError('无法读取 Last.fm 配置状态');
-    });
-    return () => { active = false; };
-  }, [request, reportError]);
-
-  async function save(clear: boolean) {
-    ++loadVersion.current;
-    setSaving(true);
-    try {
-      const next = await request<LastfmKeyStatus>('/metadata/lastfm', clear ? { clear: true } : { apiKey }, 'PUT');
-      ++loadVersion.current;
-      setStatus(next);
-      setApiKey('');
-      notify(clear ? '已清除设置页保存的 Last.fm 密钥。' : '已保存 Last.fm 密钥。');
-    } catch {
-      reportError('无法更新 Last.fm 配置');
-    } finally {
-      setSaving(false);
-    }
-  }
-
+function MetadataSettings() {
   return (
     <section className="rules-section" aria-labelledby="metadata-settings-title">
       <div className="section-bar">
         <h2 id="metadata-settings-title" className="cjk-heading">元数据与风格标签补全</h2>
       </div>
       <p>MusicBrainz 默认启用，无需 API Key。补齐首发日和流派标签，并识别重制、现场与合辑等发行版本。</p>
-      <form className="od-stack" onSubmit={(event) => { event.preventDefault(); if (apiKey.trim() && !saving) void save(false); }}>
-        <label className="form-field">
-          <span className="field-label">Last.fm 个人 API Key（可选）</span>
-          <input
-            type="password"
-            className="input-control"
-            value={apiKey}
-            onChange={(event) => setApiKey(event.target.value)}
-            autoComplete="new-password"
-            maxLength={1024}
-            disabled={saving}
-            aria-describedby="lastfm-key-note"
-          />
-        </label>
-        <p id="lastfm-key-note">请使用自备的个人非商业 API Key。Last.fm 仅补齐社区流派与听感标签，不参与入选评分。</p>
-        <div className="od-cluster">
-          {status && (
-            <span className={`badge ${status.configured ? 'badge-pass' : 'badge-excluded'}`}>
-              {status.source === 'env' ? '由环境变量启用' : status.configured ? '已配置' : '未启用'}
-            </span>
-          )}
-          <button type="submit" className="btn btn-secondary btn-sm" disabled={saving || !apiKey.trim()}>保存</button>
-          <button type="button" className="btn btn-ghost btn-sm" disabled={saving || status?.source !== 'store'} onClick={() => void save(true)}>
-            清除已保存密钥
-          </button>
-        </div>
-      </form>
     </section>
   );
 }
@@ -521,7 +457,7 @@ export function SettingsPage({
             </Collapsible>
           </section>
 
-          <MetadataSettings request={request} notify={notify} reportError={reportError} />
+          <MetadataSettings />
           <PatrolPanel request={request} onTargetsUpdated={onDataUpdated} notify={notify} reportError={reportError} />
           <ExtensionPanel request={request} onChanged={onDataUpdated} notify={notify} reportError={reportError} />
           <TelegramPanel request={request} notify={notify} reportError={reportError} />
