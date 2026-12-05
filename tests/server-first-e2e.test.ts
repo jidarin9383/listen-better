@@ -81,6 +81,19 @@ function patrolFixture(input: Parameters<typeof fetch>[0]): Response {
           <media:group><media:description>${fantanoSummary}
 8/10</media:description></media:group>
         </entry></feed>`);
+    case 'https://www.angrymetalguy.com/category/reviews/feed/':
+      return new Response(`<rss><channel><item><title>Iron Choir – Night Forge Review</title>
+        <link>https://www.angrymetalguy.com/night-forge-review/</link>
+        <description>Rating: 4.0/5.0</description></item></channel></rss>`);
+    case 'https://www.rapreviews.com/feed/':
+      return new Response(`<rss><channel><item><title>Dust Lines :: Side Street</title>
+        <link>https://www.rapreviews.com/2026/11/side-street/</link>
+        <category>Review</category></item></channel></rss>`);
+    case 'https://www.rapreviews.com/2026/11/side-street/':
+      return new Response('<h1>Dust Lines :: Side Street</h1><p>TOTAL Vibes: 8 of 10</p>');
+    case 'https://post-trash.com/news':
+      return new Response(`<rss><channel><item><title>Night Atlas – “Glass Lake” | Album Review</title>
+        <link>http://post-trash.com/news/2026/11/27/glass-lake</link></item></channel></rss>`);
     case 'https://api.listenbrainz.org/1/explore/fresh-releases/':
       return Response.json({ payload: { releases: [{
         release_group_primary_type: 'Album', artist_credit_name: 'Radiohead',
@@ -111,26 +124,27 @@ it('collects, selects, recommends and drafts a monthly playlist without pairing 
     const unpaired = { paired: false, refresh: { enabled: false, detailBackfill: false } };
     expect(await request<ExtensionState>('/api/extension')).toMatchObject(unpaired);
     const { targets } = await request<{ targets: PatrolTarget[] }>('/api/patrol/targets');
-    expect(targets).toHaveLength(9);
+    expect(targets).toHaveLength(12);
     expect(targets.every(({ enabled, transport }) => enabled && transport === 'server')).toBe(true);
     expect(targets.map(({ sourceId }) => sourceId).sort()).toEqual([
-      'bandcamp_daily', 'douban', 'fantano', 'listenbrainz', 'metacritic', 'pitchfork', 'pitchfork', 'stereogum', 'the_quietus'
+      'angry_metal_guy', 'bandcamp_daily', 'douban', 'fantano', 'listenbrainz', 'metacritic',
+      'pitchfork', 'pitchfork', 'post_trash', 'rapreviews', 'stereogum', 'the_quietus'
     ]);
     expect(await request<Album[]>('/api/albums')).toEqual([]);
     await request('/api/personal/favorites', { artist: 'Radiohead' });
 
     const run = await request<RssPatrolRunResult>('/api/patrol/run', { includeRss: true });
-    expect(run).toMatchObject({ targetsChecked: 9, targetsSucceeded: 8, albumsParsed: 8, added: 6 });
-    expect(run.results).toHaveLength(9);
+    expect(run).toMatchObject({ targetsChecked: 12, targetsSucceeded: 11, albumsParsed: 11, added: 8 });
+    expect(run.results).toHaveLength(12);
     expect(run.results.find(({ sourceId }) => sourceId === 'douban')).toMatchObject({
       state: 'challenge', albums: 0, message: expect.stringMatching(/403|限流/)
     });
-    expect(run.results.filter(({ state, albums }) => state === 'ok' && albums === 1)).toHaveLength(8);
+    expect(run.results.filter(({ state, albums }) => state === 'ok' && albums === 1)).toHaveLength(11);
     expect(patrolFetch.mock.calls.some(([url]) => String(url) === bnmDetail)).toBe(true);
 
     const albums = await request<Album[]>('/api/albums');
     expect(albums.map(({ title }) => title).sort()).toEqual([
-      'Blue Current', 'Echo Chamber', 'Far Horizon', 'Glass Lake', 'North Line', 'Open Signal'
+      'Blue Current', 'Echo Chamber', 'Far Horizon', 'Glass Lake', 'Night Forge', 'North Line', 'Open Signal', 'Side Street'
     ]);
     const byTitle = new Map(albums.map((album) => [album.title, album]));
     const selections = [
@@ -151,8 +165,8 @@ it('collects, selects, recommends and drafts a monthly playlist without pairing 
       decision: { status: 'pending', qualifyingSources: ['listenbrainz'] }
     });
     expect(byTitle.get('Glass Lake')).toMatchObject({
-      decision: { status: 'pending', qualifyingSources: expect.arrayContaining(['bandcamp_daily', 'stereogum']) },
-      sources: expect.arrayContaining(['bandcamp_daily', 'stereogum'].map((source) =>
+      decision: { status: 'pending', qualifyingSources: expect.arrayContaining(['bandcamp_daily', 'post_trash', 'stereogum']) },
+      sources: expect.arrayContaining(['bandcamp_daily', 'post_trash', 'stereogum'].map((source) =>
         expect.objectContaining({ source, collectionMethod: 'server-fetch' })
       ))
     });
@@ -263,5 +277,70 @@ it.each(['v2', 'v3'])('migrates legacy radar-only decisions and clears the previ
       vi.useRealTimers();
       rmSync(dataDir, { recursive: true, force: true });
     }
+  }
+});
+
+it.each([1, 2, 3])('adds specialist patrol defaults once when upgrading v%i to v4', async (version) => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'lb-v4-specialists-'));
+  const userTarget: PatrolTarget = {
+    id: 'user-feed', label: 'User Feed', url: 'https://example.com/feed',
+    sourceId: 'custom:example.com', transport: 'rss', parserMode: 'rss', enabled: false, cadence: 'weekly'
+  };
+  const existingSpecialist: PatrolTarget = {
+    id: 'user-amg', label: 'My metal reviews', url: 'https://angrymetalguy.com/category/reviews/feed/',
+    sourceId: 'angry_metal_guy', transport: 'server', parserMode: 'builtin', enabled: false, cadence: 'weekly'
+  };
+  const rapRule = { enabled: false, scoreThreshold: 9, negativeThreshold: 5 };
+  const readState = () => {
+    const store = new Store(dataDir);
+    try {
+      return {
+        version: store.getValue('patrol-server-first-v4'),
+        targets: JSON.parse(store.getValue('patrol-targets') ?? '[]') as PatrolTarget[],
+        settings: store.settings()
+      };
+    } finally {
+      store.close();
+    }
+  };
+  try {
+    const store = new Store(dataDir);
+    try {
+      for (let previous = 1; previous <= version; previous++) {
+        store.setValue(`patrol-server-first-v${previous}`, 'true');
+      }
+      store.setValue('patrol-targets', JSON.stringify(version === 3 ? [userTarget, existingSpecialist] : [userTarget]));
+      const settings = store.settings();
+      store.saveSettings({
+        ...settings, minSources: 3,
+        extraSources: version === 1 ? undefined : { rapreviews: rapRule, 'custom:example.com': { enabled: false } }
+      });
+    } finally {
+      store.close();
+    }
+
+    await (await createApp({ dataDir, scheduler: false })).close();
+    const upgraded = readState();
+    expect(upgraded.version).toBe('true');
+    expect(upgraded.targets).toContainEqual(userTarget);
+    for (const source of ['angry_metal_guy', 'rapreviews', 'post_trash']) {
+      const matches = upgraded.targets.filter(({ sourceId }) => sourceId === source);
+      expect(matches).toHaveLength(1);
+      expect(matches[0]).toMatchObject({ transport: 'server', parserMode: 'builtin' });
+      if (version !== 3 || source !== 'angry_metal_guy') expect(matches[0]?.enabled).toBe(true);
+    }
+    if (version === 3) expect(upgraded.targets).toContainEqual(existingSpecialist);
+    expect(upgraded.settings.minSources).toBe(3);
+    expect(upgraded.settings.extraSources).toMatchObject({
+      angry_metal_guy: { enabled: true, scoreThreshold: 4, negativeThreshold: 2.5 },
+      rapreviews: version === 1 ? { enabled: true, scoreThreshold: 8, negativeThreshold: 6 } : rapRule,
+      post_trash: { enabled: true, countTowardSelection: true },
+      ...(version > 1 ? { 'custom:example.com': { enabled: false } } : {})
+    });
+
+    await (await createApp({ dataDir, scheduler: false })).close();
+    expect(readState()).toEqual(upgraded);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });

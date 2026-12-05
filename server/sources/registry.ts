@@ -14,6 +14,9 @@ export const DEFAULT_SOURCE_CLUSTERS = {
   aoty: { kind: 'community', cluster: 'community_aoty' },
   douban: { kind: 'community', cluster: 'community_douban' },
   sputnikmusic: { kind: 'community', cluster: 'community_sputnik' },
+  angry_metal_guy: { kind: 'critic', cluster: 'critic_metal' },
+  rapreviews: { kind: 'critic', cluster: 'critic_hiphop' },
+  post_trash: { kind: 'editorial', cluster: 'editorial_indie' },
   listenbrainz: { kind: 'personal', cluster: 'personal_radar' },
 } satisfies Record<string, { kind: SourceKind; cluster: string }>;
 
@@ -48,6 +51,27 @@ const PHASE_TWO_PATROL_SOURCES = [
     label: 'The Needle Drop (Fantano) 乐评',
     url: `https://www.youtube.com/feeds/videos.xml?channel_id=${FANTANO_CHANNEL_ID}`,
     description: '采集 The Needle Drop 的专辑乐评与评分'
+  },
+  {
+    id: 'angry_metal_guy',
+    presetId: 'preset-angry-metal-guy',
+    label: 'Angry Metal Guy 专辑乐评',
+    url: 'https://www.angrymetalguy.com/category/reviews/feed/',
+    description: '采集金属与重型音乐专辑评分'
+  },
+  {
+    id: 'rapreviews',
+    presetId: 'preset-rapreviews',
+    label: 'RapReviews 专辑乐评',
+    url: 'https://www.rapreviews.com/feed/',
+    description: '采集嘻哈专辑乐评和评分'
+  },
+  {
+    id: 'post_trash',
+    presetId: 'preset-post-trash',
+    label: 'Post-Trash 专辑精选',
+    url: 'https://post-trash.com/news?format=rss',
+    description: '采集地下独立音乐专辑乐评'
   },
   {
     id: 'listenbrainz',
@@ -195,6 +219,43 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
     chartPatterns: [/^\/feeds\/videos\.xml$/]
   },
   {
+    id: 'angry_metal_guy',
+    ...DEFAULT_SOURCE_CLUSTERS.angry_metal_guy,
+    label: 'AMG',
+    name: 'Angry Metal Guy',
+    role: 'scored',
+    transport: 'server',
+    origin: 'https://www.angrymetalguy.com',
+    scale: 5,
+    defaultThreshold: { score: 4.0, negative: 2.5 },
+    chartPatterns: [/^\/category\/reviews\/feed\/?$/],
+    detailPatterns: [/^\/[^/]+-review\/?$/]
+  },
+  {
+    id: 'rapreviews',
+    ...DEFAULT_SOURCE_CLUSTERS.rapreviews,
+    label: 'RapReviews',
+    name: 'RapReviews',
+    role: 'scored',
+    transport: 'server',
+    origin: 'https://www.rapreviews.com',
+    scale: 10,
+    defaultThreshold: { score: 8.0, negative: 6.0 },
+    chartPatterns: [/^\/feed\/?$/],
+    detailPatterns: [/^\/\d{4}\/\d{1,2}\/(?:\d{1,2}\/)?[^/]+\/?$/]
+  },
+  {
+    id: 'post_trash',
+    ...DEFAULT_SOURCE_CLUSTERS.post_trash,
+    label: 'Post-Trash',
+    name: 'Post-Trash',
+    role: 'editorial',
+    transport: 'server',
+    origin: 'https://post-trash.com',
+    chartPatterns: [/^\/news\/?$/],
+    detailPatterns: [/^\/news\/\d{4}\/\d{1,2}\/\d{1,2}\/[^/]+\/?$/]
+  },
+  {
     id: 'listenbrainz',
     ...DEFAULT_SOURCE_CLUSTERS.listenbrainz,
     label: 'ListenBrainz',
@@ -218,6 +279,8 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
     detailPatterns: [/^\/subject\/\d+\/?$/]
   }
 ];
+
+const SPECIALIST_SOURCE_IDS = new Set(['angry_metal_guy', 'rapreviews', 'post_trash']);
 
 const BY_ID = new Map(BUILTIN_SOURCES.map((s) => [s.id, s]));
 
@@ -266,8 +329,11 @@ export function matchBuiltInSourceByUrl(
     if (!def.origin) continue;
     if (def.id === 'fantano' && u.searchParams.get('channel_id') !== FANTANO_CHANNEL_ID) continue;
     const defOrigin = new URL(def.origin);
+    const isSpecialist = SPECIALIST_SOURCE_IDS.has(def.id);
+    if (isSpecialist && u.port) continue;
     const sameOrigin =
       u.origin === def.origin ||
+      (isSpecialist && normalizedHost.replace(/^www\./, '') === defOrigin.hostname.replace(/^www\./, '')) ||
       (def.id === 'metacritic' && (normalizedHost === 'metacritic.com' || normalizedHost === 'www.metacritic.com')) ||
       (def.id === 'fantano' && normalizedHost === 'youtube.com') ||
       (def.id === 'anydecentmusic' && (normalizedHost === 'anydecentmusic.com' || normalizedHost === 'www.anydecentmusic.com')) ||
@@ -275,7 +341,8 @@ export function matchBuiltInSourceByUrl(
       (def.id === 'the_quietus' && (normalizedHost === 'thequietus.com' || normalizedHost === 'www.thequietus.com'));
     if (!sameOrigin && defOrigin.hostname !== normalizedHost) continue;
 
-    if (def.chartPatterns?.some((p) => p.test(u.pathname))) {
+    if ((def.id !== 'post_trash' || u.searchParams.get('format') === 'rss') &&
+        def.chartPatterns?.some((p) => p.test(u.pathname))) {
       return { sourceId: def.id, kind: 'chart' };
     }
     if (def.detailPatterns?.some((p) => p.test(u.pathname))) {
@@ -394,8 +461,8 @@ export const BUILTIN_PATROL_PRESETS: PatrolPreset[] = [
       parserMode: 'builtin'
     }
   },
-  ...PHASE_TWO_PATROL_SOURCES.map(({ id, label, url, description }): PatrolPreset => ({
-    id: `preset-${id}`,
+  ...PHASE_TWO_PATROL_SOURCES.map(({ id, presetId, label, url, description }): PatrolPreset => ({
+    id: presetId ?? `preset-${id}`,
     label,
     description,
     target: { label, url, sourceId: id, transport: 'server', enabled: true, cadence: 'daily', parserMode: 'builtin' }

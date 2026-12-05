@@ -47,6 +47,8 @@ export function isCanonicalSourceDetailUrl(source: SourceName, url?: string | nu
   if (!url) return false;
   try {
     const parsed = new URL(url);
+    const isSpecialist = ['angry_metal_guy', 'rapreviews', 'post_trash'].includes(source);
+    if (isSpecialist && (parsed.protocol !== 'https:' || parsed.port)) return false;
     if (parsed.username || parsed.password) return false;
     const def = getSourceDefinition(source);
     const expectedOrigin = def?.origin ?? origins[source];
@@ -54,7 +56,7 @@ export function isCanonicalSourceDetailUrl(source: SourceName, url?: string | nu
       const expectedHost = new URL(expectedOrigin).hostname.toLowerCase();
       const actualHost = parsed.hostname.toLowerCase();
       const wwwAliasMatch =
-        ['anydecentmusic', 'stereogum', 'the_quietus'].includes(source) &&
+        (isSpecialist || ['anydecentmusic', 'stereogum', 'the_quietus'].includes(source)) &&
         (actualHost === expectedHost || actualHost === `www.${expectedHost}` || `www.${actualHost}` === expectedHost);
       if (!wwwAliasMatch && actualHost !== expectedHost) return false;
     }

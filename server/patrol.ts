@@ -33,7 +33,8 @@ import { fetchAndParseServerPage, fetchServerAlbumDetail } from './sources/serve
 import type { Store } from './store.js';
 
 const PATROL_TARGETS_KEY = 'patrol-targets';
-const NEW_SERVER_SOURCES = new Set(['metacritic', 'fantano', 'listenbrainz', 'bandcamp_daily']);
+const SPECIALIST_SERVER_SOURCES = new Set(['angry_metal_guy', 'rapreviews', 'post_trash']);
+const NEW_SERVER_SOURCES = new Set(['metacritic', 'fantano', 'listenbrainz', 'bandcamp_daily', ...SPECIALIST_SERVER_SOURCES]);
 const DETAIL_BACKFILL_ORDER = ['pitchfork', 'douban', 'the_quietus', 'stereogum', 'bandcamp_daily'];
 
 const LEGACY_RSS_REPLACEMENTS: Record<string, { url: string; sourceId: string; label: string }> = {
@@ -275,7 +276,7 @@ export class PatrolService {
     return changed;
   }
 
-  migrateToServerFirstTargets(incremental = false): void {
+  migrateToServerFirstTargets(incremental = false, specialistsOnly = false): void {
     const current = this.listTargets();
     const existingPageUrls = new Set(current
       .filter((target) => target.transport !== 'rss' && target.parserMode !== 'rss' && !legacyRssReplacement(target))
@@ -284,7 +285,7 @@ export class PatrolService {
     let upgradedBandcamp = false;
 
     for (const target of current) {
-      if (target.sourceId === 'bandcamp_daily' && target.transport === 'extension') {
+      if (!specialistsOnly && target.sourceId === 'bandcamp_daily' && target.transport === 'extension') {
         next.push({ ...target, transport: 'server', parserMode: 'builtin', enabled: true });
         upgradedBandcamp = true;
         continue;
@@ -329,7 +330,13 @@ export class PatrolService {
     for (const target of DEFAULT_SERVER_PATROL_TARGETS) {
       const isNewSource = NEW_SERVER_SOURCES.has(target.sourceId);
       if (incremental && !isNewSource) continue;
-      if (!serverUrls.has(targetUrlKey(target.url)) && !next.some((existing) => existing.id === target.id)) {
+      if (specialistsOnly && !SPECIALIST_SERVER_SOURCES.has(target.sourceId)) continue;
+      const key = targetUrlKey(target.url);
+      const hasSpecialistTarget = SPECIALIST_SERVER_SOURCES.has(target.sourceId) && next.some((existing) =>
+        existing.sourceId === target.sourceId &&
+        targetUrlKey(existing.url).replace(/^https:\/\/www\./, 'https://') === key.replace(/^https:\/\/www\./, 'https://')
+      );
+      if (!hasSpecialistTarget && !serverUrls.has(key) && !next.some((existing) => existing.id === target.id)) {
         next.push({ ...target });
       }
       if (isNewSource) this.maybeInitExtraSourceSettings(target.sourceId);
@@ -371,7 +378,7 @@ export class PatrolService {
             }
           : {
               enabled: true,
-              countTowardSelection: sourceId === 'listenbrainz' || sourceId === 'bandcamp_daily'
+              countTowardSelection: sourceId === 'listenbrainz' || sourceId === 'bandcamp_daily' || sourceId === 'post_trash'
             }
     };
     this.store.saveSettings({ ...settings, extraSources: nextExtra });

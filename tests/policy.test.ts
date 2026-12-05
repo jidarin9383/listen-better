@@ -267,3 +267,44 @@ describe('observation freshness by collection method', () => {
     expect(isObservationFresh({ ...evidence, observedAt: 'invalid' }, expiresAt)).toBe(false);
   });
 });
+
+describe('P2 specialist evidence', () => {
+  const date = '2026-11-16';
+  const settings = { ...defaultSettings, allowSingleSourceAcclaim: false };
+  const generalCritics = [obs('pitchfork', 8, null), obs('metacritic', 80, 4)];
+
+  it.each([
+    ['angry_metal_guy', 5, 4, 2.5],
+    ['rapreviews', 10, 8, 6]
+  ] as const)('uses %s as an independent critic cluster with inclusive positive and exclusive negative thresholds',
+    (source, scale, positive, negative) => {
+      const observation = (score: number) => ({ ...obs(source, score, null), scale, criticScore: score, criticVotes: 1 });
+      for (const generalist of generalCritics) {
+        expect(decide(album([generalist, observation(positive)]), settings, date)).toMatchObject({
+          status: 'selected', qualifyingSources: [generalist.source, source]
+        });
+        expect(decide(album([generalist, observation(positive - 0.1)]), settings, date).status).toBe('pending');
+        expect(decide(album([generalist, observation(negative)]), settings, date).negativeSources ?? []).toEqual([]);
+        expect(decide(album([generalist, observation(negative - 0.1)]), settings, date)).toMatchObject({
+          status: 'disagreement', negativeSources: [source]
+        });
+      }
+    }
+  );
+
+  it('counts metal and hip-hop critics as different clusters', () => {
+    expect(decide(album([{ ...obs('angry_metal_guy', 4, null), scale: 5 }, obs('rapreviews', 8, null)]), settings, date))
+      .toMatchObject({ status: 'selected', qualifyingSources: ['angry_metal_guy', 'rapreviews'] });
+  });
+
+  it.each([
+    { peers: ['bandcamp_daily'] },
+    { peers: ['stereogum'] },
+    { peers: ['bandcamp_daily', 'stereogum'] }
+  ])('caps Post-Trash with editorial peers $peers at one vote', ({ peers }) => {
+      const sources = ['post_trash', ...peers].map((source) => ({ ...obs(source, null, null), editorialPick: true }));
+      const decision = decide(album(sources), defaultSettings, date);
+      expect(decision.status).toBe('pending');
+      expect(decision.qualifyingSources.toSorted()).toEqual(sources.map(({ source }) => source).sort());
+    });
+});

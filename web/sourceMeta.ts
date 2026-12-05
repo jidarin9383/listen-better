@@ -34,6 +34,36 @@ export const EXTRA_WEB_SOURCES: WebSourceMeta[] = [
     origin: 'https://www.youtube.com'
   },
   {
+    id: 'angry_metal_guy',
+    label: 'AMG',
+    name: 'Angry Metal Guy',
+    role: 'scored',
+    transport: 'server',
+    scale: 5,
+    defaultScore: 4.0,
+    defaultNegative: 2.5,
+    origin: 'https://www.angrymetalguy.com'
+  },
+  {
+    id: 'rapreviews',
+    label: 'RapReviews',
+    name: 'RapReviews',
+    role: 'scored',
+    transport: 'server',
+    scale: 10,
+    defaultScore: 8.0,
+    defaultNegative: 6.0,
+    origin: 'https://www.rapreviews.com'
+  },
+  {
+    id: 'post_trash',
+    label: 'Post-Trash',
+    name: 'Post-Trash',
+    role: 'editorial',
+    transport: 'server',
+    origin: 'https://post-trash.com'
+  },
+  {
     id: 'listenbrainz',
     label: '艺人雷达',
     name: 'ListenBrainz 常听艺人雷达',
@@ -46,7 +76,7 @@ export const EXTRA_WEB_SOURCES: WebSourceMeta[] = [
     label: 'Bandcamp',
     name: 'Bandcamp Daily',
     role: 'editorial',
-    transport: 'extension',
+    transport: 'server',
     origin: 'https://daily.bandcamp.com'
   },
   {

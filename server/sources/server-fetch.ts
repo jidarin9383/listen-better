@@ -15,6 +15,7 @@ import { fetchAndParseListenBrainzRadar } from './listenbrainz.js';
 import { fetchAndParseMetacritic } from './metacritic.js';
 import { CaptureError, isChallenge } from './parsers.js';
 import { matchBuiltInSourceByUrl } from './registry.js';
+import { fetchAndParseAngryMetalGuy, fetchAndParsePostTrash, fetchAndParseRapReviews, fetchRapReviewsDetail } from './specialists.js';
 import { assertSafePublicUrl, resolvePublicAddresses } from './rss.js';
 
 type ServerPageTarget = {
@@ -37,6 +38,7 @@ type ServerFetchOptions = AdapterFetchOptions & {
 
 const MAX_PAGE_BYTES = 4 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
+const RSS_ONLY_DETAIL_ERROR = '该来源通过 RSS 采集乐评，不支持单独抓取专辑详情页';
 const CHALLENGE_SELECTOR =
   '#challenge-form, #challenge-running, #cf-challenge-running, #challenge-stage, .cf-browser-verification, #cf-wrapper, script[src*="/orchestrate/chl_"]';
 
@@ -47,6 +49,7 @@ interface SafePublicResponseOptions {
   fetchImpl?: typeof fetch;
   skipDns?: boolean;
   format?: 'html' | 'rss';
+  allowUrl?: (url: URL) => boolean;
 }
 
 async function readPage(response: Response, maxBytes: number, sizeError: string): Promise<string> {
@@ -155,6 +158,9 @@ export async function fetchSafePublicResponse(url: string, options: SafePublicRe
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       signal.throwIfAborted();
       const currentUrl = await assertSafePublicUrl(nextUrl, { skipDns: true });
+      if (options.allowUrl && !options.allowUrl(currentUrl)) {
+        throw new CaptureError(`${label} 网址不属于该内置来源`);
+      }
       const host = currentUrl.hostname.replace(/^\[|\]$/g, '');
       const addresses = !skipDns && !isIP(host) ? await resolveBeforeDeadline(host, signal) : [];
       signal.throwIfAborted();
@@ -267,10 +273,19 @@ export async function fetchAndParseServerPage(
   options?: ServerFetchOptions
 ): Promise<ChartCapture> {
   const { sourceId, url, parserMode, selectorConfig } = target;
+  if ((sourceId === 'angry_metal_guy' || sourceId === 'post_trash') &&
+      matchBuiltInSourceByUrl(url)?.kind === 'detail') {
+    throw new CaptureError(RSS_ONLY_DETAIL_ERROR);
+  }
   if (parserMode !== 'selector' && parserMode !== 'ai_extract') {
     switch (sourceId) {
       case 'metacritic': return fetchAndParseMetacritic(url, options);
       case 'fantano': return fetchAndParseFantano(url, options);
+      case 'angry_metal_guy': return fetchAndParseAngryMetalGuy(url, options);
+      case 'rapreviews': return matchBuiltInSourceByUrl(url)?.kind === 'detail'
+        ? fetchServerAlbumDetail(sourceId, url, options)
+        : fetchAndParseRapReviews(url, options);
+      case 'post_trash': return fetchAndParsePostTrash(url, options);
       case 'listenbrainz': return fetchAndParseListenBrainzRadar(url, options?.store, options);
     }
   }
@@ -288,12 +303,16 @@ export async function fetchServerAlbumDetail(
   detailUrl: string,
   options?: ServerFetchOptions
 ): Promise<ChartCapture> {
+  if (sourceId === 'angry_metal_guy' || sourceId === 'post_trash') {
+    throw new CaptureError(RSS_ONLY_DETAIL_ERROR);
+  }
   const match = matchBuiltInSourceByUrl(detailUrl);
   if (match?.kind !== 'detail' || match.sourceId !== sourceId) {
     throw new CaptureError('网址不是该内置来源的专辑详情页');
   }
-  const html = await fetchPage(detailUrl, options);
-  const capture = parseCapturedPage(sourceId, html, detailUrl);
+  const capture = sourceId === 'rapreviews'
+    ? await fetchRapReviewsDetail(detailUrl, options)
+    : parseCapturedPage(sourceId, await fetchPage(detailUrl, options), detailUrl);
   if (capture.albums.length !== 1) throw new CaptureError('详情页未解析到单张专辑');
   return markServerCapture(capture, detailUrl);
 }

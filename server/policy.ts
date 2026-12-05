@@ -26,6 +26,9 @@ export const defaultSettings: Settings = {
   extraSources: {
     metacritic: { enabled: true, scoreThreshold: 80, negativeThreshold: 65 },
     fantano: { enabled: true, scoreThreshold: 8, negativeThreshold: 5 },
+    angry_metal_guy: { enabled: true, scoreThreshold: 4.0, negativeThreshold: 2.5 },
+    rapreviews: { enabled: true, scoreThreshold: 8.0, negativeThreshold: 6.0 },
+    post_trash: { enabled: true, countTowardSelection: true },
     douban: { enabled: true, scoreThreshold: 8.0, negativeThreshold: 6.5 },
     bandcamp_daily: { enabled: true, countTowardSelection: true },
     stereogum: { enabled: true, countTowardSelection: true },
@@ -57,6 +60,9 @@ export function effectiveVotes(s:Observation,allowApproximate?:boolean):number {
 }
 const SOURCE_DISPLAY_LABELS: Record<string, string> = {
  aoty: 'AOTY', rym: 'RYM', pitchfork: 'P4K', metacritic: 'MC', fantano: 'Fantano',
+  angry_metal_guy: 'AMG',
+  rapreviews: 'RapReviews',
+  post_trash: 'Post-Trash',
  listenbrainz: '艺人雷达', douban: '豆瓣', stereogum: 'Stereogum', the_quietus: 'Quietus'
 };
 

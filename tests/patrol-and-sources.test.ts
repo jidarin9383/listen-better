@@ -379,7 +379,7 @@ describe('SSRF guard, multi-site parsers, RSS patrol & extensible sources', () =
         }
       });
       expect(spRes.statusCode).toBe(200);
-      expect(spRes.json().targets).toHaveLength(11);
+      expect(spRes.json().targets).toHaveLength(14);
       expect(spRes.json().extension.refresh.targets).toEqual(['https://www.sputnikmusic.com/best/albums/{year}/']);
 
       const runRes = await app.inject({ method: 'POST', url: '/api/patrol/rss/run', headers: { cookie }, payload: {} });
@@ -615,7 +615,7 @@ it('migrates built-ins idempotently and keeps disabled extension, server and RSS
     store.setValue('patrol-targets', JSON.stringify(legacy));
     patrol.migrateToServerFirstTargets();
     const migrated = patrol.listTargets();
-    expect(migrated.filter(({ transport }) => transport === 'server')).toHaveLength(9);
+    expect(migrated.filter(({ transport }) => transport === 'server')).toHaveLength(12);
     expect(migrated).toEqual(expect.arrayContaining([
       { ...legacy[0], enabled: false }, { ...legacy[1], transport: 'server' }, legacy[2]
     ]));
@@ -654,7 +654,10 @@ it('continues to the next server target after 403, 429 and timeout', async () =>
     .mockResolvedValueOnce(new Response(null, { status: 500 }))
     .mockResolvedValueOnce(new Response(doubanChart))
     .mockResolvedValueOnce(Response.json({ data: { items: [] } }))
-    .mockResolvedValueOnce(new Response('<feed/>'));
+    .mockResolvedValueOnce(new Response('<feed/>'))
+    .mockResolvedValueOnce(new Response('<rss><channel/></rss>')) // Angry Metal Guy
+    .mockResolvedValueOnce(new Response('<rss><channel/></rss>')) // RapReviews
+    .mockResolvedValueOnce(new Response('<rss><channel/></rss>')); // Post-Trash
   await withPatrol(fetchImpl, async (patrol, store) => {
     patrol.migrateToServerFirstTargets();
     const summary = await patrol.runServerPatrol({ includeRss: false, detailBackfillLimit: 0 });
@@ -665,8 +668,8 @@ it('continues to the next server target after 403, 429 and timeout', async () =>
         return hostname + pathname;
       })
     );
-    expect(summary).toMatchObject({ targetsChecked: 9, targetsSucceeded: 4, added: 1 });
-    expect(summary.results.map(({ state }) => state)).toEqual(['challenge', 'challenge', 'error', 'error', 'error', 'ok', 'ok', 'ok', 'ok']);
+    expect(summary).toMatchObject({ targetsChecked: 12, targetsSucceeded: 7, added: 1 });
+    expect(summary.results.map(({ state }) => state)).toEqual(['challenge', 'challenge', 'error', 'error', 'error', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok']);
     expect(store.albums()[0]?.sources[0]).toMatchObject({ source: 'douban', collectionMethod: 'server-fetch' });
   });
 });

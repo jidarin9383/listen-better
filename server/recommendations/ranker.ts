@@ -14,6 +14,9 @@ const sourceLabels: Record<string, string> = {
   pitchfork: 'Pitchfork',
   metacritic: 'Metacritic',
   fantano: 'Fantano',
+  angry_metal_guy: 'AMG',
+  rapreviews: 'RapReviews',
+  post_trash: 'Post-Trash',
   listenbrainz: '艺人雷达',
   bandcamp_daily: 'Bandcamp Daily',
   stereogum: 'Stereogum',
@@ -35,6 +38,9 @@ export function formatQualifyingSources(album: Album, sources: SourceName[]): st
         return `${label} ${o.score}${votes != null ? ` (${votes}评)` : ''}`;
       }
       if (name === 'fantano') return `${label} ${o.score}/10`;
+      if (name === 'angry_metal_guy' || name === 'rapreviews') {
+        return `${label} ${formatSourceScore(o.score, o.scale)}/${o.scale}`;
+      }
       return `${label} ${formatSourceScore(o.score, o.scale)}${o.bestNewMusic ? ' BNM' : ''}`;
     })
     .join(' · ');

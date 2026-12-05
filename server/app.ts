@@ -146,14 +146,17 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  const telegram=new TelegramService({store,runner,getExtensionState:()=>extension.state(store.albums()),fetchImpl:options.telegramFetch,enablePolling:options.scheduler!==false});
  const automation=options.scheduler===false?null:new AutomationCoordinator({store,aiClient,reviewQueue,runner,netease,telegram});
  const patrol=new PatrolService(store,extension,{fetchImpl:options.patrolFetch,skipDns:options.skipPatrolDns,llm:aiClient,automation:automation??undefined});
- if(store.getValue('patrol-server-first-v3')!=='true'){
+ if(store.getValue('patrol-server-first-v4')!=='true'){
   store.transaction(()=>{
+   const migratedV3=store.getValue('patrol-server-first-v3')==='true';
    patrol.migrateToServerFirstTargets(
-    store.getValue('patrol-server-first-v1')==='true'||store.getValue('patrol-server-first-v2')==='true'
+    migratedV3||store.getValue('patrol-server-first-v1')==='true'||store.getValue('patrol-server-first-v2')==='true',
+    migratedV3
    );
    store.setValue('patrol-server-first-v1','true');
    store.setValue('patrol-server-first-v2','true');
    store.setValue('patrol-server-first-v3','true');
+   store.setValue('patrol-server-first-v4','true');
   });
  }
  // Re-evaluate libraries even if the patrol v3 migration already ran.
