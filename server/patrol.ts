@@ -33,8 +33,8 @@ import { fetchAndParseServerPage, fetchServerAlbumDetail } from './sources/serve
 import type { Store } from './store.js';
 
 const PATROL_TARGETS_KEY = 'patrol-targets';
-const NEW_SERVER_SOURCES = new Set(['metacritic', 'fantano', 'listenbrainz']);
-const DETAIL_BACKFILL_ORDER = ['pitchfork', 'douban', 'the_quietus', 'stereogum'];
+const NEW_SERVER_SOURCES = new Set(['metacritic', 'fantano', 'listenbrainz', 'bandcamp_daily']);
+const DETAIL_BACKFILL_ORDER = ['pitchfork', 'douban', 'the_quietus', 'stereogum', 'bandcamp_daily'];
 
 const LEGACY_RSS_REPLACEMENTS: Record<string, { url: string; sourceId: string; label: string }> = {
   'https://daily.bandcamp.com/feed': {
@@ -281,8 +281,14 @@ export class PatrolService {
       .filter((target) => target.transport !== 'rss' && target.parserMode !== 'rss' && !legacyRssReplacement(target))
       .map((target) => targetUrlKey(target.url)));
     const next: PatrolTarget[] = [];
+    let upgradedBandcamp = false;
 
     for (const target of current) {
+      if (target.sourceId === 'bandcamp_daily' && target.transport === 'extension') {
+        next.push({ ...target, transport: 'server', parserMode: 'builtin', enabled: true });
+        upgradedBandcamp = true;
+        continue;
+      }
       if (incremental) {
         next.push(target);
         continue;
@@ -328,7 +334,7 @@ export class PatrolService {
       }
       if (isNewSource) this.maybeInitExtraSourceSettings(target.sourceId);
     }
-    if (!incremental || next.length !== current.length) this.saveTargets(next);
+    if (!incremental || upgradedBandcamp || next.length !== current.length) this.saveTargets(next);
     if (!incremental) {
       const refresh = this.extension.refresh();
       this.extension.saveRefresh({ ...refresh, enabled: false, detailBackfill: false });
@@ -365,7 +371,7 @@ export class PatrolService {
             }
           : {
               enabled: true,
-              countTowardSelection: sourceId === 'listenbrainz'
+              countTowardSelection: sourceId === 'listenbrainz' || sourceId === 'bandcamp_daily'
             }
     };
     this.store.saveSettings({ ...settings, extraSources: nextExtra });

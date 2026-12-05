@@ -13,9 +13,9 @@ import type {
 } from '../../shared/personal.js';
 import type { Album, SourceName } from '../../shared/types.js';
 import type { Store } from '../store.js';
-import { decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
+import { countIndependentClusters, decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
 import { normalizeIdentity } from '../sources/parsers.js';
-import { CORE_SOURCE_IDS, getSourceDefinition } from '../sources/registry.js';
+import { CORE_SOURCE_IDS, getSourceCluster, getSourceDefinition, getSourceKind } from '../sources/registry.js';
 import { canonicalizeGenre } from './enrichment.js';
 import { computeTasteModel, DEFAULT_TASTE_WEIGHTS, listAvoidanceOverrides } from './learning.js';
 
@@ -224,15 +224,28 @@ export function scoreAlbumTaste(
 }
 
 export function computeAlbumQualityScore(album: Album, qualifyingSources?: SourceName[]): number {
-  const okSources = (album.sources ?? []).filter((s) => s.status === 'ok');
+  const okSources = (album.sources ?? []).filter((s) => s.status === 'ok' && getSourceKind(s.source) !== 'personal');
   const scored = okSources.filter((s) => s.score !== null && s.scale > 0);
-  const avgNorm = scored.length
-    ? scored.reduce((sum, s) => sum + clamp(s.score! / s.scale, 0, 1), 0) / scored.length
+  const clusterScores = new Map<string, { max: number; metacritic?: number }>();
+  for (const source of scored) {
+    const cluster = getSourceCluster(source.source);
+    const normalized = clamp(source.score! / source.scale, 0, 1);
+    const scores = clusterScores.get(cluster) ?? { max: 0 };
+    scores.max = Math.max(scores.max, normalized);
+    if (source.source === 'metacritic' && (source.votes ?? source.criticVotes ?? 0) >= 4) {
+      scores.metacritic = Math.max(scores.metacritic ?? 0, normalized);
+    }
+    clusterScores.set(cluster, scores);
+  }
+  const avgNorm = clusterScores.size
+    ? [...clusterScores.values()].reduce((sum, scores) => sum + (scores.metacritic ?? scores.max), 0) / clusterScores.size
     : okSources.some((s) => s.editorialPick)
       ? 0.78
       : 0.65;
   const scorePart = clamp(Math.round(((avgNorm - 0.65) / 0.35) * 10), 0, 10);
-  const qualCount = qualifyingSources?.length ?? album.decision?.qualifyingSources.length ?? okSources.length;
+  const qualCount = countIndependentClusters(
+    qualifyingSources ?? album.decision?.qualifyingSources ?? okSources.map((s) => s.source)
+  );
   const consensusPart = qualCount >= 3 ? 5 : qualCount >= 2 ? 3 : 0;
   const bnmOrPick = okSources.some((s) => s.bestNewMusic || s.editorialPick) ? 3 : 0;
   const totalVotes = okSources.reduce((sum, s) => sum + (s.source === 'rym' || s.source === 'aoty' ? s.votes ?? 0 : 0), 0);
@@ -290,6 +303,7 @@ export function computeAlbumFitScore(
     descriptorAffinity: match.descriptorAffinity,
     qualityScore,
     negativePenalty: match.negativePenalty,
+    sourceTrustMultiplier: match.sourceTrustMultiplier,
     matchedArtists: match.matchedArtists.slice(0, 3),
     matchedGenres: match.matchedGenres.slice(0, 4),
     matchedDescriptors: match.matchedDescriptors.slice(0, 3),
@@ -722,8 +736,9 @@ export function buildCorroborationQueue(store: Store, now = new Date(), limit = 
     }
 
     const decision = decide(album, settings, today);
-    if (decision.status !== 'pending' || decision.qualifyingSources.length < 1) continue;
-    if (decision.qualifyingSources.length >= settings.minSources) continue;
+    if (decision.status !== 'pending') continue;
+    const clusterCount = countIndependentClusters(decision.qualifyingSources);
+    if (clusterCount < 1 || clusterCount >= settings.minSources) continue;
 
     const missingSources = enabledSources.filter((source) => {
       const role = getSourceDefinition(source)?.role;
@@ -758,7 +773,7 @@ export function buildCorroborationQueue(store: Store, now = new Date(), limit = 
     .sort(
       (a, b) =>
         b.personalScore - a.personalScore ||
-        b.qualifyingSources.length - a.qualifyingSources.length ||
+        countIndependentClusters(b.qualifyingSources) - countIndependentClusters(a.qualifyingSources) ||
         b.peakScore - a.peakScore ||
         a.album.id.localeCompare(b.album.id)
     )

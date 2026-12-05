@@ -41,10 +41,17 @@ export function parseMetacriticMusicResponse(
   const now = options?.now ?? new Date();
   const observedAt = now.toISOString();
   const earliest = new Date(Date.parse(observedAt.slice(0, 10)) - (options?.maxAgeDays ?? 150) * 86_400_000);
-  const items = (payload as { data?: { items?: (MusicItem | null)[] } } | null)?.data?.items;
+  const data = payload && typeof payload === 'object' && 'data' in payload ? payload.data : null;
+  if (!data || typeof data !== 'object' || !('items' in data) || !Array.isArray(data.items)) {
+    throw new CaptureError('Metacritic 接口返回结构已变化（缺少 data.items 数组），请检查接口兼容性');
+  }
+  const items: (MusicItem | null)[] = data.items;
+  if (items.length > 0 && !items.some((item) => item?.type === 'music-album')) {
+    throw new CaptureError('Metacritic 接口条目结构异常（未识别到 music-album），请检查接口兼容性');
+  }
   const albums = new Map<string, Album>();
 
-  for (const item of Array.isArray(items) ? items : []) {
+  for (const item of items) {
     if (item?.type !== 'music-album') continue;
     const artist = namedEntries(item.artists).join(' & ');
     const title = typeof item.title === 'string' ? item.title.trim() : '';
@@ -89,7 +96,10 @@ export function parseMetacriticMusicResponse(
     });
     if (albums.size === 60) break;
   }
-  return { source: 'metacritic', pageUrl, observedAt, albums: [...albums.values()], warnings: [] };
+  const warnings = items.length && !albums.size
+    ? ['Metacritic 已识别到 music-album 条目，但没有条目通过字段、发行日期或专辑类型筛选']
+    : [];
+  return { source: 'metacritic', pageUrl, observedAt, albums: [...albums.values()], warnings };
 }
 
 export async function fetchAndParseMetacritic(

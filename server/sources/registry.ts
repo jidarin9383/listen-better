@@ -1,6 +1,25 @@
 import type { CoreSourceName, PatrolTarget } from '../../shared/types.js';
 
+export type SourceKind = 'aggregate' | 'critic' | 'editorial' | 'community' | 'personal';
+
+export const DEFAULT_SOURCE_CLUSTERS = {
+  metacritic: { kind: 'aggregate', cluster: 'critic_mainstream' },
+  pitchfork: { kind: 'critic', cluster: 'critic_mainstream' },
+  the_quietus: { kind: 'editorial', cluster: 'critic_mainstream' },
+  anydecentmusic: { kind: 'aggregate', cluster: 'critic_mainstream' },
+  stereogum: { kind: 'editorial', cluster: 'editorial_indie' },
+  bandcamp_daily: { kind: 'editorial', cluster: 'editorial_indie' },
+  fantano: { kind: 'critic', cluster: 'critic_indie' },
+  rym: { kind: 'community', cluster: 'community_rym' },
+  aoty: { kind: 'community', cluster: 'community_aoty' },
+  douban: { kind: 'community', cluster: 'community_douban' },
+  sputnikmusic: { kind: 'community', cluster: 'community_sputnik' },
+  listenbrainz: { kind: 'personal', cluster: 'personal_radar' },
+} satisfies Record<string, { kind: SourceKind; cluster: string }>;
+
 export interface SourceDefinition {
+  kind: SourceKind;
+  cluster: string;
   id: string;
   label: string;
   name: string;
@@ -41,6 +60,7 @@ const PHASE_TWO_PATROL_SOURCES = [
 export const BUILTIN_SOURCES: SourceDefinition[] = [
   {
     id: 'rym',
+    ...DEFAULT_SOURCE_CLUSTERS.rym,
     label: 'RYM',
     name: 'Rate Your Music',
     role: 'scored',
@@ -53,6 +73,7 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
   },
   {
     id: 'aoty',
+    ...DEFAULT_SOURCE_CLUSTERS.aoty,
     label: 'AOTY',
     name: 'Album of the Year',
     role: 'scored',
@@ -65,6 +86,7 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
   },
   {
     id: 'pitchfork',
+    ...DEFAULT_SOURCE_CLUSTERS.pitchfork,
     label: 'P4K',
     name: 'Pitchfork',
     role: 'scored',
@@ -77,10 +99,11 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
   },
   {
     id: 'bandcamp_daily',
+    ...DEFAULT_SOURCE_CLUSTERS.bandcamp_daily,
     label: 'Bandcamp',
     name: 'Bandcamp Daily',
     role: 'editorial',
-    transport: 'extension',
+    transport: 'server',
     origin: 'https://daily.bandcamp.com',
     defaultFeedUrl: 'https://daily.bandcamp.com/feed',
     chartPatterns: [/^\/album-of-the-day\/?$/],
@@ -88,6 +111,7 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
   },
   {
     id: 'stereogum',
+    ...DEFAULT_SOURCE_CLUSTERS.stereogum,
     label: 'Stereogum',
     name: 'Stereogum Album of the Week',
     role: 'editorial',
@@ -102,6 +126,7 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
   },
   {
     id: 'the_quietus',
+    ...DEFAULT_SOURCE_CLUSTERS.the_quietus,
     label: 'Quietus',
     name: 'The Quietus',
     role: 'editorial',
@@ -120,6 +145,7 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
   },
   {
     id: 'sputnikmusic',
+    ...DEFAULT_SOURCE_CLUSTERS.sputnikmusic,
     label: 'Sputnik',
     name: 'Sputnikmusic',
     role: 'scored',
@@ -132,6 +158,7 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
   },
   {
     id: 'anydecentmusic',
+    ...DEFAULT_SOURCE_CLUSTERS.anydecentmusic,
     label: 'ADM',
     name: 'AnyDecentMusic?',
     role: 'scored',
@@ -144,6 +171,7 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
   },
   {
     id: 'metacritic',
+    ...DEFAULT_SOURCE_CLUSTERS.metacritic,
     label: 'Metacritic',
     name: 'Metacritic Music',
     role: 'scored',
@@ -156,6 +184,7 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
   },
   {
     id: 'fantano',
+    ...DEFAULT_SOURCE_CLUSTERS.fantano,
     label: 'Fantano',
     name: 'The Needle Drop',
     role: 'scored',
@@ -167,6 +196,7 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
   },
   {
     id: 'listenbrainz',
+    ...DEFAULT_SOURCE_CLUSTERS.listenbrainz,
     label: 'ListenBrainz',
     name: 'ListenBrainz',
     role: 'editorial',
@@ -176,6 +206,7 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
   },
   {
     id: 'douban',
+    ...DEFAULT_SOURCE_CLUSTERS.douban,
     label: '豆瓣',
     name: '豆瓣音乐',
     role: 'scored',
@@ -194,6 +225,14 @@ export const EXTRA_SOURCE_IDS = BUILTIN_SOURCES.filter((s) => !CORE_SOURCE_IDS.i
 
 export function getSourceDefinition(sourceId: string): SourceDefinition | null {
   return BY_ID.get(sourceId) ?? null;
+}
+
+export function getSourceKind(sourceId: string): SourceKind {
+  return BY_ID.get(sourceId)?.kind ?? 'editorial';
+}
+
+export function getSourceCluster(sourceId: string): string {
+  return BY_ID.get(sourceId)?.cluster ?? (sourceId.startsWith('custom:') ? 'custom' : sourceId);
 }
 
 export function getSourceLabel(sourceId: string): string {
@@ -293,7 +332,7 @@ export const BUILTIN_PATROL_PRESETS: PatrolPreset[] = [
       label: 'Bandcamp Daily 每日专辑',
       url: 'https://daily.bandcamp.com/album-of-the-day',
       sourceId: 'bandcamp_daily',
-      transport: 'extension',
+      transport: 'server',
       enabled: true,
       cadence: 'daily',
       parserMode: 'builtin'

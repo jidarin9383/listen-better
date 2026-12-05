@@ -146,11 +146,25 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  const telegram=new TelegramService({store,runner,getExtensionState:()=>extension.state(store.albums()),fetchImpl:options.telegramFetch,enablePolling:options.scheduler!==false});
  const automation=options.scheduler===false?null:new AutomationCoordinator({store,aiClient,reviewQueue,runner,netease,telegram});
  const patrol=new PatrolService(store,extension,{fetchImpl:options.patrolFetch,skipDns:options.skipPatrolDns,llm:aiClient,automation:automation??undefined});
- if(store.getValue('patrol-server-first-v2')!=='true'){
+ if(store.getValue('patrol-server-first-v3')!=='true'){
   store.transaction(()=>{
-   patrol.migrateToServerFirstTargets(store.getValue('patrol-server-first-v1')==='true');
+   patrol.migrateToServerFirstTargets(
+    store.getValue('patrol-server-first-v1')==='true'||store.getValue('patrol-server-first-v2')==='true'
+   );
    store.setValue('patrol-server-first-v1','true');
    store.setValue('patrol-server-first-v2','true');
+   store.setValue('patrol-server-first-v3','true');
+  });
+ }
+ // Re-evaluate libraries even if the patrol v3 migration already ran.
+ if(store.getValue('policy-independent-clusters-v1')!=='true'){
+  store.transaction(()=>{
+   const settings=store.settings();
+   const today=todayInTimezone(settings.schedule.timezone);
+   const albums=store.albums();
+   if(albums.length)store.saveAlbums(albums.map(a=>({...a,decision:decide(a,settings,today)})));
+   store.setValue('latest-preview','');
+   store.setValue('policy-independent-clusters-v1','true');
   });
  }
  if(store.getValue('albums-normalized-clean-v1')!=='true'){

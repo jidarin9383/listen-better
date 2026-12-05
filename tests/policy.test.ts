@@ -127,10 +127,37 @@ describe('Phase 3 source policy', () => {
   it.each([
     [obs('pitchfork', 8), stereogum],
     [obs('fantano', 8), obs('the_quietus', null, null)],
-    [obs('metacritic', 80, 4), obs('douban', 8, 50)]
-  ])('selects two qualifying sources (%j and %j)', (first, second) => {
+    [obs('metacritic', 80, 4), obs('douban', 8, 50)],
+    [obs('aoty', 85), obs('rym', 3.9)]
+  ])('selects two independent clusters (%j and %j)', (first, second) => {
     expect(decideSources([first, second], {}, noSingle)).toMatchObject({
       status: 'selected', qualifyingSources: [first.source, second.source]
+    });
+  });
+
+  it('counts Metacritic and Pitchfork as one cluster even when both qualify', () => {
+    const sources = [obs('metacritic', 80, 4), obs('pitchfork', 8)];
+    expect(decideSources(sources, {}, noSingle)).toMatchObject({
+      status: 'pending', qualifyingSources: ['metacritic', 'pitchfork']
+    });
+    expect(decideSources(sources)).toMatchObject({
+      status: 'selected', reasons: ['高口碑佳作入选']
+    });
+  });
+
+  it.each(['bandcamp_daily', 'the_quietus'] as const)('caps Stereogum and %s at one editorial vote', (source) => {
+    expect(decideSources([stereogum, obs(source, null, null)], {}, noSingle)).toMatchObject({
+      status: 'pending', qualifyingSources: ['stereogum', source]
+    });
+  });
+
+  it('does not count a custom editorial source as an independent quality vote', () => {
+    const source = 'custom:test';
+    const settings = {
+      ...noSingle, extraSources: { ...noSingle.extraSources, [source]: { enabled: true, countTowardSelection: true } }
+    };
+    expect(decideSources([stereogum, { ...obs(source, null), editorialPick: true }], {}, settings)).toMatchObject({
+      status: 'pending', qualifyingSources: ['stereogum']
     });
   });
 
@@ -151,12 +178,12 @@ describe('Phase 3 source policy', () => {
       status: 'pending', qualifyingSources: ['stereogum']
     });
     const underReviewed = decideSources([obs('metacritic', 55, 3), radar]);
-    expect(underReviewed.status).toBe('selected');
+    expect(underReviewed.status).toBe('pending');
     expect(underReviewed.negativeSources).toBeUndefined();
     expect(decideSources([obs('metacritic', 64, 4)])).toMatchObject({
       status: 'pending', negativeSources: ['metacritic']
     });
-    expect(decideSources([obs('metacritic', 65, 4), radar]).status).toBe('selected');
+    expect(decideSources([obs('metacritic', 65, 4), radar]).status).toBe('pending');
     const settings = {
       ...defaultSettings,
       extraSources: { ...defaultSettings.extraSources, metacritic: { enabled: true, negativeThreshold: 70 } }
@@ -186,11 +213,16 @@ describe('Phase 3 source policy', () => {
     expect(decideSources([obs('douban', 8.2, 1000)]).status).toBe('pending');
   });
 
-  it('admits radar directly but reports a disagreement with an enabled low score', () => {
+  it('requires quality corroboration for radar and reports a disagreement with an enabled low score', () => {
     expect(decideSources([radar], {}, noSingle)).toMatchObject({
-      status: 'selected', qualifyingSources: ['listenbrainz'], reasons: ['常听艺人新专雷达直通']
+      status: 'pending', qualifyingSources: ['listenbrainz'], reasons: ['常听艺人新专，等待质量信号印证']
     });
-    expect(decideSources([radar, stereogum]).reasons).toEqual(['跨站高分入选']);
+    for (const source of [stereogum, obs('pitchfork', 8)]) {
+      expect(decideSources([radar, source], {}, noSingle)).toMatchObject({
+        status: 'selected', qualifyingSources: [source.source, 'listenbrainz'],
+        reasons: ['常听艺人新专雷达 + 质量印证']
+      });
+    }
     for (const low of [obs('pitchfork', 5.5, null), obs('metacritic', 55, 6)]) {
       expect(decideSources([radar, low])).toMatchObject({
         status: 'disagreement', qualifyingSources: ['listenbrainz'], negativeSources: [low.source]

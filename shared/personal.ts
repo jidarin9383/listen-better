@@ -145,6 +145,7 @@ export interface RecommendationBreakdown {
 }
 
 export interface AlbumFitSummary {
+  sourceTrustMultiplier: number;
   score: number;
   tier: 'high' | 'medium' | 'low';
   artistAffinity: number;
