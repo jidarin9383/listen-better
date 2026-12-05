@@ -109,25 +109,42 @@ export function parseChart(source:'rym'|'aoty',html:string,pageUrl:string):Chart
     }
     released=clean(row.find('.albumListDate, .date').first().text());
     const allowCriticFallback=!/^\/ratings\/user-highest-rated\//.test(new URL(page).pathname);
-    const user=row.find('.albumListScoreContainer').filter((_,n)=>clean($(n).find('.scoreHeader').text()).toUpperCase()==='USER SCORE').first();
-    const critic=row.find('.albumListScoreContainer').filter((_,n)=>clean($(n).find('.scoreHeader').text()).toUpperCase()==='CRITIC SCORE').first();
-    const userScoreVal=user.length?clean(user.find('.scoreValue').text()):'';
-    if(/^\d+(?:\.\d+)?$/.test(userScoreVal)){
-     scoreText=userScoreVal;votesDisplay=clean(user.find('.scoreText').text()).replace(/\s+ratings?$/i,'');
-    }else if(allowCriticFallback&&critic.length){
-     isCriticFallback=true;
-     scoreText=clean(critic.find('.scoreValue').text());votesDisplay=clean(critic.find('.scoreText').text()).replace(/\s+reviews?$/i,'');
-    }else if(allowCriticFallback||row.hasClass('albumBlock')){
-     const userRow=row.find('.ratingRow').filter((_,n)=>/user score/i.test($(n).text())).first();
-     const criticRow=row.find('.ratingRow').filter((_,n)=>/critic score/i.test($(n).text())).first();
-     const userRowScore=clean(userRow.find('.rating').first().text());
-     const useCritic=allowCriticFallback&&!(/^\d+(?:\.\d+)?$/.test(userRowScore))&&Boolean(criticRow.length);
-     const targetRow=useCritic?criticRow:userRow;
-     isCriticFallback=useCritic;
-     scoreText=clean(targetRow.find('.rating').first().text()||row.find('.rating').first().text());
-     votesDisplay=clean(targetRow.find('.ratingCount, .scoreText').text()).replace(/[^\d]/g,'');
-    }else{
-     scoreText=clean(user.find('.scoreValue').text());votesDisplay=clean(user.find('.scoreText').text()).replace(/\s+ratings?$/i,'');
+    const scoreContainers=row.find('.albumListScoreContainer');
+    const ratingRows=row.find('.ratingRow');
+    const scoreScope='.albumListScoreContainer, .ratingRow, .scoreValueContainer';
+    const criticText=/critic|review/i;
+    const hasHeader=(node:ReturnType<typeof $>, header:string)=>clean(node.find('.scoreHeader').text()).toUpperCase()===header;
+    const readScore=(nodes:ReturnType<typeof $>,valueSelector='.rating, .scoreValue',votesSelector='.ratingCount, .scoreText')=>{
+     for(const node of nodes.toArray()){
+      const block=$(node);
+      const value=clean(block.find(valueSelector).first().text());
+      if(!/^\d+(?:\.\d+)?$/.test(value)||Number(value)>100)continue;
+      const votes=block.find(votesSelector).first().text().match(/\d[\d,]*(?:\.\d+)?(?:\s*[km]\b)?/i)?.[0]??'';
+      return {value,votes};
+     }
+    };
+    const withoutCriticContext=(node:ReturnType<typeof $>)=>{
+     if(criticText.test(node.text()))return false;
+     if(node.parentsUntil(row,scoreScope).toArray().some(parent=>criticText.test($(parent).text())))return false;
+     // A score wrapper can have its label and vote count as siblings.
+     const siblings=node.siblings().not(`${scoreScope}, .albumListTitle, .albumListArtist, .albumTitle, .artistTitle, a[href*="/album/"]`);
+     const parentText=node.parent().contents().filter((_,n)=>n.type==='text').text();
+     return !criticText.test(siblings.text())&&!criticText.test(parentText);
+    };
+    let rating=readScore(scoreContainers.filter((_,n)=>hasHeader($(n),'USER SCORE')),'.scoreValue','.scoreText')
+     ??readScore(ratingRows.filter((_,n)=>/user\s+score/i.test($(n).text())&&!/critic\s+score/i.test($(n).text())))
+     ??readScore(scoreContainers.filter((_,n)=>withoutCriticContext($(n))&&/\bratings?\b/i.test($(n).find('.scoreText').text())));
+    if(!rating&&!allowCriticFallback){
+     rating=readScore(row.find(scoreScope).filter((_,n)=>withoutCriticContext($(n))));
+    }
+    if(!rating&&allowCriticFallback){
+     rating=readScore(scoreContainers.filter((_,n)=>hasHeader($(n),'CRITIC SCORE')),'.scoreValue','.scoreText')
+      ??readScore(ratingRows.filter((_,n)=>/critic\s+score/i.test($(n).text())));
+     isCriticFallback=Boolean(rating);
+    }
+    if(rating){
+     scoreText=rating.value;
+     votesDisplay=rating.votes;
     }
     const coverEl=row.find('.albumListCover img, .image img, img').first();
     coverUrl=cleanImageUrl(coverEl.attr('data-src')||coverEl.attr('src')||coverEl.attr('srcset'));
