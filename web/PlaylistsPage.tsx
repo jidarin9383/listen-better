@@ -22,6 +22,28 @@ import type { AiSettings, Album, MonthlyAiDraft, Playlist, Settings } from '../s
 import { ListenPlatformBar } from './AlbumActions';
 import type { SettingsTab } from './ForYouPage';
 
+const curationFallbackLabels = new Map([
+  ['monthly_cap_reached', '本月入单名额已满，未调用 AI'],
+  ['weekly_cap_reached', '本周入单配额已满，未调用 AI（下周自动放出新名额）'],
+  ['no_candidates', '本月暂无新的候选专辑，未调用 AI'],
+  ['ai_error', 'AI 策展调用失败，已自动回退本地规则'],
+  ['ai_disabled', '未开启 AI 策展，使用本地规则']
+]);
+
+function getCurrentMonthParts(timezone?: string): { year: string; month: string; day: number } {
+  const options: Intl.DateTimeFormatOptions = { year: 'numeric', month: '2-digit', day: '2-digit' };
+  let parts: Intl.DateTimeFormatPart[];
+  try {
+    parts = new Intl.DateTimeFormat('en-US', timezone ? { ...options, timeZone: timezone } : options).formatToParts();
+  } catch {
+    parts = new Intl.DateTimeFormat('en-US', options).formatToParts();
+  }
+  const year = parts.find((part) => part.type === 'year')!.value;
+  const month = parts.find((part) => part.type === 'month')!.value;
+  const day = Number(parts.find((part) => part.type === 'day')!.value);
+  return { year, month, day };
+}
+
 const editionPalettes = [
   'linear-gradient(150deg, #181A20 0%, #2C1917 65%, #8F2515 100%)',
   'linear-gradient(150deg, #12161F 0%, #1E293B 70%, #334155 100%)',
@@ -32,6 +54,7 @@ const formatDate = (value?: string | null) =>
   value ? new Date(value).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
 
 function formatEngineBadge(aiSettings: AiSettings | null, draft?: MonthlyAiDraft | null): string {
+  if (draft?.engine === 'heuristic') return '本地口碑规则';
   if (draft?.engine === 'ai' && draft.model) {
     const label = draft.provider === 'gemini' ? 'Google Gemini' : draft.provider === 'ollama' ? 'oMLX' : 'OpenAI 兼容';
     return `${label} · ${draft.model}`;
@@ -116,7 +139,11 @@ export function PlaylistsPage({
   const [aiCuratedRule, setAiCuratedRule] = useState(settings?.playlist.aiCurated ?? true);
   const [aiDescRule, setAiDescRule] = useState(settings?.playlist.aiDescription ?? true);
 
-  const [descDraft, setDescDraft] = useState(draft?.description ?? '');
+  const { year, month, day } = getCurrentMonthParts(settings?.schedule?.timezone);
+  const currentMonth = `${year}-${month}`;
+  const currentDraft = draft?.month === currentMonth ? draft : null;
+
+  const [descDraft, setDescDraft] = useState(currentDraft?.description ?? '');
   const [localBusy, setLocalBusy] = useState<string | null>(null);
   const [expandedMonths, setExpandedMonths] = useState<Record<string, boolean>>({});
   const [prunePreviewOpen, setPrunePreviewOpen] = useState(false);
@@ -132,8 +159,8 @@ export function PlaylistsPage({
   }, [settings]);
 
   useEffect(() => {
-    setDescDraft(draft?.description ?? '');
-  }, [draft?.description, draft?.generatedAt]);
+    setDescDraft(currentDraft?.description ?? '');
+  }, [currentDraft?.description, currentDraft?.generatedAt]);
 
   useEffect(() => {
     if (playlists.length > 0 && Object.keys(expandedMonths).length === 0) {
@@ -143,9 +170,24 @@ export function PlaylistsPage({
 
   const albumMap = useMemo(() => new Map(albums.map((a) => [a.id, a])), [albums]);
 
-  const now = new Date();
-  const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  const activePlaylist = playlists.find((p) => p.month === currentMonth) ?? playlists[0] ?? null;
+  const currentPlaylist = playlists.find((p) => p.month === currentMonth);
+  const activePlaylist = currentPlaylist ?? playlists[0] ?? null;
+  const admittedThisMonth = new Set([
+    ...(currentPlaylist?.albumIds ?? []),
+    ...albums.filter((album) => album.admittedMonth === currentMonth).map((album) => album.id)
+  ]).size;
+  const daysInMonth = new Date(Date.UTC(Number(year), Number(month), 0)).getUTCDate();
+  const week = Math.ceil(day / 7);
+  // Mirror the server's cumulative allowance in seven-day blocks.
+  const weeklyAllowance = currentDraft?.weeklyAllowance
+    ?? Math.min(maxAlbums, Math.ceil((maxAlbums * week) / Math.ceil(daysInMonth / 7)));
+  const pacingNote = admittedThisMonth >= maxAlbums
+    ? '本月入单名额已满，暂不新增。'
+    : admittedThisMonth >= weeklyAllowance
+      ? '本周累计配额已用完，下周自动放出新名额。'
+      : '配额按周累计释放，给后续发行留出名额。';
+  const fallbackReason = currentDraft?.fallbackReason;
+  const fallbackNote = fallbackReason ? curationFallbackLabels.get(fallbackReason) : undefined;
   const isOverLimit = Boolean(activePlaylist && activePlaylist.albumIds.length > maxAlbums);
 
   const activePlaylistAlbums = useMemo(() => {
@@ -172,26 +214,26 @@ export function PlaylistsPage({
   };
 
   const handleMoveDraftItem = async (albumId: string, toAdmit: boolean) => {
-    if (!draft) return;
-    const currentAdmittedIds = draft.admitted.map((x) => x.albumId);
+    if (!currentDraft) return;
+    const currentAdmittedIds = currentDraft.admitted.map((x) => x.albumId);
     const nextAdmittedIds = toAdmit
       ? [...new Set([...currentAdmittedIds, albumId])]
       : currentAdmittedIds.filter((id) => id !== albumId);
     await runLocal(`move-${albumId}`, async () => {
       const res = await request<{ draft: MonthlyAiDraft }>('/playlists/draft', {
         admittedIds: nextAdmittedIds,
-        description: descDraft.trim() || draft.description
+        description: descDraft.trim() || currentDraft.description
       }, 'PUT');
       onDraftChange(res.draft);
     });
   };
 
   const handleSaveDraftDescription = async () => {
-    if (!draft) return;
+    if (!currentDraft) return;
     await runLocal('save-desc', async () => {
       const res = await request<{ draft: MonthlyAiDraft }>('/playlists/draft', {
-        admittedIds: draft.admitted.map((x) => x.albumId),
-        description: descDraft.trim() || draft.description
+        admittedIds: currentDraft.admitted.map((x) => x.albumId),
+        description: descDraft.trim() || currentDraft.description
       }, 'PUT');
       onDraftChange(res.draft);
       notify('已保存本月歌单简介修改。');
@@ -199,10 +241,10 @@ export function PlaylistsPage({
   };
 
   const handleRewriteDescription = async () => {
-    if (!draft) return;
+    if (!currentDraft) return;
     await runLocal('rewrite-desc', async () => {
       const res = await request<{ draft: MonthlyAiDraft }>('/playlists/draft/rewrite-description', {
-        albumIds: draft.admitted.map((x) => x.albumId)
+        albumIds: currentDraft.admitted.map((x) => x.albumId)
       });
       onDraftChange(res.draft);
       setDescDraft(res.draft.description);
@@ -211,11 +253,11 @@ export function PlaylistsPage({
   };
 
   const handleSyncConfirmedDraft = async () => {
-    if (!draft) return;
+    if (!currentDraft) return;
     await runLocal('sync-draft', async () => {
       const res = await request<{ mode: 'run' | 'description_updated'; playlist?: Playlist }>('/playlists/draft/sync', {
-        admittedIds: draft.admitted.map((x) => x.albumId),
-        description: descDraft.trim() || draft.description
+        admittedIds: currentDraft.admitted.map((x) => x.albumId),
+        description: descDraft.trim() || currentDraft.description
       });
       await onDataUpdated();
       notify(
@@ -247,7 +289,7 @@ export function PlaylistsPage({
     });
   };
 
-  const newAdmitCount = draft ? draft.admitted.filter((item) => item.decision === 'admit').length : 0;
+  const newAdmitCount = currentDraft ? currentDraft.admitted.filter((item) => item.decision === 'admit').length : 0;
 
   return (
     <>
@@ -274,6 +316,13 @@ export function PlaylistsPage({
             </button>
           )}
         </div>
+      </div>
+
+      <div className="od-stack" style={{ gap: '4px' }}>
+        <strong className="mono-num">
+          本月已收 {admittedThisMonth} / 本周配额 {weeklyAllowance} / 本月上限 {maxAlbums}
+        </strong>
+        <span className="field-hint">{pacingNote}</span>
       </div>
 
       {isOverLimit && activePlaylist && (
@@ -492,18 +541,19 @@ export function PlaylistsPage({
         </Collapsible>
       </section>
 
-      {draft && (
+      {currentDraft && (
         <section className="monthly-draft-card" aria-label="本月 AI 歌单方案工作台">
           <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', '--od-gap': '8px' } as React.CSSProperties}>
             <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
-              <strong style={{ fontSize: 'var(--text-body)' }}>本月方案工作台：《{draft.playlistName}》</strong>
-              <span className={`badge ${draft.engine === 'ai' ? 'badge-pass' : 'badge-split'}`}>
-                {formatEngineBadge(aiSettings, draft)}
+              <strong style={{ fontSize: 'var(--text-body)' }}>本月方案工作台：《{currentDraft.playlistName}》</strong>
+              <span className={`badge ${currentDraft.engine === 'ai' ? 'badge-pass' : 'badge-split'}`}>
+                {formatEngineBadge(aiSettings, currentDraft)}
               </span>
-              {draft.manualOverrides && <span className="badge badge-near">已手动微调</span>}
+              {currentDraft.manualOverrides && <span className="badge badge-near">已手动微调</span>}
             </div>
-            <span className="mono-num field-hint">生成于 {formatDate(draft.generatedAt)}</span>
+            <span className="mono-num field-hint">生成于 {formatDate(currentDraft.generatedAt)}</span>
           </div>
+          {fallbackNote && <p className="field-hint" role="status">{fallbackNote}</p>}
 
           <div className="od-stack" style={{ '--od-gap': '8px' } as React.CSSProperties}>
             <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', '--od-gap': '8px' } as React.CSSProperties}>
@@ -530,7 +580,7 @@ export function PlaylistsPage({
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
-                  disabled={!!localBusy || descDraft.trim() === draft.description.trim()}
+                  disabled={!!localBusy || descDraft.trim() === currentDraft.description.trim()}
                   onClick={() => void handleSaveDraftDescription()}
                 >
                   保存导语修改
@@ -553,10 +603,10 @@ export function PlaylistsPage({
 
           <div className="monthly-decisions-grid">
             <div className="monthly-decision-col">
-              <span className="field-label">拟入单专辑（{draft.admitted.length} 张 / 上限 {maxAlbums} 张）</span>
-              {draft.admitted.length ? (
+              <span className="field-label">拟入单专辑（{currentDraft.admitted.length} 张 / 上限 {maxAlbums} 张）</span>
+              {currentDraft.admitted.length ? (
                 <ul className="monthly-decision-list">
-                  {draft.admitted.map((item) => {
+                  {currentDraft.admitted.map((item) => {
                     const live = albumMap.get(item.albumId);
                     const score = fitScores?.[item.albumId]?.score ?? item.fitScore;
                     const tier = fitScores?.[item.albumId]?.tier ?? (score !== undefined ? (score >= 72 ? 'high' : score >= 48 ? 'medium' : 'low') : undefined);
@@ -596,11 +646,11 @@ export function PlaylistsPage({
               )}
             </div>
 
-            {draft.held.length > 0 && (
+            {currentDraft.held.length > 0 && (
               <div className="monthly-decision-col">
-                <span className="field-label">暂缓 / 候选池（{draft.held.length} 张）</span>
+                <span className="field-label">暂缓 / 候选池（{currentDraft.held.length} 张）</span>
                 <ul className="monthly-decision-list">
-                  {draft.held.map((item) => {
+                  {currentDraft.held.map((item) => {
                     const live = albumMap.get(item.albumId);
                     const score = fitScores?.[item.albumId]?.score ?? item.fitScore;
                     const tier = fitScores?.[item.albumId]?.tier ?? (score !== undefined ? (score >= 72 ? 'high' : score >= 48 ? 'medium' : 'low') : undefined);

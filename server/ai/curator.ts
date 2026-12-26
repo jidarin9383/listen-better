@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { getEffectiveAlbumDescriptors } from '../../shared/review-evidence.js';
 import type { RecommendationItem, RecommendationSet, TastePersona } from '../../shared/personal.js';
 import type { Album } from '../../shared/types.js';
 import type { Store } from '../store.js';
@@ -7,12 +8,19 @@ import { countIndependentClusters } from '../policy.js';
 import { normalizeIdentity } from '../sources/parsers.js';
 import { computeTasteData, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
 import {
-  filterHardAvoidedCandidates,
+  compareScoredCandidates,
   formatQualifyingSources,
   generateRecommendations,
+  getIsoWeekKey,
+  getIsoWeekStart,
+  listRecommendationSets,
+  rankRecommendations,
+  rankWithDeliveryPriority,
+  readPriorWeekDeliveredAlbumIds,
   recordRecommendationImpressions,
   resolveSlotDistribution,
   scoreEligibleCandidates,
+  type RecommendationOptions,
   type ScoredCandidate
 } from '../recommendations/ranker.js';
 import { getAiApiKey, getAiSettings, type LlmClient } from './client.js';
@@ -52,12 +60,7 @@ export function readLatestPersona(store: Store, profileRevision?: string): Taste
 }
 
 function collectDescriptors(album: Album): string[] {
-  return [
-    ...new Set([
-      ...(album.descriptors ?? []),
-      ...(album.sources ?? []).flatMap((s) => s.descriptors ?? [])
-    ])
-  ].slice(0, 10);
+  return getEffectiveAlbumDescriptors(album).slice(0, 10);
 }
 
 export async function getOrCreateTastePersona(
@@ -166,14 +169,7 @@ export async function getOrCreateTastePersona(
 }
 
 function selectAiCandidateWindow(eligible: ScoredCandidate[]): ScoredCandidate[] {
-  const byPref = [...eligible].sort(
-    (a, b) =>
-      b.preferenceScore - a.preferenceScore ||
-      b.fitScore - a.fitScore ||
-      countIndependentClusters(b.qualifyingSources) - countIndependentClusters(a.qualifyingSources) ||
-      b.qualityScore - a.qualityScore ||
-      a.album.id.localeCompare(b.album.id)
-  );
+  const byPref = [...eligible].sort(compareScoredCandidates);
   if (byPref.length <= 26) return byPref;
 
   const topPref = byPref.filter((c) => c.negativePenalty < 25).slice(0, 18);
@@ -181,8 +177,8 @@ function selectAiCandidateWindow(eligible: ScoredCandidate[]): ScoredCandidate[]
   const explorePool = byPref
     .filter((c) => !pickedIds.has(c.album.id) && c.negativePenalty < 35)
     .sort((a, b) => {
-      const scoreA = countIndependentClusters(a.qualifyingSources) * 6 + a.qualityScore - a.negativePenalty - a.exposurePenalty;
-      const scoreB = countIndependentClusters(b.qualifyingSources) * 6 + b.qualityScore - b.negativePenalty - b.exposurePenalty;
+      const scoreA = countIndependentClusters(a.qualifyingSources) * 6 + a.qualityScore - a.negativePenalty;
+      const scoreB = countIndependentClusters(b.qualifyingSources) * 6 + b.qualityScore - b.negativePenalty;
       return scoreB - scoreA || b.fitScore - a.fitScore;
     })
     .slice(0, 8);
@@ -196,7 +192,7 @@ function selectAiCandidateWindow(eligible: ScoredCandidate[]): ScoredCandidate[]
  */
 export async function generateRecommendationsSmart(
   store: Store,
-  options: { preferenceSlots?: number; explorationSlots?: number; now?: Date },
+  options: RecommendationOptions,
   client: LlmClient
 ): Promise<RecommendationSet> {
   const aiSettings = getAiSettings(store);
@@ -204,22 +200,21 @@ export async function generateRecommendationsSmart(
   const taste = computeTasteData(store, now);
 
   if (!aiSettings.enabled || taste.profile.coldStart) {
-    const fallback = generateRecommendations(store, options);
-    return { ...fallback, engine: 'heuristic' };
+    return generateRecommendations(store, { ...options, now });
   }
 
   const { prefLimit, exploreLimit } = resolveSlotDistribution(taste.learning, options);
   const eligible = scoreEligibleCandidates(store, taste, now);
 
   if (!eligible.length) {
-    const emptySet = generateRecommendations(store, options);
-    return { ...emptySet, engine: 'heuristic' };
+    return generateRecommendations(store, { ...options, now });
   }
 
   try {
     const persona = await getOrCreateTastePersona(store, taste, client);
     const reviewsMap = readAiReviewsMap(store);
-    const candidateWindow = selectAiCandidateWindow(eligible);
+    const undelivered = eligible.filter(({ album }) => !options.deprioritizedIds?.has(album.id));
+    const candidateWindow = selectAiCandidateWindow(undelivered.length ? undelivered : eligible);
 
     const candidatePackets = candidateWindow.map((c) => {
       const review = reviewsMap.get(c.album.id);
@@ -235,7 +230,6 @@ export async function generateRecommendationsSmart(
         fitScore: c.fitScore,
         adaptiveScore: c.preferenceScore,
         negativePenalty: c.negativePenalty,
-        exposurePenalty: c.exposurePenalty,
         matchedArtists: c.matchedArtists,
         matchedGenres: c.matchedGenres,
         matchedDescriptors: c.matchedDescriptors,
@@ -249,7 +243,7 @@ export async function generateRecommendationsSmart(
       `请最多选出 ${prefLimit} 张 preference（审美高度契合）和最多 ${exploreLimit} 张 exploration（跨出舒适区但质感可共鸣的探索发现）。`,
       '核心原则：',
       '1. 宁缺毋滥与严格避雷：若候选专辑流派/听感与用户画像或 avoidedGenres/avoidedDescriptors 明显背道而驰，或 negativePenalty >= 20，请标记为 hold，绝不硬塞进 preference！',
-      '2. 参考算法契合度（fitScore）与曝光衰减（exposurePenalty）：优先挑选最可能合用户口味（fitScore 高）且未重复曝光的新候选；matchIndex（0–100 整数）代表综合契合度，请让最喜欢、最契合的专辑分值最高并排在前面。',
+      '2. 参考算法契合度（fitScore）：优先挑选最可能合用户口味的新候选；matchIndex（0–100 整数）代表综合契合度，请让最喜欢、最契合的专辑分值最高并排在前面。',
       '3. 只能使用候选列表中真实存在的 albumId，严禁编造专辑。',
       '4. 同一主艺人最多出现一次。',
       '5. 输出严格 JSON：{ "items": [ { "albumId": "...", "slotType": "preference" | "exploration" | "hold", "matchIndex": 0-100整数, "confidence": "high" | "medium" | "low", "reasons": ["结合用户过往具体艺人、审美画像或声音质感解释为什么适合听这张"] } ] }。'
@@ -272,11 +266,8 @@ export async function generateRecommendationsSmart(
     const byId = new Map(candidateWindow.map((c) => [c.album.id, c]));
     // Feedback and avoidance settings may have changed while awaiting the model.
     const latestTaste = computeTasteData(store, now);
-    const latestAlbums = new Map(store.albums().map((album) => [album.id, album]));
-    const { excluded } = filterHardAvoidedCandidates(
-      store, candidateWindow.map(({ album }) => latestAlbums.get(album.id) ?? album), latestTaste
-    );
-    const excludedIds = new Set(excluded.map(({ album }) => album.id));
+    const latestEligible = scoreEligibleCandidates(store, latestTaste, now);
+    const latestEligibleIds = new Set(latestEligible.map(({ album }) => album.id));
     const primaryArtistKey = (album: Album) => splitArtistNorms(album.artist)[0] ?? normalizeIdentity(album.artist);
     const usedIds = new Set<string>();
     const usedArtists = new Set<string>();
@@ -286,7 +277,7 @@ export async function generateRecommendationsSmart(
     for (const dec of aiDecision.items) {
       if (dec.slotType === 'hold') continue;
       const cand = byId.get(dec.albumId);
-      if (!cand || excludedIds.has(dec.albumId)) continue;
+      if (!cand || !latestEligibleIds.has(dec.albumId)) continue;
       // Hard post-LLM guardrail: never force heavily penalized albums into preference slots.
       if (dec.slotType === 'preference' && cand.negativePenalty >= 25) continue;
       if (cand.negativePenalty >= 35) continue;
@@ -344,7 +335,15 @@ export async function generateRecommendationsSmart(
     prefItems.sort(byMatchDesc);
     exploreItems.sort(byMatchDesc);
 
-    const chosen = [...prefItems, ...exploreItems].map((item, idx) => ({ ...item, rank: idx + 1 }));
+    let chosen = [...prefItems, ...exploreItems].map((item, idx) => ({ ...item, rank: idx + 1 }));
+    if (undelivered.length && undelivered.length < eligible.length && chosen.length < prefLimit + exploreLimit) {
+      const freshCapacity = rankRecommendations(store, taste, now, options, {
+        eligible: undelivered, retained: [], fillVacancies: false
+      }).items.length;
+      if (freshCapacity < prefLimit + exploreLimit) {
+        chosen = rankWithDeliveryPriority(store, latestTaste, now, options, latestEligible, chosen).items;
+      }
+    }
     const notes: string[] = [];
 
     const set: RecommendationSet = {
@@ -370,7 +369,7 @@ export async function generateRecommendationsSmart(
 
     return set;
   } catch (err) {
-    const fallback = generateRecommendations(store, options);
+    const fallback = generateRecommendations(store, { ...options, now });
     const reason = err instanceof Error ? err.message : '未知错误';
     const warning = `AI 策展模型暂不可用（${reason}），本次已自动回退为本地规则推荐。`;
     const updatedSet: RecommendationSet = {
@@ -383,4 +382,79 @@ export async function generateRecommendationsSmart(
       .run(JSON.stringify(updatedSet), updatedSet.id);
     return updatedSet;
   }
+}
+
+const weeklyGenerations = new WeakMap<Store, Promise<RecommendationSet>>();
+
+export async function maintainWeeklyRecommendations(
+  store: Store,
+  options: RecommendationOptions & { forceRegenerate?: boolean },
+  client: LlmClient
+): Promise<RecommendationSet> {
+  const now = options.now ?? new Date();
+  const pending = weeklyGenerations.get(store);
+  if (pending) {
+    await pending.catch(() => undefined);
+    return maintainWeeklyRecommendations(store, { ...options, now }, client);
+  }
+  const timezone = store.settings().schedule.timezone;
+  const latest = listRecommendationSets(store, 1)[0];
+  const sameWeek = latest && getIsoWeekKey(new Date(latest.createdAt), timezone) === getIsoWeekKey(now, timezone);
+  if (!latest || !sameWeek || options.forceRegenerate) {
+    const deprioritizedIds = readPriorWeekDeliveredAlbumIds(store, getIsoWeekStart(now, timezone));
+    const generation = generateRecommendationsSmart(store, { ...options, now, deprioritizedIds }, client);
+    weeklyGenerations.set(store, generation);
+    try {
+      return await generation;
+    } finally {
+      weeklyGenerations.delete(store);
+    }
+  }
+
+  const taste = computeTasteData(store, now);
+  const refillOptions = {
+    ...options,
+    preferenceSlots: options.preferenceSlots ?? latest.preferenceSlots,
+    explorationSlots: options.explorationSlots ?? latest.explorationSlots
+  };
+  const { prefLimit, exploreLimit } = resolveSlotDistribution(taste.learning, refillOptions);
+  const eligible = scoreEligibleCandidates(store, taste, now);
+  const eligibleMap = new Map(eligible.map((candidate) => [candidate.album.id, candidate]));
+  const retained = latest.items.filter(({ album }) => eligibleMap.has(album.id));
+  const retainedIds = new Set(retained.map(({ album }) => album.id));
+  const removedCount = latest.items.length - retained.length;
+  const capacity = prefLimit + exploreLimit;
+  const hadNoCandidates = latest.items.length === 0 && latest.eligibleCount === 0;
+  const refillCount = hadNoCandidates ? capacity : removedCount;
+  const maxItems = Math.min(capacity, retained.length + refillCount);
+  let items = retained;
+  if (retained.length < maxItems && eligible.length > retained.length) {
+    const deprioritizedIds = readPriorWeekDeliveredAlbumIds(store, new Date(now.getTime() + 1).toISOString());
+    const ranked = rankWithDeliveryPriority(
+      store, taste, now, { ...refillOptions, deprioritizedIds }, eligible, retained, true
+    );
+    items = ranked.items.slice(0, maxItems);
+  }
+  const updated = {
+    ...latest,
+    profileRevision: taste.profile.revision,
+    eligibleCount: eligible.length,
+    items: items.map((item, index) => ({
+      ...item,
+      rank: index + 1,
+      breakdown: { ...item.breakdown, exposurePenalty: 0 }
+    }))
+  };
+  store.database
+    .prepare('UPDATE recommendation_sets SET payload_json = ?, profile_revision = ? WHERE id = ?')
+    .run(JSON.stringify(updated), updated.profileRevision, updated.id);
+  const addedItems = updated.items.filter((i) => !retainedIds.has(i.album.id));
+  if (addedItems.length > 0) {
+    recordRecommendationImpressions(store, {
+      ...updated,
+      createdAt: now.toISOString(),
+      items: addedItems
+    });
+  }
+  return updated;
 }

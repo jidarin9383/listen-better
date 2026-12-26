@@ -52,18 +52,67 @@ export function sanitizeReviewSnippets(
   return out;
 }
 
+const normalizeDescriptor = (value: string) => value.trim().toLowerCase();
+
 /**
- * Returns true when at least one source contains captured textual or detail-page descriptor
+ * Computes effective album descriptors by preserving legacy album-level descriptors and
+ * descriptors from `status === 'ok'` sources while dropping stale descriptors that appear
+ * only on failed (`status !== 'ok'`) sources.
+ */
+export function getEffectiveAlbumDescriptors(album: Pick<Album, 'sources' | 'descriptors'>): string[] {
+  const sources = album.sources ?? [];
+  const okSources = sources.filter((s) => s.status === 'ok');
+  const failedSources = sources.filter((s) => s.status !== 'ok');
+
+  const okSourceDescriptors = new Set(
+    okSources
+      .flatMap((s) => s.descriptors ?? [])
+      .map(normalizeDescriptor)
+      .filter(Boolean)
+  );
+  const failedSourceDescriptors = new Set(
+    failedSources
+      .flatMap((s) => s.descriptors ?? [])
+      .map(normalizeDescriptor)
+      .filter(Boolean)
+  );
+
+  const albumDescriptors = (album.descriptors ?? []).filter((d) => {
+    const key = normalizeDescriptor(d);
+    if (!key) return false;
+    return !(failedSourceDescriptors.has(key) && !okSourceDescriptors.has(key));
+  });
+
+  const combined = [
+    ...albumDescriptors,
+    ...okSources.flatMap((s) => s.descriptors ?? [])
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of combined) {
+    const trimmed = raw.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * Returns true when at least one `ok` source contains captured textual or detail-page descriptor
  * evidence, ensuring AI reviews never fabricate sound impressions from chart scores alone.
  */
 export function hasAlbumReviewEvidence(album: Pick<Album, 'sources' | 'descriptors'>): boolean {
-  return (album.sources ?? []).some(
-    (s) =>
-      Boolean(s.editorialSummary?.trim()) ||
-      sanitizeReviewSnippets(s.reviewSnippets, s.source).length > 0 ||
-      (Boolean(s.detailCaptured) &&
-        Boolean((s.descriptors?.length ?? 0) > 0 || (album.descriptors?.length ?? 0) > 0))
-  );
+  const effectiveDescriptors = getEffectiveAlbumDescriptors(album);
+  return (album.sources ?? [])
+    .filter((s) => s.status === 'ok')
+    .some(
+      (s) =>
+        Boolean(s.editorialSummary?.trim()) ||
+        sanitizeReviewSnippets(s.reviewSnippets, s.source).length > 0 ||
+        (Boolean(s.detailCaptured) && effectiveDescriptors.length > 0)
+    );
 }
 
 /** Normalizes single-block AI review fields, removing literal escaped newlines/tabs. */

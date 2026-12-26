@@ -1,13 +1,13 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Check, ChevronRight, Copy, KeyRound, LoaderCircle, Puzzle, Unplug } from 'lucide-react';
+import { Fragment, useEffect, useState } from 'react';
+import { AlertTriangle, Check, ChevronRight, Copy, KeyRound, LoaderCircle, RefreshCw, Unplug } from 'lucide-react';
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
-import { Switch } from '@/components/ui/switch';
 import type { ExtensionState } from '../shared/types';
 import { getWebSourceLabel } from './sourceMeta';
 
 interface Props {
   request<T>(path: string, body?: unknown, method?: string): Promise<T>;
-  onChanged(): Promise<void>;
+  state: ExtensionState | null;
+  onStateUpdated(state: ExtensionState): void;
   notify?: (msg: string) => void;
   reportError?: (msg: string) => void;
 }
@@ -17,49 +17,22 @@ const time = (at?: string) =>
   at ? new Date(at).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '从未';
 const captureTime = (at?: string) => {
   if (!at) return time(at);
-  const days = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 86_400_000));
+  const parsed = Date.parse(at);
+  if (!Number.isFinite(parsed)) return time(at);
+  const days = Math.max(0, Math.floor((Date.now() - parsed) / 86_400_000));
   return `${time(at)}（${days} 天前）`;
 };
 const ONLINE_MS = 65 * 60 * 1000;
 
-function refreshDraft({ refresh }: ExtensionState) {
-  return {
-    enabled: refresh.enabled ?? false,
-    hour: refresh.hour,
-    detailBackfill: refresh.detailBackfill ?? false,
-    detailBatchSize: refresh.detailBatchSize ?? 4
-  };
-}
-
-type RefreshDraft = ReturnType<typeof refreshDraft>;
-
-export function ExtensionPanel({ request, onChanged, notify, reportError }: Props) {
-  const [state, setState] = useState<ExtensionState | null>(null);
+export function ExtensionPanel({ request, state, onStateUpdated, notify, reportError }: Props) {
   const [token, setToken] = useState('');
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState('');
-  const [edits, setEdits] = useState<Partial<RefreshDraft>>({});
   const [busy, setBusy] = useState('');
   const [localError, setLocalError] = useState('');
-  const loadVersion = useRef(0);
-  const draft = state ? { ...refreshDraft(state), ...edits } : undefined;
-
-  const load = useCallback(async () => {
-    const version = ++loadVersion.current;
-    const s = await request<ExtensionState>('/extension');
-    if (version !== loadVersion.current) return;
-    setState(s);
-  }, [request]);
-
-  function editDraft(patch: Partial<RefreshDraft>) {
-    setEdits((prev) => ({ ...prev, ...patch }));
+  async function load() {
+    onStateUpdated(await request<ExtensionState>('/extension'));
   }
-
-  useEffect(() => {
-    void load().catch(() => setLocalError('扩展状态加载失败'));
-    const t = window.setInterval(() => void load().catch(() => {}), 15000);
-    return () => window.clearInterval(t);
-  }, [load]);
 
   async function act(key: string, fn: () => Promise<void>) {
     setBusy(key);
@@ -106,18 +79,27 @@ export function ExtensionPanel({ request, onChanged, notify, reportError }: Prop
           <h2 id="extension-heading" className="cjk-heading" style={{ fontSize: 'var(--text-h2)' }}>
             <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1.5 text-left">
               <ChevronRight className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
-              RYM / AOTY 每周前台精准补抓
+              浏览器扩展与 RYM / AOTY 补抓
             </CollapsibleTrigger>
           </h2>
           <div className="od-cluster">
             {weekly?.isDue && <span className="badge badge-watch">建议本周补抓</span>}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={!!busy}
+              onClick={() => void act('reload', load)}
+            >
+              {busy === 'reload' ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}
+              <span>刷新状态</span>
+            </button>
             <span className={`badge ${!state?.paired ? 'badge-excluded' : online ? 'badge-pass' : 'badge-watch'}`}>
               {!state ? '状态待确认' : !state.paired ? '未配对' : online ? '在线' : '已配对'}
             </span>
           </div>
         </div>
         <p className="field-hint" style={{ margin: 0 }}>
-          在 Chrome 扩展设置页可一键逐页巡检，遇到站点验证时请手动完成。日常访问支持的页面时，扩展也会自动收录。
+          在 Chrome 扩展设置页可一键逐页补抓，遇到站点验证时请手动完成。日常访问支持的页面时，扩展也会自动收录。
         </p>
 
         {weekly && (
@@ -128,13 +110,13 @@ export function ExtensionPanel({ request, onChanged, notify, reportError }: Prop
             {weekly.targets.length > 0 && (
               <details open={weekly.isDue || undefined}>
                 <summary className="cursor-pointer">
-                  待巡检 · 核心榜单 {weekly.chartTargets.length} 页 · 差 1 票候选详情 {weekly.detailTargets.length} 页
+                  待补抓 · 核心榜单 {weekly.chartTargets.length} 页 · 差 1 票候选详情 {weekly.detailTargets.length} 页
                 </summary>
                 <ul className="list-disc pl-5">
                   {weekly.targets.map((item) => (
                     <li key={item.url}>
                       <a className="underline" href={item.url} target="_blank" rel="noreferrer">
-                        {item.kind === 'detail' ? `${item.source.toUpperCase()} · ` : ''}{item.label}
+                        {item.kind === 'detail' ? `${getWebSourceLabel(item.source)} · ` : ''}{item.label}
                       </a>
                     </li>
                   ))}
@@ -174,8 +156,7 @@ export function ExtensionPanel({ request, onChanged, notify, reportError }: Prop
                       void act('revoke', async () => {
                         setToken('');
                         const s = await request<ExtensionState>('/extension/token', undefined, 'DELETE');
-                        ++loadVersion.current;
-                        setState(s);
+                        onStateUpdated(s);
                         notify?.('已解除扩展配对。');
                       })
                     }
@@ -257,92 +238,7 @@ export function ExtensionPanel({ request, onChanged, notify, reportError }: Prop
               </div>
             )}
 
-            {draft && (
-              <Collapsible>
-                <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-secondary-foreground hover:text-foreground">
-                  <ChevronRight className="size-3.5 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
-                  高级：定时自动巡检（默认关闭，不建议开启）
-                </CollapsibleTrigger>
-                <CollapsiblePanel>
-                  <p className="field-hint" style={{ marginBlock: 'var(--sp-3)' }}>
-                    开启后台定时访问或详情补抓后，Chrome 可能弹出 Cloudflare 人机验证。
-                  </p>
-                  <form
-                    className="od-stack"
-                    style={{ '--od-gap': '12px' } as React.CSSProperties}
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      void act('refresh', async () => {
-                        const current = await request<ExtensionState>('/extension');
-                        const s = await request<ExtensionState>(
-                          '/extension/refresh',
-                          { ...refreshDraft(current), ...edits, targets: current.refresh.targets },
-                          'PUT'
-                        );
-                        ++loadVersion.current;
-                        setState(s);
-                        setEdits({});
-                        notify?.('巡检计划已保存。');
-                        await onChanged();
-                      });
-                    }}
-                  >
-                    <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', '--od-gap': '12px' } as React.CSSProperties}>
-                      <label className="toggle-wrap select-none">
-                        <Switch
-                          checked={draft.enabled}
-                          disabled={!!busy}
-                          onCheckedChange={(checked) => editDraft({ enabled: checked })}
-                        />
-                        <span>每日定时巡检榜单（Chrome 开启时后台运行）</span>
-                      </label>
 
-                      {draft.enabled && (
-                        <label className="od-row" style={{ '--od-gap': '8px' } as React.CSSProperties}>
-                          <span className="field-hint">每日运行时间（点）</span>
-                          <input
-                            type="number"
-                            className="input-control mono-num"
-                            style={{ width: '78px', padding: '5px 10px' }}
-                            min={0}
-                            max={23}
-                            required
-                            value={draft.hour}
-                            disabled={!!busy}
-                            onChange={(e) => editDraft({ hour: Number(e.target.value) })}
-                          />
-                        </label>
-                      )}
-                    </div>
-
-                    <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', '--od-gap': '12px' } as React.CSSProperties}>
-                      <div className="od-cluster" style={{ '--od-gap': '10px' } as React.CSSProperties}>
-                        <label className="toggle-wrap select-none">
-                          <Switch
-                            checked={draft.detailBackfill}
-                            disabled={!!busy}
-                            onCheckedChange={(checked) => editDraft({ detailBackfill: checked })}
-                          />
-                          <span>自动补抓详情页乐评、完整评分与封面</span>
-                        </label>
-
-                        {state?.paired && (state.pendingDetailCount ?? 0) > 0 && (
-                          <span className="badge badge-neutral mono-num">
-                            待补抓 {state.pendingDetailCount} 张 · 约{' '}
-                            {Math.ceil(state.pendingDetailCount! / Math.max(1, draft.detailBatchSize))} 轮
-                          </span>
-                        )}
-                      </div>
-
-                      <button type="submit" className="btn btn-primary btn-sm" disabled={!!busy || Object.keys(edits).length === 0}>
-                        {busy === 'refresh' ? <LoaderCircle size={14} className="spin" /> : <Puzzle size={14} />}
-                        <span>保存巡检计划</span>
-                      </button>
-                    </div>
-                  </form>
-                </CollapsiblePanel>
-              </Collapsible>
-            )}
           </div>
         </CollapsiblePanel>
       </Collapsible>

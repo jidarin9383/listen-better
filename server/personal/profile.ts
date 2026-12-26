@@ -18,6 +18,7 @@ import {
   normalizeTasteTerm, resolveAlbumVocabEvidence, resolveGenreTokens, resolveSonicPoleIds,
   type AlbumVocabEvidence, type EvidenceTier, type VocabEvidence
 } from '../../shared/taste-vocab.js';
+import { getEffectiveAlbumDescriptors } from '../../shared/review-evidence.js';
 import type { Album, SourceName } from '../../shared/types.js';
 import type { Store } from '../store.js';
 import { countIndependentClusters, decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
@@ -168,12 +169,7 @@ function parseJsonStringArray(raw: string | null | undefined): string[] {
 }
 
 function collectAlbumDescriptors(album: Album): string[] {
-  return [
-    ...new Set([
-      ...(album.descriptors ?? []),
-      ...(album.sources ?? []).flatMap((s) => s.descriptors ?? [])
-    ].map((d) => d.trim()).filter(Boolean))
-  ];
+  return getEffectiveAlbumDescriptors(album);
 }
 
 function reasonMultipliers(tags: FeedbackReasonTag[]): { artist: number; genre: number; descriptor: number } {
@@ -795,8 +791,8 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
   const eligibleCandidates = albums.filter(
     (a) =>
       !a.excluded &&
-      decide(a, settings, today).status === 'selected' &&
-      a.sources.some((s) => isSourceEnabled(settings, s.source) && s.status === 'ok' && isObservationFresh(s, nowMs))
+      decide(a, settings, today, nowMs).status === 'selected' &&
+      a.sources.some((s) => isSourceEnabled(settings, s.source) && s.status === 'ok' && (!s.observedAt || isObservationFresh(s, nowMs, settings.lookbackDays)))
   );
   const candidatesWithGenres = eligibleCandidates.filter((a) => a.genres.length > 0).length;
   const batchesRow = db.prepare("SELECT COUNT(*) AS count FROM import_batches WHERE status = 'committed'").get() as { count: number };
@@ -1009,12 +1005,12 @@ export function buildCorroborationQueue(store: Store, now = new Date(), limit = 
       continue;
     }
 
-    const decision = decide(album, settings, today);
+    const decision = decide(album, settings, today, nowMs);
     if (decision.status !== 'pending') continue;
     const clusterCount = countIndependentClusters(decision.qualifyingSources);
     const radarOnly = clusterCount === 0 && !decision.negativeSources?.length &&
       decision.qualifyingSources.includes('listenbrainz') &&
-      album.sources.some((o) => o.source === 'listenbrainz' && o.status === 'ok' && isObservationFresh(o, nowMs));
+      album.sources.some((o) => o.source === 'listenbrainz' && o.status === 'ok' && (!o.observedAt || isObservationFresh(o, nowMs, settings.lookbackDays)));
     if (!radarOnly && (clusterCount < 1 || clusterCount >= settings.minSources)) continue;
 
     const clusters = new Set(decision.qualifyingSources.map(getSourceCluster));
@@ -1025,7 +1021,7 @@ export function buildCorroborationQueue(store: Store, now = new Date(), limit = 
       if (clusters.has(getSourceCluster(source)) || (hasEditorial && getSourceKind(source) === 'editorial') ||
         countIndependentClusters([...decision.qualifyingSources, source]) <= clusterCount) return false;
       return !album.sources.some((o) => o.source === source && o.status === 'ok' &&
-        (role === 'editorial' || (!role && o.editorialPick) || o.score !== null) && isObservationFresh(o, nowMs));
+        (role === 'editorial' || (!role && o.editorialPick) || o.score !== null) && (!o.observedAt || isObservationFresh(o, nowMs, settings.lookbackDays)));
     });
     if (!missingSources.length) continue;
 

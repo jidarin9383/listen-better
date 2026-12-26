@@ -1,15 +1,13 @@
 import type { Album, Settings } from '../shared/types.js';
-import { getSourceLabel } from './sources/registry.js';
-const sourceLabels: Record<string, string> = { pitchfork: 'Pitchfork', listenbrainz: '艺人雷达' };
-const sourceLabel = (source: string): string => sourceLabels[source] ?? getSourceLabel(source);
+import { getSharedSourceLabel } from '../shared/sources.js';
 export function generateDescription(albums: Album[], settings?: Pick<Settings,'playlist'>): string {
   const limit = Math.max(0, Math.min(1000, settings?.playlist.descriptionMaxChars ?? 1000));
   const heading = '新专辑精选｜依据公开评分与已核验来源筛选，非试听评价。';
   const rows = albums.map(a => {
     const decision = a.decision?.status === 'selected' ? a.decision : undefined;
-    const qualifying = decision?.qualifyingSources.filter((source) => source !== 'listenbrainz').map(sourceLabel).join('、');
+    const qualifying = decision?.qualifyingSources.filter((source) => source !== 'listenbrainz').map((source) => getSharedSourceLabel(source)).join('、');
     const evidence = a.sources.filter(s => s.status === 'ok').flatMap(s => {
-      const label = sourceLabel(s.source);
+      const label = getSharedSourceLabel(s.source);
       if (s.source === 'listenbrainz') return [`${label} 常听艺人新专`];
       if (s.score === null) return s.editorialPick || a.decision?.qualifyingSources.includes(s.source) ? [`${label} 编辑推荐`] : [];
       const votes = s.source === 'metacritic' ? s.votes ?? s.criticVotes : s.votes;

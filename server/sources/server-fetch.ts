@@ -106,6 +106,67 @@ function pinnedLookup(addresses: LookupAddress[]): LookupFunction {
   };
 }
 
+function proxyEndpoint(value: string): { host: string; port?: number } {
+  const normalized = value.toLowerCase();
+  if (isIP(normalized) === 6) return { host: normalized };
+  const portMatch = /:(\d+)$/.exec(normalized);
+  const host = (portMatch ? normalized.slice(0, portMatch.index) : normalized)
+    .replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  return { host, port: portMatch ? Number(portMatch[1]) : undefined };
+}
+
+function ipv4Number(host: string): number {
+  return host.split('.').reduce((value, octet) => value * 256 + Number(octet), 0);
+}
+
+export function shouldBypassProxy(hostname: string | URL, noProxy?: string): boolean {
+  const { host, port } = typeof hostname === 'string'
+    ? proxyEndpoint(hostname)
+    : { host: proxyEndpoint(hostname.hostname).host, port: Number(hostname.port || (hostname.protocol === 'https:' ? 443 : 80)) };
+  return (noProxy ?? '').split(/[,\s]+/).some((entry) => {
+    if (!entry) return false;
+    const { host: pattern, port: rulePort } = proxyEndpoint(entry);
+    if (rulePort !== undefined && rulePort !== port) return false;
+    if (pattern === '*' || pattern === host) return true;
+    if (pattern.startsWith('.')) return host === pattern.slice(1) || host.endsWith(pattern);
+    const [network, prefix, extra] = pattern.split('/');
+    if (extra !== undefined || !network || !prefix || !/^\d{1,2}$/.test(prefix) ||
+        Number(prefix) > 32 || isIP(host) !== 4 || isIP(network) !== 4) return false;
+    const blockSize = 2 ** (32 - Number(prefix));
+    return Math.floor(ipv4Number(host) / blockSize) === Math.floor(ipv4Number(network) / blockSize);
+  });
+}
+
+export function publicProxyOptions(url: URL): { httpProxy?: string; httpsProxy?: string; noProxy: string } | undefined {
+  const allProxy = process.env.all_proxy || process.env.ALL_PROXY;
+  const httpProxy = process.env.http_proxy || process.env.HTTP_PROXY || allProxy;
+  const httpsProxy = process.env.https_proxy || process.env.HTTPS_PROXY || allProxy;
+  const activeProxy = url.protocol === 'https:' ? (httpsProxy || httpProxy) : httpProxy;
+  if (!activeProxy || shouldBypassProxy(url, process.env.no_proxy || process.env.NO_PROXY)) return undefined;
+  return { httpProxy, httpsProxy, noProxy: '' };
+}
+
+const PUBLIC_REQUEST_CODES = new Set([
+  'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN',
+  'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY'
+]);
+
+function requestErrorDetail(error: unknown): string {
+  if (error && typeof error === 'object') {
+    const outer = error as { code?: unknown; cause?: { code?: unknown } };
+    for (const code of [outer.cause?.code, outer.code]) {
+      if (typeof code !== 'string') continue;
+      if (PUBLIC_REQUEST_CODES.has(code)) return code;
+      if (/^(?:ERR_TLS_|ERR_SSL_|CERT_)/.test(code)) return 'TLS 连接失败';
+      if (code === 'UND_ERR_PRX_TLS' || code === 'UND_ERR_PROXY_TUNNEL') return '代理连接失败';
+    }
+  }
+  return 'fetch failed';
+}
+
 function requestPinned(
   url: URL,
   addresses: LookupAddress[],
@@ -149,9 +210,6 @@ export async function fetchSafePublicResponse(url: string, options: SafePublicRe
   const label = rss ? 'RSS' : '网页';
   const sizeError = `${rss ? 'RSS 响应体积' : '网页响应'}超过 ${maxBytes / (1024 * 1024)} MB 上限`;
   const signal = AbortSignal.timeout(timeoutMs);
-  const allProxy = process.env.all_proxy || process.env.ALL_PROXY;
-  const httpProxy = process.env.http_proxy || process.env.HTTP_PROXY || allProxy;
-  const httpsProxy = process.env.https_proxy || process.env.HTTPS_PROXY || allProxy;
 
   try {
     let nextUrl = url;
@@ -162,16 +220,12 @@ export async function fetchSafePublicResponse(url: string, options: SafePublicRe
         throw new CaptureError(`${label} 网址不属于该内置来源`);
       }
       const host = currentUrl.hostname.replace(/^\[|\]$/g, '');
-      const addresses = !skipDns && !isIP(host) ? await resolveBeforeDeadline(host, signal) : [];
+      const proxyOptions = fetchImpl ? undefined : publicProxyOptions(currentUrl);
+      const addresses = !proxyOptions && !skipDns && !isIP(host) ? await resolveBeforeDeadline(host, signal) : [];
       signal.throwIfAborted();
 
-      // The configured proxy resolves tunneled targets. Any direct connection made by the
-      // dispatcher (e.g. NO_PROXY) instead uses the DNS results already checked for this hop.
-      const dispatcher = !fetchImpl && (httpProxy || httpsProxy) ? new EnvHttpProxyAgent({
-        httpProxy,
-        httpsProxy,
-        ...(!skipDns ? { connect: { lookup: pinnedLookup(addresses) } } : {})
-      }) : undefined;
+      // Proxy routing is decided above. The dispatcher must never silently fall back to an unpinned direct connection.
+      const dispatcher = proxyOptions ? new EnvHttpProxyAgent(proxyOptions) : undefined;
 
       try {
         const requestOptions: RequestInit & { dispatcher?: EnvHttpProxyAgent } = {
@@ -208,9 +262,12 @@ export async function fetchSafePublicResponse(url: string, options: SafePublicRe
       }
     }
   } catch (error) {
-    if (signal.aborted) throw new CaptureError(`${rss ? 'RSS ' : '网页'}请求超时 (${timeoutMs} ms)`);
+    if (signal.aborted || (error instanceof Error && error.name === 'TimeoutError')) {
+      throw new CaptureError(`${rss ? 'RSS ' : '网页'}请求超时 (${timeoutMs} ms)`);
+    }
     if (error instanceof CaptureError) throw error;
-    throw new CaptureError(`${rss ? 'RSS ' : '网页'}请求失败`, { cause: error });
+    const detail = requestErrorDetail(error);
+    throw new CaptureError(`${rss ? 'RSS ' : '网页'}请求失败 (${detail})`);
   }
   throw new CaptureError(`${label} 请求未能完成`);
 }

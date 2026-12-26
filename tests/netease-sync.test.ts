@@ -5,8 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../server/app.js';
 import { NeteaseClient } from '../server/netease.js';
 import { recordAlbumFeedback } from '../server/personal/feedback.js';
-import { getNeteaseSyncStatus, syncNeteaseTaste } from '../server/personal/netease-sync.js';
+import { getNeteaseSyncStatus, readNeteaseListenedAlbumIds, syncNeteaseTaste } from '../server/personal/netease-sync.js';
 import { computeTasteData } from '../server/personal/profile.js';
+import { scoreEligibleCandidates } from '../server/recommendations/ranker.js';
 import { Store } from '../server/store.js';
 import type { Album } from '../shared/types.js';
 
@@ -220,31 +221,67 @@ describe('NetEase taste sync', () => {
   });
 
   it('grades exposure, multi-track coverage, favorites and dated cross-day replay', async () => {
-    store.saveAlbums([candidate]);
+    const qualified: Album = { ...candidate, sources: [{
+      source: 'rym', status: 'ok', score: 4.2, scale: 5, votes: 5000,
+      url: 'https://rateyourmusic.com/release/album/night-atlas/glass-lake/',
+      observedAt: baseline
+    }] };
+    store.saveAlbums([qualified]);
+    const eligibleIds = () => {
+      const now = new Date(nextDay);
+      return scoreEligibleCandidates(store, computeTasteData(store, now), now).map(({ album }) => album.id);
+    };
+    expect(readNeteaseListenedAlbumIds(store).size).toBe(0);
     showCandidate('2026-11-30T15:00:00.000Z');
     const { snapshot } = transport;
     snapshot.songHistory = [lead];
     await sync();
     const evidence = () => getNeteaseSyncStatus(store).attributions[0]?.evidence;
     expect(evidence()).toBe('exposure');
+    expect(eligibleIds()).toContain(candidate.id);
 
     snapshot.songHistory = [lead, second];
     expect(await sync('2026-12-01T13:00:00Z')).toMatchObject({ newConversions: 1 });
     expect(evidence()).toBe('positive_multi_track');
+    expect(readNeteaseListenedAlbumIds(store)).toEqual(new Set([candidate.id]));
+    expect(eligibleIds()).not.toContain(candidate.id);
 
     snapshot.favorites = [{ ...second, liked: true }];
     expect(await sync('2026-12-01T14:00:00Z')).toMatchObject({ newConversions: 0 });
     expect(evidence()).toBe('positive_favorite');
+    expect(readNeteaseListenedAlbumIds(store)).toEqual(new Set([candidate.id]));
+    expect(eligibleIds()).not.toContain(candidate.id);
 
     snapshot.albumHistory = [historyEntry('2026-12-01T14:30:00Z')];
     expect(await sync('2026-12-01T15:00:00Z')).toMatchObject({ newEventsAdded: 1, newConversions: 0 });
     snapshot.albumHistory.push(historyEntry('2026-12-02T10:00:00Z'));
     expect(await sync(nextDay)).toMatchObject({ newEventsAdded: 1, newConversions: 0 });
     expect(evidence()).toBe('positive_cross_day_replay');
+    expect(readNeteaseListenedAlbumIds(store)).toEqual(new Set([candidate.id]));
+    expect(eligibleIds()).not.toContain(candidate.id);
+    recordAlbumFeedback(store, qualified, 'saved');
+    expect(eligibleIds()).toContain(candidate.id);
     const weights = new Map(signals().map(row => [row.context, Number(row.weight)]));
     expect(weights.get('exposure')).toBeLessThan(weights.get('positive_multi_track')!);
     expect(weights.get('positive_multi_track')).toBeLessThan(weights.get('positive_favorite')!);
     expect(weights.get('positive_favorite')).toBeLessThan(weights.get('positive_cross_day_replay')!);
+  });
+
+  it('counts new conversions only after the earliest actual recommendation delivery when present', async () => {
+    store.saveAlbums([candidate]);
+    showCandidate('2026-11-30T15:00:00.000Z');
+    const delivery = store.database.prepare(`
+      INSERT INTO telegram_deliveries (id, album_id, chat_id, kind, delivered_at)
+      VALUES (?, ?, 'chat', ?, ?)
+    `);
+    delivery.run('alert', candidate.id, 'challenge_alert', '2026-12-01T10:00:00.000Z');
+    delivery.run('manual', candidate.id, 'manual_pick', '2026-12-02T15:00:00.000Z');
+    delivery.run('instant', candidate.id, 'instant_pick', '2026-12-02T17:00:00.000Z');
+    await sync();
+    transport.snapshot.albumHistory = [historyEntry('2026-12-02T10:00:00Z')];
+    expect(await sync(nextDay)).toMatchObject({ newConversions: 0 });
+    transport.snapshot.albumHistory.push(historyEntry('2026-12-02T16:00:00Z'));
+    expect(await sync('2026-12-02T16:30:00Z')).toMatchObject({ newConversions: 1 });
   });
 
   it('recognizes cross-day replay when both exact plays arrive in one post-baseline pull', async () => {

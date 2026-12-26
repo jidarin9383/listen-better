@@ -1,5 +1,9 @@
+import { getSharedSourceLabel } from '../shared/sources.js';
+import { BUILTIN_SOURCES } from '../server/sources/registry.js';
 import { describe, it, expect } from 'vitest';
-import { decide, defaultSettings, albumId, isObservationFresh } from '../server/policy.js';
+import { decide, defaultSettings, albumId, isObservationFresh, recoverExpiredObservations, computeWeeklyPlaylistAllowance } from '../server/policy.js';
+import { generateDescription } from '../server/reasons.js';
+import { formatQualifyingSources } from '../server/recommendations/ranker.js';
 import type { Album, Observation } from '../shared/types.js';
 
 const obs = (source: Observation['source'], score: number | null, votes: number | null = 500): Observation => ({
@@ -253,18 +257,80 @@ describe('Phase 3 source policy', () => {
   });
 });
 
-describe('observation freshness by collection method', () => {
-  it.each([
-    ['server-fetch', 90 * 86_400_000],
-    ['browser-capture', 30 * 86_400_000],
-    ['rss-feed', 30 * 86_400_000],
-    [undefined, 6 * 3_600_000]
-  ] as const)('expires %s exactly at its time limit', (collectionMethod, ttl) => {
-    const evidence = { ...obs('pitchfork', 8), ...(collectionMethod && { collectionMethod }) };
-    const expiresAt = Date.parse(evidence.observedAt) + ttl;
+describe('observation freshness', () => {
+  it.each(['server-fetch', 'browser-capture', 'rss-feed', undefined] as const)('expires %s at 90 days', (collectionMethod) => {
+    const evidence = { ...obs('pitchfork', 8), collectionMethod };
+    const expiresAt = Date.parse(evidence.observedAt) + 90 * 86_400_000;
     expect(isObservationFresh(evidence, expiresAt - 1)).toBe(true);
     expect(isObservationFresh(evidence, expiresAt)).toBe(false);
     expect(isObservationFresh({ ...evidence, observedAt: 'invalid' }, expiresAt)).toBe(false);
+  });
+
+  it('filters evidence at the configured window without changing source status', () => {
+    const evidence: Observation = {
+      ...obs('rym', 3.8), collectionMethod: 'browser-capture', observedAt: '2026-11-30T23:59:59.999Z'
+    };
+    const record = album([evidence]);
+    expect(decide(record, defaultSettings, '2026-12-31').status).toBe('selected');
+    const settings = { ...defaultSettings, lookbackDays: 31 };
+    record.releaseDate = '2026-12-15';
+    const expiresAt = Date.parse('2026-12-31T23:59:59.999Z');
+    expect(decide(record, settings, '2026-12-31').status).toBe('selected');
+    expect(decide(record, settings, '2026-12-31', expiresAt - 1).status).toBe('selected');
+    expect(decide(record, settings, '2026-12-31', expiresAt).status).toBe('pending');
+    expect(evidence.status).toBe('ok');
+    expect(decide(album([{ ...evidence, observedAt: '' }]), defaultSettings, '2026-12-31').status).toBe('selected');
+  });
+
+  it('recovers only fresh expiry errors, preserves other notes, and is idempotent', () => {
+    const now = Date.parse('2026-12-31T12:00:00Z');
+    const input = album([
+      { ...obs('aoty', 85), status: 'error', notes: '原始备注。 评分记录已超过有效期，需重新采集。' },
+      { ...obs('rym', 3.8), status: 'error', notes: '浏览器收录记录已超过 7 天有效期，需重新核验。' },
+      { ...obs('pitchfork', 8), status: 'error', notes: '评分记录已超过有效期。', observedAt: '2026-09-01' },
+      { ...obs('metacritic', 90), status: 'error', notes: '采集失败' }
+    ]);
+    const first = recoverExpiredObservations([input], defaultSettings, now);
+    expect(first.recoveredCount).toBe(2);
+    expect(first.albums[0]?.decision?.qualifyingSources).toEqual(['aoty', 'rym']);
+    expect(first.albums[0]?.sources.map(({ status, notes }) => [status, notes])).toEqual([
+      ['ok', '原始备注。'], ['ok', undefined], ['error', '评分记录已超过有效期。'], ['error', '采集失败']
+    ]);
+    expect(input.sources.every(({ status }) => status === 'error')).toBe(true);
+    expect(recoverExpiredObservations(first.albums, defaultSettings, now)).toEqual({
+      albums: first.albums, recoveredCount: 0
+    });
+  });
+
+  it('recovers the legacy English expiry note written by source refresh', () => {
+    const input = album([{
+      ...obs('aoty', 85), status: 'error',
+      notes: 'Observation is older than the 6h refresh window; retained as historical evidence until reverified.'
+    }]);
+    const now = Date.parse('2026-12-31T12:00:00Z');
+    const first = recoverExpiredObservations([input], defaultSettings, now);
+    expect(first.recoveredCount).toBe(1);
+    expect(first.albums[0]?.sources[0]).toMatchObject({ status: 'ok', notes: undefined });
+    expect(recoverExpiredObservations(first.albums, defaultSettings, now).recoveredCount).toBe(0);
+  });
+});
+
+describe('weekly playlist allowance', () => {
+  it.each([
+    ['01', 1, 3], ['07', 1, 3], ['08', 2, 5], ['15', 3, 8], ['22', 4, 10], ['29', 5, 12], ['31', 5, 12]
+  ] as const)('allows the cumulative January quota on day %s', (day, week, allowance) => {
+    expect(computeWeeklyPlaylistAllowance(`2027-01-${day}`, 12)).toEqual({ week, weeksInMonth: 5, allowance });
+  });
+
+  it.each([
+    ['2027-02-07', 1, 4, 3],
+    ['2027-02-08', 2, 4, 6],
+    ['2027-02-15', 3, 4, 9],
+    ['2027-02-28', 4, 4, 12],
+    ['2027-01-31', 5, 5, 12]
+  ] as const)('caps monthly allowances on %s', (date, week, weeksInMonth, allowance) => {
+    expect(computeWeeklyPlaylistAllowance(date, 12)).toEqual({ week, weeksInMonth, allowance });
+    expect(computeWeeklyPlaylistAllowance(date, 1)).toEqual({ week, weeksInMonth, allowance: 1 });
   });
 });
 
@@ -307,4 +373,92 @@ describe('P2 specialist evidence', () => {
       expect(decision.status).toBe('pending');
       expect(decision.qualifyingSources.toSorted()).toEqual(sources.map(({ source }) => source).sort());
     });
+});
+
+it('keeps short policy labels alongside full source names and safe fallbacks', () => {
+  const expectedSourceLabels: Record<string, { short: string; display: string }> = {
+    aoty: { short: 'AOTY', display: 'AOTY' },
+    rym: { short: 'RYM', display: 'RYM' },
+    pitchfork: { short: 'P4K', display: 'Pitchfork' },
+    metacritic: { short: 'MC', display: 'Metacritic' },
+    fantano: { short: 'Fantano', display: 'Fantano' },
+    angry_metal_guy: { short: 'AMG', display: 'Angry Metal Guy' },
+    rapreviews: { short: 'RapReviews', display: 'RapReviews' },
+    post_trash: { short: 'Post-Trash', display: 'Post-Trash' },
+    listenbrainz: { short: '艺人雷达', display: '艺人雷达' },
+    bandcamp_daily: { short: 'Bandcamp', display: 'Bandcamp Daily' },
+    stereogum: { short: 'Stereogum', display: 'Stereogum' },
+    the_quietus: { short: 'Quietus', display: 'The Quietus' },
+    sputnikmusic: { short: 'Sputnik', display: 'Sputnikmusic' },
+    anydecentmusic: { short: 'AnyDecentMusic', display: 'AnyDecentMusic' },
+    douban: { short: '豆瓣', display: '豆瓣音乐' }
+  };
+  expect(BUILTIN_SOURCES).toHaveLength(15);
+  expect(Object.keys(expectedSourceLabels).sort()).toEqual(BUILTIN_SOURCES.map(({ id }) => id).sort());
+  for (const { id } of BUILTIN_SOURCES) {
+    const expected = expectedSourceLabels[id]!;
+    expect(getSharedSourceLabel(id, 'short'), `${id} / short`).toBe(expected.short);
+    expect(getSharedSourceLabel(id, 'display'), `${id} / display`).toBe(expected.display);
+    if (id !== 'aoty' && id !== 'rym') {
+      expect(getSharedSourceLabel(id, 'short'), `${id} / short`).not.toBe(id.toUpperCase());
+      expect(getSharedSourceLabel(id, 'display'), `${id} / display`).not.toBe(id.toUpperCase());
+    }
+  }
+  expect(getSharedSourceLabel('pitchfork', 'short')).toBe('P4K');
+  expect(getSharedSourceLabel('pitchfork')).toBe('Pitchfork');
+  expect(getSharedSourceLabel('metacritic', 'short')).toBe('MC');
+  expect(getSharedSourceLabel('metacritic')).toBe('Metacritic');
+  expect(getSharedSourceLabel('douban', 'short')).toBe('豆瓣');
+  expect(getSharedSourceLabel('douban')).toBe('豆瓣音乐');
+  expect(getSharedSourceLabel('listenbrainz')).toBe('艺人雷达');
+  expect(getSharedSourceLabel('custom:WWW.Example.com.')).toBe('example.com');
+  expect(getSharedSourceLabel('constructor')).toBe('CONSTRUCTOR');
+
+  const decision = decide(album([obs('pitchfork', 6)]), defaultSettings, '2026-11-17');
+  expect(decision.reasons.join(' ')).toContain('P4K 6');
+});
+
+it('formats all 15 built-in, custom:<host>, and unknown sources without undefined across policy, ranker, and reasons', () => {
+  expect(getSharedSourceLabel('custom:')).toBe('CUSTOM:');
+  expect(getSharedSourceLabel('custom:www.')).toBe('CUSTOM:WWW.');
+  expect(getSharedSourceLabel('unknown_blog')).toBe('UNKNOWN_BLOG');
+
+  const mixedSources: Observation[] = [
+    { ...obs('metacritic', 84, 6), criticVotes: 6 },
+    obs('douban', 8.5, 400),
+    obs('fantano', 8, null),
+    { ...obs('post_trash', null, null), editorialPick: true },
+    { ...obs('angry_metal_guy', 4.5, null), scale: 5 },
+    obs('rapreviews', 8.5, null),
+    { ...obs('custom:blog.example.org', null, null), editorialPick: true },
+    { ...obs('unknown_zine', 8.2, null), scale: 10 }
+  ];
+  const record = album(mixedSources);
+  record.decision = decide(record, defaultSettings, '2026-11-16');
+
+  const lowRecord = album([
+    obs('metacritic', 55, 6),
+    obs('douban', 5.5, 400),
+    obs('fantano', 4, null),
+    { ...obs('angry_metal_guy', 2.0, null), scale: 5 },
+    obs('rapreviews', 5.0, null)
+  ]);
+  const lowDecision = decide(lowRecord, defaultSettings, '2026-11-16');
+  expect(lowDecision.reasons[0]).toContain('MC 55');
+  expect(lowDecision.reasons[0]).toContain('豆瓣 5.5');
+  expect(lowDecision.reasons[0]).toContain('Fantano 4');
+  expect(lowDecision.reasons[0]).toContain('AMG 2');
+  expect(lowDecision.reasons[0]).toContain('RapReviews 5');
+
+  const formatted = formatQualifyingSources(record, mixedSources.map((s) => s.source));
+  expect(formatted).not.toContain('undefined');
+  for (const expected of ['Metacritic 84 (6评)', '豆瓣音乐 8.5', 'Fantano 8/10', 'Post-Trash 推荐', 'Angry Metal Guy 4.5/5', 'RapReviews 8.5/10', 'blog.example.org 推荐', 'UNKNOWN_ZINE 8.2']) {
+    expect(formatted).toContain(expected);
+  }
+
+  const description = generateDescription([record], { playlist: { namePattern: '测试', descriptionMaxChars: 1000 } });
+  expect(description).not.toContain('undefined');
+  for (const expected of ['Metacritic 84/100（6评）', '豆瓣音乐 8.5/10（400票）', 'Fantano 8/10', 'Post-Trash 编辑推荐', 'Angry Metal Guy 4.5/5', 'RapReviews 8.5/10', 'blog.example.org 编辑推荐', 'UNKNOWN_ZINE 8.2/10']) {
+    expect(description).toContain(expected);
+  }
 });

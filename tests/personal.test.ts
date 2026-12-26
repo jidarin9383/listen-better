@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { acclaimRankScore } from '../server/ai/playlist.js';
+import { acclaimRankScore, rankAlbumsForMonthlyCap } from '../server/ai/playlist.js';
 import { createApp } from '../server/app.js';
 import { dedupeCollaborativeAlbums, isCollaborativeSameRelease, saveCapture } from '../server/capture.js';
 import { NeteaseClient } from '../server/netease.js';
@@ -913,7 +913,42 @@ describe('Phase 3 recommendation evidence', () => {
       expect(record.decision.status).toBe('selected');
       return acclaimRankScore(record);
     };
-    expect(acclaim([pf, mc, radar])).toBe(acclaim([pf]));
+    expect(acclaim([pf, mc, radar])).toBe(acclaim([pf, mc]));
+    expect(acclaim([pf, { ...mc, score: pf.score! * 10 }])).toBe(acclaim([pf]));
+  });
+
+  it('ranks Metacritic and Douban scores in the monthly cap and retains positive listening statuses', async () => {
+    await withStore((store) => {
+      const legacy = candidate('legacy', [evidence('rym', 3.8, 5), evidence('aoty', 83, 100)]);
+      const newSources = {
+        ...candidate('new-sources', [
+          { ...evidence('metacritic', 96, 100), votes: 12 },
+          evidence('douban', 9.4, 10)
+        ]),
+        listeningStatus: 'listened' as const
+      };
+      const albums: Album[] = [
+        legacy, newSources,
+        { ...legacy, id: 'liked', listeningStatus: 'liked' },
+        { ...legacy, id: 'saved', listeningStatus: 'saved' },
+        { ...newSources, id: 'disliked', listeningStatus: 'disliked' },
+        { ...newSources, id: 'skipped', listeningStatus: 'skipped' },
+        { ...newSources, id: 'excluded', excluded: true }
+      ];
+      expect(acclaimRankScore(newSources)).toBeGreaterThan(acclaimRankScore(legacy));
+      expect(rankAlbumsForMonthlyCap(store, albums, {}).map(({ id }) => id))
+        .toEqual(['liked', 'saved', 'new-sources', 'legacy']);
+    });
+  });
+
+  it('includes Fantano scores in monthly ordering when fit and other sources tie', async () => {
+    await withStore((store) => {
+      const shared = evidence('rym', 3.9, 5);
+      const higher = candidate('z-higher', [shared, evidence('fantano', 9, 10)]);
+      const lower = candidate('a-lower', [shared, evidence('fantano', 6, 10)]);
+      expect(rankAlbumsForMonthlyCap(store, [lower, higher], {}).map(({ id }) => id))
+        .toEqual([higher.id, lower.id]);
+    });
   });
 
   it('passes fit source trust through and adds the reference boost only at three independent clusters', async () => {

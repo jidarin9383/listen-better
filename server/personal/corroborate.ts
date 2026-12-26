@@ -466,13 +466,15 @@ export async function autoCorroborateAlbums(
   };
   const pendingCacheWrites = new Map<string, { status: string; payload: unknown }>();
 
-  const originalAlbums = store.albums();
+  const { albums: originalAlbums, userStateSeq: startUserStateSeq } = store.snapshotAlbums();
+  const startSnapshot = structuredClone(originalAlbums);
+  const mergedInto = new Map<string, string>();
   const prevStatusById = new Map<string, string>(
     originalAlbums.map((a) => [a.id, a.decision?.status ?? decide(a, settings, today).status])
   );
 
   // Stage 1: Merge collaborative artist variants of the same release
-  const deduped = dedupeCollaborativeAlbums(originalAlbums);
+  const deduped = dedupeCollaborativeAlbums(originalAlbums, mergedInto);
   let albums = deduped.albums;
   let mergedDuplicates = deduped.mergedCount;
   let dirtyAlbums = mergedDuplicates > 0;
@@ -603,7 +605,7 @@ export async function autoCorroborateAlbums(
   }
 
   if (datesOrFormatsFilled.size > 0) {
-    const postDeduped = dedupeCollaborativeAlbums(albums);
+    const postDeduped = dedupeCollaborativeAlbums(albums, mergedInto);
     if (postDeduped.mergedCount > 0) {
       albums = postDeduped.albums;
       mergedDuplicates += postDeduped.mergedCount;
@@ -717,10 +719,10 @@ export async function autoCorroborateAlbums(
 
   store.transaction(() => {
     if (dirtyAlbums) {
-      store.saveAlbums(albums);
+      store.saveAlbumsPreservingUserState(albums, startSnapshot, { mergedInto, now, startUserStateSeq });
       store.setValue('latest-preview', '');
     } else if (albums.some((a) => prevStatusById.get(a.id) !== a.decision?.status)) {
-      store.saveAlbums(albums);
+      store.saveAlbumsPreservingUserState(albums, startSnapshot, { mergedInto, now, startUserStateSeq });
     }
 
     const upsertCache = db.prepare(`

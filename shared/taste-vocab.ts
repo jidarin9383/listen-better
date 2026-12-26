@@ -1,3 +1,4 @@
+import { getEffectiveAlbumDescriptors } from './review-evidence.js';
 import type { Album, TagEvidenceLevel } from './types.js';
 
 export const TASTE_VOCAB_VERSION = 'v1';
@@ -236,7 +237,7 @@ export function resolveAlbumVocabEvidence(album: Album, extraWeakSonicIds: strin
     addSonic(tag.rawDescriptors ?? [], tag.source, tag.level, true);
   }
   addGenres(album.genres ?? [], 'unknown');
-  addSonic(album.descriptors ?? [], 'unknown');
+  addSonic(getEffectiveAlbumDescriptors(album), 'unknown');
   addSonic(extraWeakSonicIds, 'ai_review_extract');
   return evidence;
 }

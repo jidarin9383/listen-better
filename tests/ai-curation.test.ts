@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { DefaultLlmClient, extractJsonText, GEMINI_DEFAULT_BASE_URL, saveAiSettings, DEFAULT_AI_SETTINGS, type GeminiClientFactory, type LlmClient, type LlmJsonRequest } from '../server/ai/client.js';
-import { curateMonthlyPlaylistAlbums, generateAiPlaylistDescription } from '../server/ai/playlist.js';
-import { computeSonicExtractionHash, generateAlbumAiReview, readAiReviewsMap, ReviewQueue } from '../server/ai/reviews.js';
+import { buildMonthlyAiDraft, curateMonthlyPlaylistAlbums, generateAiPlaylistDescription } from '../server/ai/playlist.js';
+import { computeAlbumEvidenceHash, computeSonicExtractionHash, generateAlbumAiReview, readAiReviewsMap, ReviewQueue } from '../server/ai/reviews.js';
 import { createApp } from '../server/app.js';
 import { NeteaseClient, type CommandRunner } from '../server/netease.js';
 import { Runner } from '../server/runner.js';
@@ -17,7 +17,7 @@ import { generateRecommendations, scoreEligibleCandidates } from '../server/reco
 import { resolveAlbumVocabEvidence } from '../shared/taste-vocab.js';
 import type { TasteCalibrationConfig } from '../shared/personal.js';
 import { Store } from '../server/store.js';
-import { hasAlbumReviewEvidence, normalizeLongReview, parseLongReviewBlocks } from '../shared/review-evidence.js';
+import { getEffectiveAlbumDescriptors, hasAlbumReviewEvidence, normalizeLongReview, parseLongReviewBlocks } from '../shared/review-evidence.js';
 import type { AiConnectionCheck, AiSettings, Album } from '../shared/types.js';
 
 function makeAlbum(
@@ -48,7 +48,7 @@ function makeAlbum(
       status: 'ok',
       collectionMethod: 'browser-capture',
       ...(opts.detailCaptured ? { detailCaptured: true } : {}),
-      ...(opts.descriptors ? { descriptors: opts.descriptors } : {})
+      ...(opts.descriptors ? { descriptors: [...opts.descriptors] } : {})
     },
     {
       source: 'aoty',
@@ -84,7 +84,7 @@ function makeAlbum(
     releaseDate,
     format: 'LP',
     genres,
-    ...(opts.descriptors ? { descriptors: opts.descriptors } : {}),
+    ...(opts.descriptors ? { descriptors: [...opts.descriptors] } : {}),
     ...(opts.admittedMonth ? { admittedMonth: opts.admittedMonth } : {}),
     sources,
     excluded: false
@@ -1154,7 +1154,36 @@ describe('Ollama / AI configuration, audience+critic reviews, taste curator, and
     }
   });
 
-  it('enforces maxAlbumsPerMonth even without AI, backfills NetEase misses without admitting AI-held items, and supports draft edit/sync/prune & staging env', async () => {
+  it('subtracts retained albums from the first-week AI draft allowance', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relay-weekly-ai-'));
+    const store = new Store(dir);
+    try {
+      const now = new Date('2027-01-01T04:00:00Z');
+      const albums = Array.from({ length: 12 }, (_, i) => {
+        const album = makeAlbum(`Artist ${i}`, `Album ${i}`, ['Ambient']);
+        return {
+          ...album, releaseDate: '2026-12-12',
+          sources: album.sources.map((o) => ({ ...o, observedAt: '2026-11-30T00:00:00Z' }))
+        };
+      });
+      albums[0]!.admittedMonth = '2027-01';
+      store.saveAlbums(albums);
+
+      const draft = await buildMonthlyAiDraft(store, new DefaultLlmClient(), now);
+      expect(draft.maxAlbums).toBe(12);
+      expect(draft.admitted.map((item) => item.decision)).toEqual(['retained', 'admit', 'admit']);
+      expect(draft.held).toHaveLength(9);
+      expect(store.albums().every((a) => a.sources.every((o) => o.status === 'ok'))).toBe(true);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces maxAlbumsPerMonth even without AI, backfills NetEase misses without admitting AI-held items, and supports draft edit/sync/prune & staging env', async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2027-01-29T04:00:00Z'));
+    onTestFinished(() => { vi.useRealTimers(); });
     const dir = mkdtempSync(join(tmpdir(), 'relay-monthly-cap-prune-'));
     const alb1 = makeAlbum('Top Act 1', 'Album 1', ['Shoegaze'], { rymScore: 4.1, aotyScore: 89 });
     const alb2 = makeAlbum('Top Act 2', 'Album 2', ['Dream Pop'], { rymScore: 3.9, aotyScore: 86 }); // will miss on NetEase
@@ -1304,6 +1333,37 @@ describe('Ollama / AI configuration, audience+critic reviews, taste curator, and
       expect(pruneRes.json().playlist.albumIds).toHaveLength(1);
       expect(pruneRes.json().removedIds).toHaveLength(1);
       expect(pruneRes.json().modeUsed).toBe('recreate_netease');
+
+      vi.setSystemTime(new Date('2027-01-07T04:00:00Z'));
+      const keptIds: string[] = pruneRes.json().playlist.albumIds;
+      const manualIds = [keptIds[0]!, alb2.id];
+      const manualEdit = await app.inject({
+        method: 'PUT', url: '/api/playlists/draft', headers: { cookie },
+        payload: { admittedIds: manualIds, description: '第一周手动补充至月上限。' }
+      });
+      expect(manualEdit.statusCode).toBe(200);
+      expect(manualEdit.json().draft.admitted.map((item: { albumId: string }) => item.albumId)).toEqual(manualIds);
+
+      const beforeOverLimit = await app.inject({ url: '/api/playlists/draft', headers: { cookie } });
+      expect(beforeOverLimit.statusCode).toBe(200);
+      const overMonthlyLimit = await app.inject({
+        method: 'PUT', url: '/api/playlists/draft', headers: { cookie },
+        payload: { admittedIds: [...manualIds, alb3.id], description: '测试手动草稿的月上限。' }
+      });
+      expect(overMonthlyLimit.statusCode).toBe(400);
+      expect(overMonthlyLimit.json()).toEqual({ error: '本月歌单最多收录 2 张专辑' });
+      const persisted = await app.inject({ url: '/api/playlists/draft', headers: { cookie } });
+      expect(persisted.statusCode).toBe(200);
+      expect(persisted.json().draft).toEqual(beforeOverLimit.json().draft);
+
+      const addedIds = [alb1.id, alb3.id, heldAlb.id].filter((id) => !keptIds.includes(id));
+      expect(keptIds).toHaveLength(1);
+      expect(addedIds).toHaveLength(2);
+      const syncOverLimit = await app.inject({
+        method: 'POST', url: '/api/playlists/draft/sync', headers: { cookie },
+        payload: { admittedIds: addedIds, description: '检查同步是否计入已有专辑。' }
+      });
+      expect(syncOverLimit.statusCode).toBe(400);
     } finally {
       if (prevEnv === undefined) delete process.env.LISTEN_BETTER_ENV;
       else process.env.LISTEN_BETTER_ENV = prevEnv;
@@ -1460,6 +1520,414 @@ it('extracts grounded weak sonic tags in one review call and hashes text indepen
     expect(computeTasteData(store).weakSonicIdsByAlbum?.has(album.id)).toBe(false);
   } finally {
     store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('monthly draft fallback metadata', () => {
+  it.each([
+    { reason: 'weekly_cap_reached', retained: 3, enabled: true, hasCandidate: true },
+    { reason: 'monthly_cap_reached', retained: 12, enabled: true, hasCandidate: true },
+    { reason: 'ai_disabled', retained: 0, enabled: false, hasCandidate: true },
+    { reason: 'ai_error', retained: 0, enabled: true, hasCandidate: true },
+    { reason: 'no_candidates', retained: 0, enabled: true, hasCandidate: false },
+    { reason: undefined, retained: 0, enabled: true, hasCandidate: true }
+  ])('reports fallback $reason with the first-week allowance', async ({ reason, retained, enabled, hasCandidate }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'relay-draft-fallback-'));
+    const store = new Store(dir);
+    const now = new Date('2027-01-02T04:00:00Z');
+    const candidate = makeAlbum('Mixed Sources', 'Fresh Album', ['Ambient']);
+    const observedAt = '2027-01-01T00:00:00Z';
+    candidate.releaseDate = '2026-12-20';
+    candidate.sources = [
+      { ...candidate.sources[0]!, observedAt, source: 'metacritic', score: 88, scale: 100, votes: 12 },
+      { ...candidate.sources[0]!, observedAt, source: 'douban', score: 8.8, scale: 10, votes: 1500 },
+      { ...candidate.sources[0]!, observedAt, source: 'fantano', score: 9, scale: 10, votes: null },
+      { ...candidate.sources[0]!, observedAt, source: 'post_trash', score: null, scale: 100, votes: null, editorialPick: true },
+      { ...candidate.sources[0]!, observedAt, source: 'listenbrainz', score: null, votes: null }
+    ];
+    const curationPackets = vi.fn();
+    const warnings = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const completeJson: LlmClient['completeJson'] = async ({ user, schema }) => {
+      const packet = JSON.parse(user);
+      if (packet.candidates) {
+        curationPackets(packet);
+        if (reason === 'ai_error') throw new Error('Fixture curation failure');
+        return schema.parse({ items: [{ albumId: candidate.id, decision: 'admit', reason: '跨站口碑一致，适合本期歌单。' }] });
+      }
+      return schema.parse({ description: '这期歌单从低回的氛围音乐出发，沿着渐次浮现的旋律，串起几张相互呼应的新专辑。' });
+    };
+    try {
+      saveAiSettings(store, { ...DEFAULT_AI_SETTINGS, enabled });
+      store.saveAlbums([
+        ...Array.from({ length: retained }, (_, i) => ({
+          ...makeAlbum(`Retained Artist ${i}`, 'Retained Album', []),
+          admittedMonth: '2027-01'
+        })),
+        ...(hasCandidate ? [candidate] : [])
+      ]);
+      const draft = await buildMonthlyAiDraft(store, {
+        completeJson,
+        checkConnection: async () => { throw new Error('Unexpected connection check'); }
+      }, now);
+      expect(draft.weeklyAllowance).toBe(3);
+      expect(draft.engine).toBe(reason ? 'heuristic' : 'ai');
+      if (reason) expect(draft.fallbackReason).toBe(reason);
+      else expect(draft).not.toHaveProperty('fallbackReason');
+
+      const expectedBriefs = ['Metacritic 88', '豆瓣音乐 8.8', 'Fantano 9/10', 'Post-Trash 推荐', '艺人雷达 常听艺人新专'];
+      if (reason === 'ai_disabled' || reason === 'ai_error') {
+        const brief = draft.admitted.find((item) => item.albumId === candidate.id)?.reason;
+        expect(brief).not.toContain('undefined');
+        for (const expected of expectedBriefs) expect(brief).toContain(expected);
+      }
+      if (reason === 'ai_error' || !reason) {
+        expect(curationPackets).toHaveBeenCalledTimes(1);
+        const brief = curationPackets.mock.calls[0]![0].candidates[0].acclaim;
+        expect(brief).not.toContain('undefined');
+        for (const expected of expectedBriefs) expect(brief).toContain(expected);
+      } else {
+        expect(curationPackets).not.toHaveBeenCalled();
+      }
+    } finally {
+      warnings.mockRestore();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports ai_disabled when playlist.aiCurated is false and ai_error when AI returns only unknown IDs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relay-draft-fallback-edges-'));
+    const store = new Store(dir);
+    const now = new Date('2027-01-02T04:00:00Z');
+    const candidate = makeAlbum('Boundary Artist', 'Boundary Album', ['Ambient']);
+    candidate.releaseDate = '2026-12-20';
+    candidate.sources = candidate.sources.map((s) => ({ ...s, observedAt: '2027-01-01T00:00:00Z' }));
+    try {
+      saveAiSettings(store, { ...DEFAULT_AI_SETTINGS, enabled: true });
+      store.saveAlbums([candidate]);
+      store.saveSettings({
+        ...defaultSettings,
+        playlist: { ...defaultSettings.playlist, aiCurated: false }
+      });
+
+      const disabledDraft = await buildMonthlyAiDraft(store, {
+        completeJson: async ({ user, schema }) => {
+          const parsed = JSON.parse(user);
+          if (parsed.candidates) throw new Error('Should not invoke AI curation when aiCurated is false');
+          return schema.parse({ description: '这期歌单延续克制而细腻的器乐脉络，收录近期跨站口碑一致的新作。' });
+        },
+        checkConnection: async () => { throw new Error('Unexpected connection check'); }
+      }, now);
+      expect(disabledDraft.engine).toBe('heuristic');
+      expect(disabledDraft.fallbackReason).toBe('ai_disabled');
+      expect(disabledDraft.weeklyAllowance).toBe(3);
+
+      store.saveSettings(defaultSettings);
+      const hallucinatedDraft = await buildMonthlyAiDraft(store, {
+        completeJson: async ({ user, schema }) => {
+          const parsed = JSON.parse(user);
+          if (parsed.candidates) {
+            return schema.parse({ items: [{ albumId: 'nonexistent-id', decision: 'admit', reason: '幻觉编造的专辑编号' }] });
+          }
+          return schema.parse({ description: '这期歌单延续克制而细腻的器乐脉络，收录近期跨站口碑一致的新作。' });
+        },
+        checkConnection: async () => { throw new Error('Unexpected connection check'); }
+      }, now);
+      expect(hallucinatedDraft.engine).toBe('heuristic');
+      expect(hallucinatedDraft.fallbackReason).toBe('ai_error');
+      expect(hallucinatedDraft.weeklyAllowance).toBe(3);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+it('keeps vote-only review fingerprints stable and sends valid sources beyond RYM, AOTY and Pitchfork', async () => {
+  const album = makeAlbum('Fixture Artist', 'All Sources', ['Ambient'], { aotyCritic: 86 });
+  album.sources.push(
+    { ...album.sources[1]!, source: 'metacritic', score: 88, editorialSummary: 'The arrangements gradually open up.' },
+    { ...album.sources[0]!, source: 'douban', score: 8.8, scale: 10,
+      reviewSnippets: [{ kind: 'user', text: '稀疏的编排留下了充足的空间。' }] },
+    { ...album.sources[1]!, source: 'post_trash', score: null, editorialPick: true },
+    { ...album.sources[1]!, source: 'fantano', status: 'error', editorialSummary: 'Unavailable evidence.' }
+  );
+  const changed = structuredClone(album);
+  changed.sources[0]!.votes = 1005;
+  changed.sources[0]!.votesDisplay = '1.005k';
+  changed.sources[1]!.criticVotes = 15;
+  const originalHash = computeAlbumEvidenceHash(album);
+  expect(computeAlbumEvidenceHash(changed)).toBe(originalHash);
+  changed.sources[2]!.score = 89;
+  expect(computeAlbumEvidenceHash(changed)).not.toBe(originalHash);
+  changed.sources[2]!.score = 88;
+  changed.sources[2]!.bestNewMusic = true;
+  expect(computeAlbumEvidenceHash(changed)).not.toBe(originalHash);
+  delete changed.sources[2]!.bestNewMusic;
+  changed.sources[2]!.editorialSummary = 'Dense textures dominate the arrangements.';
+  expect(computeAlbumEvidenceHash(changed)).not.toBe(originalHash);
+  changed.sources[2]!.editorialSummary = album.sources[2]!.editorialSummary;
+  changed.sources[3]!.reviewSnippets![0]!.text = '缓慢舒展的旋律很有层次。';
+  expect(computeAlbumEvidenceHash(changed)).not.toBe(originalHash);
+
+  const dir = mkdtempSync(join(tmpdir(), 'relay-all-review-sources-'));
+  const store = new Store(dir);
+  try {
+    saveAiSettings(store, { ...DEFAULT_AI_SETTINGS, enabled: true });
+    const completeJson: LlmClient['completeJson'] = async ({ user, schema }) => {
+      const packet = JSON.parse(user);
+      expect(packet.allSources.map((source: { source: string }) => source.source))
+        .toEqual(['rym', 'aoty', 'metacritic', 'douban', 'post_trash']);
+      expect(packet.allSources).toEqual(expect.arrayContaining([
+        expect.objectContaining({ label: 'Metacritic', score: 88, scale: 100, editorialSummary: 'The arrangements gradually open up.' }),
+        expect.objectContaining({ label: '豆瓣音乐', score: 8.8, scale: 10,
+          snippets: [{ kind: 'user', text: '稀疏的编排留下了充足的空间。' }] }),
+        expect.objectContaining({ label: 'Post-Trash', score: null, editorialPick: true })
+      ]));
+      expect(packet.sonicEvidence).not.toContain('Unavailable evidence.');
+      return schema.parse({
+        shortReview: '稀疏的编排为逐层展开的旋律留出空间。',
+        longReview: '【声音质地】评论提到编排逐步展开，听众也留意到稀疏编排留下的空间，这些反馈共同指向较为疏朗的整体质感。'
+      });
+    };
+    const review = await generateAlbumAiReview(store, album, {
+      completeJson,
+      checkConnection: async () => { throw new Error('Unexpected connection check'); }
+    });
+    expect(review.shortReview).toContain('稀疏的编排');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('excludes failed source descriptors even when they also exist in the album aggregate', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-failed-source-descriptors-'));
+  const store = new Store(dir);
+  const album = makeAlbum('Fixture Artist', 'Mixed Evidence', ['Ambient'], {
+    detailCaptured: true,
+    descriptors: ['sparse']
+  });
+  album.sources.push({
+    ...album.sources[0]!,
+    source: 'pitchfork',
+    status: 'error',
+    descriptors: ['dense tape loops']
+  });
+  album.descriptors!.push('dense tape loops');
+  try {
+    saveAiSettings(store, { ...DEFAULT_AI_SETTINGS, enabled: true });
+    await generateAlbumAiReview(store, album, {
+      completeJson: async ({ user, schema }) => {
+        const packet = JSON.parse(user);
+        expect(packet.allSources.map((source: { source: string }) => source.source)).toEqual(['rym', 'aoty']);
+        expect(packet.album.descriptors).toEqual(['sparse']);
+        expect(packet.sonicEvidence).not.toContain('dense tape loops');
+        return schema.parse({
+          shortReview: '原页描述词体现了这张专辑的疏朗质感。',
+          longReview: '【声音质地】原页描述词指出了专辑的疏朗质感，这构成了输入对声音的具体描述，也是本条提炼的依据。'
+        });
+      },
+      checkConnection: async () => { throw new Error('Unexpected connection check'); }
+    });
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('warns and processes the next queued review after generation fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-review-queue-failure-'));
+  const store = new Store(dir);
+  const queue = new ReviewQueue();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const first = makeAlbum('First Artist', 'First Album', ['Ambient'], { detailCaptured: true, descriptors: ['sparse'] });
+  const second = makeAlbum('Second Artist', 'Second Album', ['Ambient'], { detailCaptured: true, descriptors: ['sparse'] });
+  const attempts: string[] = [];
+  try {
+    saveAiSettings(store, { ...DEFAULT_AI_SETTINGS, enabled: true });
+    store.saveAlbums([first, second]);
+    const result = queue.enqueueSelected(store, {
+      completeJson: async ({ user, schema }) => {
+        const { album } = JSON.parse(user);
+        attempts.push(album.title);
+        if (album.title === first.title) throw new Error('Fixture review failure');
+        return schema.parse({
+          shortReview: '原页描述词体现了这张专辑的疏朗质感。',
+          longReview: '【声音质地】原页描述词指出了专辑的疏朗质感，这构成了输入对声音的具体描述，也是本条提炼的依据。'
+        });
+      },
+      checkConnection: async () => { throw new Error('Unexpected connection check'); }
+    });
+    expect(result.queuedCount).toBe(2);
+    await vi.waitFor(() => expect(readAiReviewsMap(store).has(second.id)).toBe(true));
+    expect(attempts).toEqual([first.title, second.title]);
+    expect(readAiReviewsMap(store).has(first.id)).toBe(false);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(first.title), 'Fixture review failure');
+  } finally {
+    await queue.stop();
+    warn.mockRestore();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('isolates failed source descriptors under shared array references without deleting ok-source matches', () => {
+  const sharedError = ['abrasive', 'noisy'];
+  const errorOnlyAlbum = makeAlbum('Error Act', 'Bad Capture', ['Rock']);
+  errorOnlyAlbum.descriptors = sharedError;
+  errorOnlyAlbum.sources = [
+    { ...errorOnlyAlbum.sources[0]!, status: 'error', descriptors: sharedError }
+  ];
+  expect(getEffectiveAlbumDescriptors(errorOnlyAlbum)).toEqual([]);
+  expect(resolveAlbumVocabEvidence(errorOnlyAlbum).sonicPoles.size).toBe(0);
+
+  const sharedOk = ['ethereal', 'lush'];
+  const mixedAlbum = makeAlbum('Mixed Act', 'Shared Ref', ['Dream Pop']);
+  mixedAlbum.descriptors = sharedOk;
+  mixedAlbum.sources = [
+    { ...mixedAlbum.sources[0]!, status: 'ok', descriptors: sharedOk },
+    { ...mixedAlbum.sources[1]!, status: 'error', descriptors: ['ethereal', 'abrasive'] }
+  ];
+  expect(getEffectiveAlbumDescriptors(mixedAlbum)).toEqual(['ethereal', 'lush']);
+  const evidence = resolveAlbumVocabEvidence(mixedAlbum);
+  expect(evidence.sonicPoles.has('atmospheric')).toBe(true);
+  expect(evidence.sonicPoles.has('raw_abrasive')).toBe(false);
+
+  const cleanVersion = structuredClone(mixedAlbum);
+  cleanVersion.sources = [cleanVersion.sources[0]!];
+  expect(computeAlbumEvidenceHash(mixedAlbum)).toBe(computeAlbumEvidenceHash(cleanVersion));
+});
+
+it('invalidates stale cross-month drafts, allows over-limit description edits, and enforces cap on PUT additions', async ({ onTestFinished }) => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2027-02-10T04:00:00Z'));
+  onTestFinished(() => { vi.useRealTimers(); });
+
+  const dir = mkdtempSync(join(tmpdir(), 'relay-monthly-draft-guards-'));
+  const prevAlbum = makeAlbum('Prev Artist', 'Prev Album', ['Ambient'], { rymScore: 3.9, aotyScore: 86 });
+  prevAlbum.admittedMonth = '2027-01';
+  const cur1 = makeAlbum('Cur Artist 1', 'Cur Album 1', ['Shoegaze'], { rymScore: 4.0, aotyScore: 88 });
+  cur1.admittedMonth = '2027-02';
+  const cur2 = makeAlbum('Cur Artist 2', 'Cur Album 2', ['Dream Pop'], { rymScore: 3.95, aotyScore: 87 });
+  cur2.admittedMonth = '2027-02';
+  const cur3 = makeAlbum('Cur Artist 3', 'Cur Album 3', ['Folk'], { rymScore: 3.9, aotyScore: 85 });
+  cur3.admittedMonth = '2027-02';
+  const candidate = makeAlbum('New Candidate', 'Fresh LP', ['Post-Rock'], { rymScore: 3.85, aotyScore: 84 });
+
+  const seed = new Store(dir);
+  seed.saveSettings({
+    ...defaultSettings,
+    playlist: { ...defaultSettings.playlist, maxAlbumsPerMonth: 2, aiCurated: false, aiDescription: false }
+  });
+  seed.saveAlbums([prevAlbum, cur1, cur2, cur3, candidate]);
+  seed.savePlaylist({
+    month: '2027-01',
+    id: 'pl-jan',
+    originalId: 101,
+    name: '高分新专辑｜2027-01',
+    url: 'https://music.163.com/#/playlist?id=101',
+    albumIds: [prevAlbum.id],
+    trackCount: 1,
+    description: '一月原简介',
+    updatedAt: '2027-01-31T00:00:00Z'
+  });
+  seed.savePlaylist({
+    month: '2027-02',
+    id: 'pl-feb',
+    originalId: 102,
+    name: '高分新专辑｜2027-02',
+    url: 'https://music.163.com/#/playlist?id=102',
+    albumIds: [cur1.id, cur2.id, cur3.id],
+    trackCount: 3,
+    description: '二月原简介',
+    updatedAt: '2027-02-05T00:00:00Z'
+  });
+  // Seed a stale cross-month draft from 2027-01
+  seed.setValue('latest-monthly-ai-draft', JSON.stringify({
+    month: '2027-01',
+    playlistName: '高分新专辑｜2027-01',
+    engine: 'heuristic',
+    description: '过期的上月草稿',
+    admitted: [{ albumId: prevAlbum.id, artist: prevAlbum.artist, title: prevAlbum.title, decision: 'retained', reason: '一月保留' }],
+    held: [],
+    generatedAt: '2027-01-28T00:00:00Z'
+  }));
+  seed.close();
+
+  const updatedDescs = new Map<string, string>();
+  const cmd: CommandRunner = async (args) => {
+    if (args[0] === 'playlist' && args[1] === 'updateDesc') {
+      updatedDescs.set(args[args.indexOf('--playlistId') + 1]!, args[args.indexOf('--desc') + 1] ?? '');
+      return { code: 200, data: {} };
+    }
+    return { code: 200, data: {} };
+  };
+  const netease = new NeteaseClient(dir, { command: cmd });
+  const app = await createApp({ dataDir: dir, scheduler: false, netease });
+  try {
+    const setup = await app.inject({ method: 'POST', url: '/api/setup', payload: { password: 'draft-guard-password' } });
+    const headers = { cookie: setup.headers['set-cookie'] as string };
+
+    // 1. Cross-month stale draft is rebuilt to 2027-02 and never touches 2027-01 playlist
+    const rewriteRes = await app.inject({ method: 'POST', url: '/api/playlists/draft/rewrite-description', headers, payload: {} });
+    expect(rewriteRes.statusCode).toBe(200);
+    expect(rewriteRes.json().draft.month).toBe('2027-02');
+
+    // 2. Even when already over limit (3 > maxAlbums 2), pure description edit via PUT and sync succeeds (200)
+    // and keeps all 3 retained items as 'retained' without moving any to 'held'
+    const putDescRes = await app.inject({
+      method: 'PUT',
+      url: '/api/playlists/draft',
+      headers,
+      payload: { admittedIds: [cur1.id], description: '已超限但仅修改二月歌单导语。' }
+    });
+    expect(putDescRes.statusCode).toBe(200);
+    expect(putDescRes.json().draft.month).toBe('2027-02');
+    expect(putDescRes.json().draft.admitted.map((i: { albumId: string; decision: string }) => [i.albumId, i.decision])).toEqual([
+      [cur1.id, 'retained'],
+      [cur2.id, 'retained'],
+      [cur3.id, 'retained']
+    ]);
+    expect(putDescRes.json().draft.held.map((i: { albumId: string }) => i.albumId)).not.toContain(cur2.id);
+
+    // Sync description update against 2027-02 playlist (after resetting draft back to 2027-01 to verify sync cross-month rebuild too)
+    const verifyStore = new Store(dir);
+    verifyStore.setValue('latest-monthly-ai-draft', JSON.stringify({
+      month: '2027-01',
+      playlistName: '高分新专辑｜2027-01',
+      engine: 'heuristic',
+      description: '再次模拟上月旧草稿',
+      admitted: [{ albumId: prevAlbum.id, artist: prevAlbum.artist, title: prevAlbum.title, decision: 'retained', reason: '一月保留' }],
+      held: [],
+      generatedAt: '2027-01-28T00:00:00Z'
+    }));
+    verifyStore.close();
+
+    const syncDescRes = await app.inject({
+      method: 'POST',
+      url: '/api/playlists/draft/sync',
+      headers,
+      payload: { description: '仅同步二月新导语，绝不改一月歌单。' }
+    });
+    expect(syncDescRes.statusCode).toBe(200);
+    expect(syncDescRes.json().mode).toBe('description_updated');
+    expect(syncDescRes.json().playlist.month).toBe('2027-02');
+    expect(updatedDescs.get('pl-feb')).toBe('仅同步二月新导语，绝不改一月歌单。');
+    expect(updatedDescs.has('pl-jan')).toBe(false);
+
+    // 3. Attempting to add a new album via PUT (even omitting retained IDs) is blocked with 400
+    const putAddOverLimit = await app.inject({
+      method: 'PUT',
+      url: '/api/playlists/draft',
+      headers,
+      payload: { admittedIds: [candidate.id], description: '试图绕过 retainedIds 强塞新专。' }
+    });
+    expect(putAddOverLimit.statusCode).toBe(400);
+    expect(putAddOverLimit.json()).toEqual({ error: '本月歌单最多收录 2 张专辑' });
+  } finally {
+    await app.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

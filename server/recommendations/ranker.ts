@@ -1,37 +1,21 @@
+import { getSharedSourceLabel } from '../../shared/sources.js';
 import { randomUUID } from 'node:crypto';
 import { formatSourceScore } from '../../shared/format.js';
 import type { RecommendationItem, RecommendationSet } from '../../shared/personal.js';
 import type { Album, SourceName } from '../../shared/types.js';
 import { evaluateHardAvoidance, normalizeTasteTerm, resolveGenreTokens, resolveSonicPoleIds, type HardAvoidanceResult } from '../../shared/taste-vocab.js';
 import { listAvoidanceOverrides } from '../personal/learning.js';
+import { readNeteaseListenedAlbumIds } from '../personal/netease-sync.js';
 import type { Store } from '../store.js';
 import { countIndependentClusters, decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
 import { getSourceKind } from '../sources/registry.js';
 import { normalizeIdentity } from '../sources/parsers.js';
-import { computeAlbumFitScore, computeTasteData, readTasteCalibration, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
-
-const sourceLabels: Record<string, string> = {
-  aoty: 'AOTY',
-  rym: 'RYM',
-  pitchfork: 'Pitchfork',
-  metacritic: 'Metacritic',
-  fantano: 'Fantano',
-  angry_metal_guy: 'AMG',
-  rapreviews: 'RapReviews',
-  post_trash: 'Post-Trash',
-  listenbrainz: '艺人雷达',
-  bandcamp_daily: 'Bandcamp Daily',
-  stereogum: 'Stereogum',
-  the_quietus: 'The Quietus',
-  sputnikmusic: 'Sputnik',
-  anydecentmusic: 'AnyDecentMusic',
-  douban: '豆瓣音乐'
-};
+import { computeAlbumFitScore, computeAlbumQualityScore, computeTasteData, readTasteCalibration, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
 
 export function formatQualifyingSources(album: Album, sources: SourceName[]): string {
   return sources
     .map((name) => {
-      const label = sourceLabels[name] ?? name.toUpperCase();
+      const label = getSharedSourceLabel(name);
       if (name === 'listenbrainz') return `${label} 常听艺人新专`;
       const o = album.sources.find((s) => s.source === name && s.status === 'ok');
       if (!o || o.score === null) return o?.editorialPick ? `${label} 推荐` : label;
@@ -80,29 +64,54 @@ export interface ScoredCandidate {
   isSaved: boolean;
 }
 
-export function readUnclickedImpressionCounts(store: Store, nowMs: number): Map<string, number> {
-  const cutoff = new Date(nowMs - 14 * 86_400_000).toISOString();
-  const recentSetIds = (
-    store.database
-      .prepare('SELECT id FROM recommendation_sets ORDER BY created_at DESC LIMIT 8')
-      .all() as { id: string }[]
-  ).map((r) => r.id);
+const DAY_MS = 86_400_000;
 
-  if (!recentSetIds.length) return new Map();
+function localWeekMonday(now: Date, timezone: string): Date {
+  const date = new Date(`${todayInTimezone(timezone, now)}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
+  return date;
+}
 
-  const placeholders = recentSetIds.map(() => '?').join(',');
-  const rows = store.database
-    .prepare(
-      `SELECT album_id, COUNT(*) AS cnt
-       FROM recommendation_impressions
-       WHERE shown_at >= ? AND recommendation_set_id IN (${placeholders})
-       GROUP BY album_id`
-    )
-    .all(cutoff, ...recentSetIds) as { album_id: string; cnt: number }[];
+export function getIsoWeekKey(now: Date, timezone: string): string {
+  const thursday = localWeekMonday(now, timezone);
+  thursday.setUTCDate(thursday.getUTCDate() + 3);
+  const year = thursday.getUTCFullYear();
+  const week = Math.floor((thursday.getTime() - Date.UTC(year, 0, 1)) / (7 * DAY_MS)) + 1;
+  return `${year}-W${String(week).padStart(2, '0')}`;
+}
 
-  const map = new Map<string, number>();
-  for (const r of rows) map.set(r.album_id, r.cnt);
-  return map;
+export function getIsoWeekStart(now: Date, timezone: string): string {
+  const monday = localWeekMonday(now, timezone);
+  const localDate = monday.toISOString().slice(0, 10);
+  // Find the first instant on local Monday, including offset changes at midnight.
+  let before = monday.getTime() - 2 * DAY_MS;
+  let after = monday.getTime() + 2 * DAY_MS;
+  while (after - before > 1) {
+    const mid = Math.floor((before + after) / 2);
+    if (todayInTimezone(timezone, new Date(mid)) < localDate) before = mid;
+    else after = mid;
+  }
+  return new Date(after).toISOString();
+}
+
+export function readPriorWeekDeliveredAlbumIds(store: Store, currentWeekStartIso: string): Set<string> {
+  const rows = store.database.prepare(`
+    SELECT DISTINCT album_id FROM telegram_deliveries
+    WHERE kind IN ('scheduled_pick', 'instant_pick', 'manual_pick') AND delivered_at < ?
+  `).all(currentWeekStartIso) as { album_id: string }[];
+  return new Set(rows.map(({ album_id }) => album_id));
+}
+
+export function compareScoredCandidates(a: ScoredCandidate, b: ScoredCandidate): number {
+  return b.fitScore - a.fitScore ||
+    countIndependentClusters(b.qualifyingSources) - countIndependentClusters(a.qualifyingSources) ||
+    b.qualityScore - a.qualityScore ||
+    a.album.id.localeCompare(b.album.id);
+}
+
+export function monthlyAlbumRankScore(album: Album, fitScore = 0): number {
+  const statusBoost = album.listeningStatus === 'liked' ? 15 : album.listeningStatus === 'saved' ? 10 : 0;
+  return fitScore * 1.2 + computeAlbumQualityScore(album) + statusBoost;
 }
 
 export function filterHardAvoidedCandidates(
@@ -161,18 +170,18 @@ export function scoreEligibleCandidates(
   const settings = store.settings();
   const today = todayInTimezone(settings.schedule.timezone, now);
   const { allowed: albums } = filterHardAvoidedCandidates(store, store.albums(), taste);
-  const impressionCounts = readUnclickedImpressionCounts(store, nowMs);
+  const neteaseListenedIds = readNeteaseListenedAlbumIds(store);
   const weights = learning.weights;
 
   const eligible: ScoredCandidate[] = [];
   for (const album of albums) {
     if (album.excluded) continue;
     const freshSources = album.sources.filter(
-      (s) => isSourceEnabled(settings, s.source) && s.status === 'ok' && isObservationFresh(s, nowMs)
+      (s) => isSourceEnabled(settings, s.source) && s.status === 'ok' && (!s.observedAt || isObservationFresh(s, nowMs, settings.lookbackDays))
     );
     if (!freshSources.length) continue;
     const candidateAlbum = { ...album, sources: freshSources };
-    const decision = decide(candidateAlbum, settings, today);
+    const decision = decide(candidateAlbum, settings, today, nowMs);
     if (decision.status !== 'selected') continue;
 
     // Exclude already-listened, liked, skipped or disliked albums from weekly recommendations
@@ -185,6 +194,9 @@ export function scoreEligibleCandidates(
     } else if (album.listeningStatus && ['liked', 'listened', 'skipped', 'disliked'].includes(album.listeningStatus)) {
       continue;
     }
+
+    if (!state && (!album.listeningStatus || album.listeningStatus === 'unheard') &&
+        neteaseListenedIds.has(album.id)) continue;
 
     const isSaved = state ? state.queueState === 'saved' : album.listeningStatus === 'saved';
 
@@ -202,10 +214,6 @@ export function scoreEligibleCandidates(
       + (hasCriticConsensus || hasRadar ? 3 : 0);
     const referenceBoost = Math.min(15, Math.round(baseRef * weights.wQuality));
 
-    const shownCount = isSaved ? 0 : (impressionCounts.get(album.id) ?? 0);
-    const exposurePenalty = Math.min(20, shownCount * 6);
-    const preferenceScore = fit.score - exposurePenalty;
-
     eligible.push({
       album,
       qualifyingSources: decision.qualifyingSources,
@@ -215,10 +223,10 @@ export function scoreEligibleCandidates(
       qualityScore: fit.qualityScore,
       referenceBoost,
       negativePenalty: fit.negativePenalty,
-      exposurePenalty,
+      exposurePenalty: 0,
       sourceTrustMultiplier: fit.sourceTrustMultiplier,
       fitScore: fit.score,
-      preferenceScore,
+      preferenceScore: fit.score,
       matchedArtists: fit.matchedArtists,
       matchedGenres: fit.matchedGenres,
       matchedDescriptors: fit.matchedDescriptors,
@@ -278,12 +286,22 @@ export function listRecommendationSets(store: Store, limit = 12): Recommendation
   return rows.map((r) => JSON.parse(r.payload_json) as RecommendationSet);
 }
 
+export interface RecommendationOptions {
+  preferenceSlots?: number;
+  explorationSlots?: number;
+  now?: Date;
+  deprioritizedIds?: ReadonlySet<string>;
+}
+
 export function generateRecommendations(
   store: Store,
-  options: { preferenceSlots?: number; explorationSlots?: number; now?: Date } = {}
+  options: RecommendationOptions = {}
 ): RecommendationSet {
   const now = options.now ?? new Date();
-  const set = rankRecommendations(store, computeTasteData(store, now), now, options);
+  const taste = computeTasteData(store, now);
+  const set = options.deprioritizedIds?.size
+    ? rankWithDeliveryPriority(store, taste, now, options, scoreEligibleCandidates(store, taste, now))
+    : rankRecommendations(store, taste, now, options);
   store.database
     .prepare('INSERT INTO recommendation_sets(id, created_at, profile_revision, payload_json) VALUES (?, ?, ?, ?)')
     .run(set.id, set.createdAt, set.profileRevision, JSON.stringify(set));
@@ -291,38 +309,54 @@ export function generateRecommendations(
   return set;
 }
 
+export function rankWithDeliveryPriority(
+  store: Store,
+  taste: ComputedTasteData,
+  now: Date,
+  options: RecommendationOptions,
+  eligible: ScoredCandidate[],
+  retained: RecommendationItem[] = [],
+  fillVacancies = false
+): RecommendationSet {
+  const fresh = eligible.filter(({ album }) => !options.deprioritizedIds?.has(album.id));
+  const ranked = rankRecommendations(store, taste, now, options, { eligible: fresh, retained, fillVacancies });
+  const target = ranked.preferenceSlots + ranked.explorationSlots;
+  return ranked.items.length >= target || fresh.length === eligible.length
+    ? { ...ranked, eligibleCount: eligible.length }
+    : rankRecommendations(store, taste, now, options, { eligible, retained: ranked.items, fillVacancies });
+}
+
 export function rankRecommendations(
   store: Store,
   taste: ComputedTasteData,
   now: Date,
-  options: { preferenceSlots?: number; explorationSlots?: number } = {}
+  options: RecommendationOptions = {},
+  selection?: { eligible: ScoredCandidate[]; retained: RecommendationItem[]; fillVacancies: boolean }
 ): RecommendationSet {
   const { profile, learning } = taste;
   const { prefLimit, exploreLimit } = resolveSlotDistribution(learning, options);
-  const eligible = scoreEligibleCandidates(store, taste, now);
+  const eligible = selection?.eligible ?? scoreEligibleCandidates(store, taste, now);
+  const retained = selection?.retained ?? [];
+  const prefTarget = Math.min(
+    Math.max(0, prefLimit - retained.filter((item) => item.slotType === 'preference').length),
+    Math.max(0, prefLimit + exploreLimit - retained.length)
+  );
+  const exploreTarget = Math.max(0, exploreLimit - retained.filter((item) => item.slotType === 'exploration').length);
 
   const notes: string[] = [];
   const prefItems: RecommendationItem[] = [];
   const exploreItems: RecommendationItem[] = [];
-  const usedIds = new Set<string>();
-  const usedArtists = new Set<string>();
-  const usedGenres = new Set<string>();
-
   const primaryArtistKey = (album: Album) => splitArtistNorms(album.artist)[0] ?? normalizeIdentity(album.artist);
+  const usedIds = new Set(retained.map(({ album }) => album.id));
+  const usedArtists = new Set(retained.map(({ album }) => primaryArtistKey(album)));
+  const usedGenres = new Set(retained.flatMap(({ album }) => album.genres.map(normalizeIdentity)));
 
-  // Preference slots: keep heavily penalized candidates out of preference slots
-  const prefPool = eligible.filter((c) => c.negativePenalty < 25);
-  const prefSorted = [...prefPool].sort((a, b) => {
-    if (!profile.coldStart && b.preferenceScore !== a.preferenceScore) return b.preferenceScore - a.preferenceScore;
-    if (b.fitScore !== a.fitScore) return b.fitScore - a.fitScore;
-    const clusterDifference = countIndependentClusters(b.qualifyingSources) - countIndependentClusters(a.qualifyingSources);
-    if (clusterDifference) return clusterDifference;
-    if (b.qualityScore !== a.qualityScore) return b.qualityScore - a.qualityScore;
-    return a.album.id.localeCompare(b.album.id);
-  });
+  // Preference slots: keep heavily penalized candidates out of preference slots.
+  const prefSorted = eligible.filter((c) => c.negativePenalty < 25).sort(compareScoredCandidates);
 
   for (const c of prefSorted) {
-    if (prefItems.length >= prefLimit) break;
+    if (prefItems.length >= prefTarget) break;
+    if (usedIds.has(c.album.id)) continue;
     const pk = primaryArtistKey(c.album);
     if (usedArtists.has(pk)) continue;
     usedIds.add(c.album.id);
@@ -393,7 +427,7 @@ export function rankRecommendations(
           (countIndependentClusters(c.qualifyingSources) >= 2 ? 6 : 0) +
           (c.album.sources.some((s) => s.bestNewMusic) ? 5 : 0)
       );
-      const exploreNet = explorationBonus + c.qualityScore - Math.round(c.negativePenalty * 0.6) - c.exposurePenalty;
+      const exploreNet = explorationBonus + c.qualityScore - Math.round(c.negativePenalty * 0.6);
       return { candidate: c, novelGenres, explorationBonus, exploreNet };
     })
     .sort(
@@ -406,7 +440,8 @@ export function rankRecommendations(
     );
 
   for (const e of exploreScored) {
-    if (exploreItems.length >= exploreLimit || prefItems.length + exploreItems.length >= prefLimit + exploreLimit) break;
+    if (retained.length + prefItems.length + exploreItems.length >= prefLimit + exploreLimit) break;
+    if (!selection?.fillVacancies && exploreItems.length >= exploreTarget) break;
     const c = e.candidate;
     const pk = primaryArtistKey(c.album);
     if (usedArtists.has(pk)) continue;
@@ -457,7 +492,7 @@ export function rankRecommendations(
     a.album.id.localeCompare(b.album.id);
   prefItems.sort(byFitDesc);
   exploreItems.sort(byFitDesc);
-  const chosen = [...prefItems, ...exploreItems].map((item, idx) => ({ ...item, rank: idx + 1 }));
+  const chosen = [...retained, ...prefItems, ...exploreItems].map((item, idx) => ({ ...item, rank: idx + 1 }));
 
   return {
     id: randomUUID(),
@@ -469,6 +504,7 @@ export function rankRecommendations(
     eligibleCount: eligible.length,
     coverage: profile.coverage,
     notes,
+    engine: 'heuristic',
     items: chosen
   };
 }

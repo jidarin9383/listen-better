@@ -32,7 +32,7 @@ interface PatrolPreset {
   id: string;
   label: string;
   description: string;
-  target: Omit<PatrolTarget, 'id' | 'lastCapturedAt' | 'lastState' | 'lastMessage'>;
+  target: Omit<PatrolTarget, 'id' | 'lastCapturedAt' | 'lastSuccessAt' | 'lastState' | 'lastMessage'>;
 }
 
 interface PatrolTestPreview {
@@ -45,6 +45,7 @@ interface PatrolTestPreview {
 interface Props {
   request<T>(path: string, body?: unknown, method?: string): Promise<T>;
   onTargetsUpdated(): Promise<void>;
+  onBackgroundQueued?: (delayMs?: number) => void;
   notify?: (msg: string) => void;
   reportError?: (msg: string) => void;
 }
@@ -55,6 +56,10 @@ const STATE_TEXT: Record<'ok' | 'challenge' | 'error', string> = {
   error: '失败'
 };
 
+function lastSuccessfulCapture(target?: PatrolTarget): string | undefined {
+  return target?.lastSuccessAt || (target?.lastState === 'ok' ? target.lastCapturedAt : undefined);
+}
+
 function looksLikeFeedUrl(raw: string): boolean {
   try {
     const u = new URL(raw);
@@ -64,7 +69,7 @@ function looksLikeFeedUrl(raw: string): boolean {
   }
 }
 
-export function PatrolPanel({ request, onTargetsUpdated, notify, reportError }: Props) {
+export function PatrolPanel({ request, onTargetsUpdated, onBackgroundQueued, notify, reportError }: Props) {
   const [targets, setTargets] = useState<PatrolTarget[]>([]);
   const [presets, setPresets] = useState<PatrolPreset[]>([]);
   const [busy, setBusy] = useState('');
@@ -93,7 +98,7 @@ export function PatrolPanel({ request, onTargetsUpdated, notify, reportError }: 
   }, [request]);
 
   useEffect(() => {
-    void load().catch(() => setLocalError('采集源加载失败，请重新打开「连接与同步」后重试。'));
+    void load().catch(() => setLocalError('采集源加载失败，请重新打开「来源」后重试。'));
   }, [load]);
 
   function emitError(msg: string) {
@@ -155,6 +160,7 @@ export function PatrolPanel({ request, onTargetsUpdated, notify, reportError }: 
       const summary = `服务端采集完成：${res.targetsSucceeded}/${res.targetsChecked} 成功，新增 ${res.added} 张、更新 ${res.updated} 张。`;
       setRunSummary(target ? `「${target.label}」${summary}` : summary);
       await Promise.all([load(), onTargetsUpdated()]);
+      onBackgroundQueued?.(2500);
     } catch (e) {
       emitError(e instanceof Error ? e.message : '服务端采集失败');
     } finally {
@@ -257,16 +263,42 @@ export function PatrolPanel({ request, onTargetsUpdated, notify, reportError }: 
   ];
   const extensionRows = rows.filter(({ existing, preset }) => (existing ?? preset?.target)?.transport === 'extension');
   const serverRows = rows.filter(({ existing, preset }) => (existing ?? preset?.target)?.transport !== 'extension');
-  const enabledCount = serverRows.filter(({ existing }) => existing?.enabled).length;
+  const enabledServerTargets = targets.filter((target) => target.enabled && (target.transport === 'server' || target.transport === 'rss'));
+  const enabledCount = enabledServerTargets.length;
+  const staleBefore = Date.now() - 7 * 86_400_000;
+  const hasAttempted = (target: PatrolTarget) =>
+    Boolean(target.lastCapturedAt || target.lastState || target.lastSuccessAt);
+  const pendingFirstRunCount = enabledServerTargets.filter((target) => !hasAttempted(target)).length;
+  const staleCount = enabledServerTargets.filter((target) => {
+    if (!hasAttempted(target)) return false;
+    const lastSuccess = Date.parse(lastSuccessfulCapture(target) ?? '');
+    return !Number.isFinite(lastSuccess) || lastSuccess <= staleBefore;
+  }).length;
+  const failedCount = enabledServerTargets.filter(({ lastState }) => lastState === 'error' || lastState === 'challenge').length;
+  const healthClass = !enabledCount
+    ? 'badge-neutral'
+    : failedCount || staleCount
+      ? 'badge-watch'
+      : pendingFirstRunCount === enabledCount
+        ? 'badge-neutral'
+        : 'badge-pass';
+  const healthLabel = !enabledCount
+    ? '暂无启用的服务端源'
+    : failedCount || staleCount
+      ? `最近失败 ${failedCount} 个 · 近 7 天无成功 ${staleCount} 个`
+      : pendingFirstRunCount === enabledCount
+        ? `服务端巡检已就绪 · ${pendingFirstRunCount} 个待采集`
+        : pendingFirstRunCount > 0
+          ? `服务端巡检正常（${enabledCount - pendingFirstRunCount}/${enabledCount} · ${pendingFirstRunCount} 个待采集）`
+          : `服务端巡检正常（${enabledCount}/${enabledCount}）`;
 
   function renderSource({ key, preset, existing }: (typeof rows)[number]) {
     const target = existing ?? preset?.target;
     if (!target) return null;
     const state = existing?.lastState;
     const stateClass = state === 'ok' ? 'badge-pass' : state === 'challenge' ? 'badge-watch' : state === 'error' ? 'badge-excluded' : 'badge-neutral';
-    const lastCaptured = existing?.lastCapturedAt
-      ? new Date(existing.lastCapturedAt).toLocaleString('zh-CN')
-      : '尚未采集';
+    const lastSuccess = lastSuccessfulCapture(existing);
+    const lastFailure = state && state !== 'ok' ? existing?.lastCapturedAt : undefined;
 
     return (
       <div key={key} className="rule-source-box od-stack" style={{ '--od-gap': '8px' } as React.CSSProperties}>
@@ -284,7 +316,8 @@ export function PatrolPanel({ request, onTargetsUpdated, notify, reportError }: 
           <span className={`badge ${stateClass}`}>{state ? STATE_TEXT[state] : '待采集'}</span>
           <span className="field-hint">{TRANSPORT_LABELS[target.transport]}</span>
         </div>
-        <div className="field-hint mono-num">最近采集 · {lastCaptured}</div>
+        <div className="field-hint mono-num">最近成功 · {lastSuccess ? new Date(lastSuccess).toLocaleString('zh-CN') : '暂无成功记录'}</div>
+        {lastFailure && <div className="field-hint mono-num">最近失败 · {new Date(lastFailure).toLocaleString('zh-CN')}</div>}
         <div className="field-hint break-words">{existing?.lastMessage || preset?.description || target.url}</div>
         <div className="od-row" style={{ justifyContent: 'flex-end', gap: '8px', marginTop: 'auto' }}>
           {target.transport !== 'extension' && existing && (
@@ -314,7 +347,7 @@ export function PatrolPanel({ request, onTargetsUpdated, notify, reportError }: 
       <div className="section-bar">
         <div className="od-cluster" style={{ '--od-gap': '8px', flexWrap: 'wrap' } as React.CSSProperties}>
           <h2 id="patrol-heading" className="cjk-heading" style={{ fontSize: 'var(--text-h2)' }}>服务端自动采集</h2>
-          <span className="badge badge-pass">7×24 无人值守</span>
+          <span className={`badge ${healthClass}`}>{healthLabel}</span>
         </div>
         <button type="button" className="btn btn-primary" disabled={!!busy || !enabledCount} onClick={() => void runPatrol()}>
           {busy === 'run-all' ? <LoaderCircle size={15} className="spin" /> : <Radio size={15} />}

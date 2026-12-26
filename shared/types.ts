@@ -171,6 +171,8 @@ export interface MonthlyAiDraft {
   held: MonthlyAiDraftItem[];
   generatedAt: string;
   maxAlbums?: number;
+  weeklyAllowance?: number;
+  fallbackReason?: 'monthly_cap_reached' | 'weekly_cap_reached' | 'ai_disabled' | 'ai_error' | 'no_candidates';
   overLimitCount?: number;
   manualOverrides?: boolean;
 }
@@ -238,8 +240,19 @@ export interface PatrolTarget {
   parserMode: 'builtin' | 'rss' | 'selector' | 'ai_extract';
   selectorConfig?: PatrolSelectorConfig;
   lastCapturedAt?: string;
+  lastSuccessAt?: string;
   lastState?: 'ok' | 'challenge' | 'error';
   lastMessage?: string;
+}
+
+export interface PatrolHealthSummary {
+  checkedAt: string;
+  date: string;
+  dueServerTotal: number;
+  succeededToday: number;
+  failedToday: { targetId: string; sourceId: string; label: string; state: 'error' | 'challenge'; message: string }[];
+  staleTargets: { targetId: string; sourceId: string; label: string; lastSuccessAt?: string; daysSinceSuccess: number | null; lastMessage?: string }[];
+  majorityFailed: boolean;
 }
 
 export interface TelegramSettings {

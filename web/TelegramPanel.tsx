@@ -388,7 +388,7 @@ export function TelegramPanel({ request, notify, reportError }: Props) {
                     })
                   }
                 />
-                <span>等待 AI 乐评生成后再推送（超时 24 小时兜底）</span>
+                <span>AI 功能开启时，优先推送已有完整乐评的专辑（缺乐评时照常推送）</span>
               </label>
 
               <div className="od-row" style={{ flexWrap: 'wrap', justifyContent: 'space-between', '--od-gap': '12px' } as React.CSSProperties}>

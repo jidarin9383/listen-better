@@ -2,19 +2,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, ChevronDown, ChevronUp, ExternalLink, RefreshCw, Sparkles } from 'lucide-react';
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from '@/components/ui/select';
 import type { PersonalOverview } from '../shared/personal';
-import type { Album, ConnectionStatus, ListeningStatus, Playlist } from '../shared/types';
+import type { Album, ConnectionStatus, ListeningStatus, PatrolHealthSummary, Playlist, WeeklyCheckupState } from '../shared/types';
 import { AlbumCard, type StatusUpdateOptions } from './AlbumCard';
 import { AlbumInspector } from './AlbumInspector';
 import { useAlbumKeyboardNav, useIsWideDesktop } from './useAlbumKeyboardNav';
 
 export type NavPage = 'foryou' | 'albums' | 'playlists' | 'settings';
-export type SettingsTab = 'connect' | 'taste' | 'rules' | 'advanced';
+export type SettingsTab = 'connect' | 'taste' | 'sources' | 'advanced';
 
 interface Props {
   albums: Album[];
   playlists: Playlist[];
   connection: ConnectionStatus | null;
   extensionPaired: boolean;
+  weeklyCheckup?: WeeklyCheckupState;
+  patrolHealth: PatrolHealthSummary | null;
   personal: PersonalOverview | null;
   busy: string | null;
   request: <T>(path: string, body?: unknown, method?: string) => Promise<T>;
@@ -30,6 +32,8 @@ export function ForYouPage({
   playlists,
   connection,
   extensionPaired,
+  weeklyCheckup,
+  patrolHealth,
   personal,
   busy,
   request,
@@ -54,7 +58,7 @@ export function ForYouPage({
   const fitScores = personal?.fitScores;
 
   useEffect(() => {
-    if (personal && (!latestSet || !latestSet.items.length) && activeSelected.length > 0 && !autoGenAttemptedRef.current) {
+    if (personal && !latestSet && activeSelected.length > 0 && !autoGenAttemptedRef.current) {
       autoGenAttemptedRef.current = true;
       void request('/recommendations/generate', {})
         .then(() => onPersonalUpdated())
@@ -76,7 +80,7 @@ export function ForYouPage({
 
   const weeklyItems = useMemo(() => {
     const base =
-      latestSet && latestSet.items.length > 0
+      latestSet
         ? latestSet.items
             .map((item) => {
               const album = liveById.get(item.album.id) ?? item.album;
@@ -110,6 +114,7 @@ export function ForYouPage({
 
     return [...base].sort((a, b) => {
       if (sortBy === 'fit') {
+        if (latestSet) return a.rank - b.rank;
         const slotDiff = (a.slotType === 'preference' ? 0 : 1) - (b.slotType === 'preference' ? 0 : 1);
         const fitDiff = (b.fitScore ?? 0) - (a.fitScore ?? 0);
         if (fitDiff !== 0) return fitDiff;
@@ -231,7 +236,10 @@ export function ForYouPage({
   const learning = profile?.learning;
   const calibrationSummary = profile?.calibrationSummary;
   const hasTasteData = Boolean((profile && !profile.coldStart) || persona || topArtists.length > 0 || avoidedPreview.length > 0);
-  const showOnboarding = !extensionPaired && selectedAlbums.length === 0;
+  const failedToday = patrolHealth?.failedToday.length ?? 0;
+  const staleTargets = patrolHealth?.staleTargets.length ?? 0;
+  const patrolNeedsAttention = failedToday > 0 || staleTargets > 0;
+  const showOnboarding = selectedAlbums.length === 0 && (!connection?.loggedIn || !hasTasteData);
   const weeklyPrefCount = weeklyItems.filter((x) => x.slotType === 'preference').length;
   const weeklyExploreCount = weeklyItems.filter((x) => x.slotType === 'exploration').length;
 
@@ -266,18 +274,42 @@ export function ForYouPage({
         </div>
       </div>
 
+      {patrolHealth && (patrolNeedsAttention ? (
+        <div className="challenge-strip" role="alert">
+          <span>⚠ 服务端巡检异常：今日失败 {failedToday} 个 / 长期未成功 {staleTargets} 个</span>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => go('settings', 'sources')}>
+            查看来源
+          </button>
+        </div>
+      ) : patrolHealth.dueServerTotal > 0 && (
+        <p className="field-hint" role="status">
+          {patrolHealth.succeededToday === 0
+            ? '服务端巡检已就绪 · 等待下次自动巡检'
+            : `服务端巡检正常 · 今日 ${patrolHealth.succeededToday}/${patrolHealth.dueServerTotal} 个源成功`}
+        </p>
+      ))}
+
+      {extensionPaired && weeklyCheckup?.isDue && (
+        <div className="od-cluster">
+          <span className="field-hint">RYM / AOTY 建议本周补抓</span>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => go('settings', 'sources')}>
+            查看逐页补抓清单
+          </button>
+        </div>
+      )}
+
       {showOnboarding && (
         <section className="onboarding-banner" aria-label="首次使用引导">
           <div className="od-stack" style={{ '--od-gap': '6px', maxWidth: '640px' } as React.CSSProperties}>
             <h2 className="cjk-heading" style={{ fontSize: 'var(--text-h3)' }}>
-              配置一次，之后自动为你挑选高分新专
+              连接网易云 → 校准口味 → 开始听
             </h2>
             <p className="field-hint" style={{ fontSize: 'var(--text-sm)' }}>
-              配对 Chrome 自动收录扩展、导入一次听歌记录，再扫码连接网易云，日常只需回来听歌。
+              扫码连接网易云，设置偏好后就可以开始听歌。Chrome 扩展为可选补充，用于收录 RYM / AOTY。
             </p>
           </div>
-          <button type="button" className="btn btn-primary" onClick={() => go('settings', 'connect')}>
-            <span>开始配置</span>
+          <button type="button" className="btn btn-primary" onClick={() => go('settings', connection?.loggedIn ? 'taste' : 'connect')}>
+            <span>{connection?.loggedIn ? '校准口味' : '连接网易云'}</span>
             <ArrowRight size={15} />
           </button>
         </section>
@@ -526,7 +558,7 @@ export function ForYouPage({
         ) : !showOnboarding ? (
           <div className="editorial-panel" style={{ textAlign: 'center', padding: 'var(--sp-8)' }}>
             <p className="field-hint" style={{ fontSize: 'var(--text-sm)', marginBottom: '12px' }}>
-              暂无新的待听高分新专，浏览或等待 Chrome 扩展每日自动巡检后会自动更新。
+              暂无新的待听高分新专，浏览或等待服务端每日自动巡检或手动浏览收录后会自动更新。
             </p>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => go('albums')}>
               <span>查看全部新专</span>

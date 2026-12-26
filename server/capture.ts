@@ -240,7 +240,9 @@ function hasSourceUrlConflict(a: Album, b: Album): boolean {
   return false;
 }
 
-export function dedupeCollaborativeAlbums(albums: Album[]): { albums: Album[]; mergedCount: number } {
+export function dedupeCollaborativeAlbums(
+  albums: Album[], mergedInto?: Map<string, string>
+): { albums: Album[]; mergedCount: number } {
   const out: Album[] = [];
   let mergedCount = 0;
   for (const raw of albums) {
@@ -256,6 +258,7 @@ export function dedupeCollaborativeAlbums(albums: Album[]): { albums: Album[]; m
     });
     if (existing) {
       mergeAlbumRecords(existing, item);
+      if (item.id !== existing.id) mergedInto?.set(item.id, existing.id);
       mergedCount++;
     } else {
       out.push(item);
@@ -267,7 +270,8 @@ export function dedupeCollaborativeAlbums(albums: Album[]): { albums: Album[]; m
 /** The HTTP caller holds the shared job lock. All persistent changes are atomic. */
 export function saveCapture(store: Store, input: ChartCapture): CaptureReceipt {
   return store.transaction(() => {
-    const albums = store.albums();
+    const { albums, userStateSeq: startUserStateSeq } = store.snapshotAlbums();
+    const startSnapshot = structuredClone(albums);
     const settings = store.settings();
     const receipt: CaptureReceipt = { ...structuredClone(input), id: randomUUID(), added: 0, updated: 0 };
 
@@ -360,7 +364,7 @@ export function saveCapture(store: Store, input: ChartCapture): CaptureReceipt {
 
     const today = todayInTimezone(settings.schedule.timezone, new Date(input.observedAt));
     for (const a of albums) a.decision = decide(a, settings, today);
-    store.saveAlbums(albums);
+    store.saveAlbumsPreservingUserState(albums, startSnapshot, { startUserStateSeq });
     store.saveCapture(receipt);
     store.setValue('latest-preview', '');
     return receipt;
@@ -372,7 +376,8 @@ export function mergeCaptureConflict(store: Store, captureId: string, observatio
     const receipt = store.getCapture(captureId);
     const item = receipt?.conflicts?.find((c) => c.sources[0]?.url === observationUrl);
     if (!receipt || !item) throw new Error('待合并记录不存在');
-    const albums = store.albums();
+    const { albums, userStateSeq: startUserStateSeq } = store.snapshotAlbums();
+    const startSnapshot = structuredClone(albums);
     const settings = store.settings();
     let same = albums.filter(
       (a) => normalizeIdentity(a.artist) === normalizeIdentity(item.artist) && normalizeIdentity(a.title) === normalizeIdentity(item.title)
@@ -395,7 +400,7 @@ export function mergeCaptureConflict(store: Store, captureId: string, observatio
     receipt.conflicts = (receipt.conflicts ?? []).filter((c) => c.sources[0]?.url !== observationUrl);
     const today = todayInTimezone(settings.schedule.timezone);
     for (const a of albums) a.decision = decide(a, settings, today);
-    store.saveAlbums(albums);
+    store.saveAlbumsPreservingUserState(albums, startSnapshot, { startUserStateSeq });
     store.updateCapture(receipt);
     store.setValue('latest-preview', '');
     return receipt;

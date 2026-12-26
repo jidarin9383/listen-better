@@ -1,12 +1,17 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DEFAULT_AI_SETTINGS, saveAiSettings } from '../server/ai/client.js';
 import { createApp } from '../server/app.js';
+import { saveTasteCalibration } from '../server/personal/calibration.js';
 import { albumId, decide, defaultSettings } from '../server/policy.js';
+import { generateRecommendations } from '../server/recommendations/ranker.js';
+import { Runner } from '../server/runner.js';
 import { Store } from '../server/store.js';
-import { buildAlbumInlineKeyboard, formatTelegramAlbumMessage } from '../server/telegram/formatter.js';
-import { createFetchWithOptionalProxy, redactBotToken, TelegramService } from '../server/telegram/service.js';
+import { buildAlbumInlineKeyboard, formatLongReviewMessages, formatTelegramAlbumMessage } from '../server/telegram/formatter.js';
+import { createFetchWithOptionalProxy, redactBotToken, TelegramService, type TelegramPatrolHealthSummary } from '../server/telegram/service.js';
 import type { Album } from '../shared/types.js';
 
 function makeAlbum(artist: string, title: string, opts: { coverUrl?: string } = {}): Album {
@@ -73,6 +78,8 @@ describe('Phase 2: Telegram Bot formatter, proxy/redaction, binding & feedback c
     });
     expect(noReviewMsg).toContain('Tom &amp; &lt;Jerry&gt; — Neon &quot;Dreams&quot;');
     expect(noReviewMsg).not.toContain('SHOULD NOT APPEAR');
+    expect(formatTelegramAlbumMessage({ album: alb })).not.toMatch(/\n\n|等待扩展补抓|📝/);
+    expect(formatLongReviewMessages(alb)).toEqual(['暂无基于原页乐评素材生成的 AI 乐评（为避免编造，仅在采集到原页乐评素材后展示）。']);
     const idxNcm = noReviewMsg.indexOf('网易云音乐');
     const idxSp = noReviewMsg.indexOf('Spotify');
     const idxYt = noReviewMsg.indexOf('YouTube Music');
@@ -109,8 +116,16 @@ describe('Phase 2: Telegram Bot formatter, proxy/redaction, binding & feedback c
       }
     });
     const callbacks = kb.inline_keyboard.flat().map((b) => ('callback_data' in b ? b.callback_data : 'url' in b ? b.url : ''));
-    expect(callbacks).toContain(`fb:like:${alb.id}`);
-    expect(callbacks).toContain(`fb:dislike:${alb.id}`);
+    expect(kb.inline_keyboard[0]).toEqual([
+      { text: '❤️ 喜欢', callback_data: `fb:like:${alb.id}` },
+      { text: '✅ 听过', callback_data: `fb:listened:${alb.id}` },
+      { text: '🔖 想听', callback_data: `fb:save:${alb.id}` },
+      { text: '👎 不合口味', callback_data: `fb:dislike:${alb.id}` }
+    ]);
+    expect(buildAlbumInlineKeyboard(alb, { showReasonTags: true }).inline_keyboard.at(-1)).toEqual([
+      { text: '⏭️ 仅跳过', callback_data: `fb:skip:${alb.id}` },
+      { text: '✅ 完成', callback_data: `fbr:done:${alb.id}` }
+    ]);
     expect(callbacks).toContain(`rv:${alb.id}`);
 
     expect(redactBotToken('Fetch https://api.telegram.org/bot123456:ABCDEF_secret_token_999/getMe failed', '123456:ABCDEF_secret_token_999')).not.toContain(
@@ -587,5 +602,461 @@ describe('Phase 2: Telegram Bot formatter, proxy/redaction, binding & feedback c
       store.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+
+describe('P0-C: Telegram delivery and patrol health', () => {
+  let dir: string;
+  let store: Store;
+  let svc: TelegramService;
+  let health: TelegramPatrolHealthSummary;
+  let calls: { method: string; body: Record<string, unknown> }[];
+  let rejectNextMessage: boolean;
+
+  const fetchTelegram: typeof fetch = async (input, init) => {
+    const method = String(input).split('/').at(-1) ?? '';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+    calls.push({ method, body });
+    if (method === 'sendMessage' && rejectNextMessage) {
+      rejectNextMessage = false;
+      return Response.json({ ok: false, error_code: 400, description: 'Test delivery rejected' }, { status: 400 });
+    }
+    return Response.json({ ok: true, result: { message_id: calls.length } });
+  };
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'lb-tg-p0-c-'));
+    store = new Store(dir);
+    calls = [];
+    rejectNextMessage = false;
+    health = {
+      checkedAt: '2026-12-27T08:00:00.000Z',
+      date: '2026-12-27',
+      dueServerTotal: 1,
+      succeededToday: 0,
+      failedToday: [{ targetId: 'error', sourceId: 'aoty', label: 'AOTY <榜单>', state: 'error', message: '请求超时' }],
+      staleTargets: [{ targetId: 'stale', sourceId: 'pitchfork', label: 'Pitchfork', daysSinceSuccess: 8,
+        lastSuccessAt: '2026-12-19T08:00:00.000Z', lastMessage: 'HTTP 503' }],
+      majorityFailed: true
+    };
+    svc = new TelegramService({
+      store,
+      enablePolling: false,
+      getPatrolHealth: () => health,
+      fetchImpl: fetchTelegram
+    });
+    await svc.saveSettings({
+      enabled: true,
+      botToken: '123456:fake-p0-c-token',
+      chatId: '4242',
+      scheduledPush: { enabled: true, hour: 19, minute: 0, daysOfWeek: [0, 1, 2, 3, 4, 5, 6], maxAlbums: 3, waitForAiReview: true }
+    });
+  });
+
+  afterEach(async () => {
+    await svc.stop();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function clickFeedback(data: string, updateId = 1, messageId = 1) {
+    return svc.handleUpdate({
+      update_id: updateId,
+      callback_query: {
+        id: `feedback-${updateId}`,
+        from: { id: 4242, is_bot: false, first_name: 'Owner' },
+        chat_instance: 'feedback-chat',
+        message: {
+          message_id: messageId,
+          date: 1,
+          chat: { id: 4242, type: 'private', first_name: 'Owner' },
+          text: 'card'
+        },
+        data
+      }
+    });
+  }
+
+  it.each([
+    { action: 'like', status: 'liked', queueState: 'listened', reaction: 'liked', slotType: 'preference' },
+    { action: 'listened', status: 'listened', queueState: 'listened', reaction: null, slotType: 'exploration' },
+    { action: 'dislike', status: 'disliked', queueState: 'skipped', reaction: 'disliked', slotType: 'exploration' },
+    { action: 'skip', status: 'skipped', queueState: 'skipped', reaction: null, slotType: 'preference' },
+    { action: 'save', status: 'saved', queueState: 'saved', reaction: null, slotType: 'preference' }
+  ])('records Telegram $action with the latest matching recommendation while sync holds the lock', async ({
+    action, status, queueState, reaction, slotType
+  }) => {
+    const album = makeAlbum('Feedback Artist', 'Feedback Record');
+    store.saveAlbums([album]);
+    const now = new Date();
+    const preferenceSlots = Number(slotType === 'preference');
+    const explorationSlots = Number(slotType === 'exploration');
+    generateRecommendations(store, {
+      now: new Date(now.getTime() - 2000),
+      preferenceSlots: explorationSlots,
+      explorationSlots: preferenceSlots
+    });
+    const matchingSet = generateRecommendations(store, {
+      now: new Date(now.getTime() - 1000),
+      preferenceSlots,
+      explorationSlots
+    });
+    expect(matchingSet.items[0]).toMatchObject({ album: { id: album.id }, slotType });
+    generateRecommendations(store, { now, preferenceSlots: 0, explorationSlots: 0 });
+    store.setValue('latest-preview', 'existing preview');
+    expect(store.acquireLock('busy-sync')).toBe(true);
+
+    try {
+      await clickFeedback(`fb:${action}:${album.id}`);
+
+      expect(store.albums()[0]?.listeningStatus).toBe(status);
+      expect(store.database.prepare(`
+        SELECT context, queue_state, reaction, recommendation_set_id, slot_type
+        FROM preference_signals WHERE candidate_id = ?
+      `).all(album.id)).toEqual([{
+        context: 'telegram-bot',
+        queue_state: queueState,
+        reaction,
+        recommendation_set_id: matchingSet.id,
+        slot_type: slotType
+      }]);
+      expect(store.getValue('latest-preview')).toBe(queueState === 'skipped' ? '' : 'existing preview');
+      expect(store.database.prepare('SELECT owner FROM job_lock WHERE id = 1').get()).toMatchObject({ owner: 'busy-sync' });
+      const reply = calls.find((call) => call.method === 'answerCallbackQuery');
+      expect(reply?.body.text).toEqual(expect.stringContaining(action === 'dislike' ? '已记为不合口味' : '已更新推荐模型'));
+      if (action === 'listened') {
+        expect(reply?.body.text).toBe('✅ 已听过 · 已更新推荐模型');
+        expect(calls.find((call) => call.method === 'editMessageReplyMarkup')?.body.reply_markup).toMatchObject({
+          inline_keyboard: [expect.arrayContaining([
+            { text: '↩️ 撤销（✅ 已听过）', callback_data: `fb:undo:${album.id}` }
+          ])]
+        });
+      }
+    } finally {
+      store.releaseLock('busy-sync');
+    }
+  });
+
+  it.each(['wrong_genre', 'too_harsh', 'too_bland', 'dislike_artist'])(
+    'records reason %s with recommendation context while another job holds the lock',
+    async (reason) => {
+      const album = makeAlbum('Feedback Artist', 'Reasons');
+      store.saveAlbums([album]);
+      const set = generateRecommendations(store, { preferenceSlots: 0, explorationSlots: 1 });
+      expect(set.items[0]?.album.id).toBe(album.id);
+      expect(store.acquireLock('busy-sync')).toBe(true);
+
+      try {
+        await clickFeedback(`fb:dislike:${album.id}`);
+        await clickFeedback(`fbr:${reason}:${album.id}`, 2);
+        expect(store.albums()[0]?.listeningStatus).toBe('disliked');
+        expect(store.database.prepare(`
+          SELECT reaction, reason_tags_json, recommendation_set_id, slot_type
+          FROM preference_signals WHERE candidate_id = ? ORDER BY rowid DESC LIMIT 1
+        `).get(album.id)).toEqual({
+          reaction: 'disliked',
+          reason_tags_json: JSON.stringify([reason]),
+          recommendation_set_id: set.id,
+          slot_type: 'exploration'
+        });
+        expect(calls.filter(({ method }) => method === 'answerCallbackQuery').at(-1)?.body.text)
+          .toBe('已补充避雷原因并更新模型');
+        expect(store.database.prepare('SELECT owner FROM job_lock WHERE id = 1').get())
+          .toMatchObject({ owner: 'busy-sync' });
+      } finally {
+        store.releaseLock('busy-sync');
+      }
+    }
+  );
+
+  it('records unmatched feedback and restores the main keyboard on undo while the lock is held', async () => {
+    const album = makeAlbum('Feedback Artist', 'Without Recommendation');
+    store.saveAlbums([album]);
+    generateRecommendations(store, { preferenceSlots: 0, explorationSlots: 0 });
+    expect(store.acquireLock('busy-sync')).toBe(true);
+
+    try {
+      await clickFeedback(`fb:listened:${album.id}`);
+      expect(store.albums()[0]?.listeningStatus).toBe('listened');
+      await clickFeedback(`fb:undo:${album.id}`, 2);
+      expect(store.albums()[0]?.listeningStatus).toBe('unheard');
+      expect(store.database.prepare(`
+        SELECT queue_state, reaction, recommendation_set_id, slot_type
+        FROM preference_signals WHERE candidate_id = ? ORDER BY rowid
+      `).all(album.id)).toEqual(['listened', 'unheard'].map((queue_state) => ({
+        queue_state, reaction: null, recommendation_set_id: null, slot_type: null
+      })));
+      expect(calls.filter(({ method }) => method === 'answerCallbackQuery').map(({ body }) => body.text))
+        .toEqual(['✅ 已听过 · 已更新推荐模型', '已撤销反馈']);
+      expect(calls.filter(({ method }) => method === 'editMessageReplyMarkup').at(-1)?.body.reply_markup)
+        .toMatchObject({ inline_keyboard: buildAlbumInlineKeyboard(album).inline_keyboard });
+      expect(store.database.prepare('SELECT owner FROM job_lock WHERE id = 1').get())
+        .toMatchObject({ owner: 'busy-sync' });
+    } finally {
+      store.releaseLock('busy-sync');
+    }
+  });
+
+  it('preserves acknowledged listening status after a concurrent refresh saves its results', async () => {
+    const album = makeAlbum('Feedback Artist', 'During Refresh');
+    store.saveAlbums([album]);
+    let markRefreshStarted!: () => void;
+    let finishRefresh!: () => void;
+    const refreshStarted = new Promise<void>((resolve) => { markRefreshStarted = resolve; });
+    const refreshCanFinish = new Promise<void>((resolve) => { finishRefresh = resolve; });
+    const runner = new Runner(store, {
+      refresh: async (_settings, existing) => {
+        markRefreshStarted();
+        await refreshCanFinish;
+        return { albums: existing, statuses: [] };
+      }
+    }, { match: async () => null, sync: async () => null });
+
+    const run = runner.start('refresh');
+    try {
+      await refreshStarted;
+      expect(store.database.prepare('SELECT owner FROM job_lock WHERE id = 1').get())
+        .toMatchObject({ owner: run.id });
+      await clickFeedback(`fb:listened:${album.id}`);
+      expect(calls.find(({ method }) => method === 'answerCallbackQuery')?.body.text)
+        .toBe('✅ 已听过 · 已更新推荐模型');
+      expect(store.albums()[0]?.listeningStatus).toBe('listened');
+    } finally {
+      finishRefresh();
+      await runner.wait();
+    }
+    expect(store.runs().find(({ id }) => id === run.id)?.status).toBe('succeeded');
+    expect(store.albums()[0]?.listeningStatus).toBe('listened');
+  });
+
+  it('attributes feedback to the recommendation set and slot shown on the delivered card', async () => {
+    const album = makeAlbum('Feedback Artist', 'Original Card');
+    store.saveAlbums([album]);
+    const now = new Date();
+    const deliveredSet = generateRecommendations(store, {
+      now: new Date(now.getTime() - 1000), preferenceSlots: 0, explorationSlots: 1
+    });
+    expect(await svc.pushPicks('manual_pick')).toMatchObject({ sentCount: 1 });
+    const delivery = store.database.prepare(`
+      SELECT message_id FROM telegram_deliveries WHERE album_id = ? AND kind = 'manual_pick'
+    `).get(album.id) as { message_id: number } | undefined;
+    assert.ok(delivery);
+    const newerSet = generateRecommendations(store, { now, preferenceSlots: 1, explorationSlots: 0 });
+    expect(newerSet.items[0]).toMatchObject({ album: { id: album.id }, slotType: 'preference' });
+
+    await clickFeedback(`fb:listened:${album.id}`, 1, delivery.message_id);
+    expect(store.database.prepare(`
+      SELECT recommendation_set_id, slot_type FROM preference_signals WHERE candidate_id = ?
+    `).get(album.id)).toEqual({ recommendation_set_id: deliveredSet.id, slot_type: 'exploration' });
+  });
+
+  it('fills three slots from the eligible pool after delivering all ten snapshot albums', async () => {
+    const albums = Array.from({ length: 13 }, (_, i) => makeAlbum(`Artist ${i}`, `Record ${i}`));
+    store.saveAlbums(albums);
+    const snapshot = generateRecommendations(store);
+    expect(snapshot.items).toHaveLength(10);
+
+    expect(await svc.pushPicks('scheduled_pick', { maxAlbums: 10 })).toMatchObject({ sentCount: 10 });
+    expect(await svc.pushPicks('scheduled_pick')).toMatchObject({ sentCount: 3 });
+    expect(await svc.pushPicks('scheduled_pick')).toMatchObject({ sentCount: 0 });
+    const rows = store.database.prepare("SELECT album_id FROM telegram_deliveries WHERE kind = 'scheduled_pick' ORDER BY rowid")
+      .all() as { album_id: string }[];
+    expect(rows).toHaveLength(13);
+    expect(new Set(rows.slice(0, 10).map((r) => r.album_id))).toEqual(new Set(snapshot.items.map((item) => item.album.id)));
+    expect(new Set(rows.map((r) => r.album_id))).toEqual(new Set(albums.map((album) => album.id)));
+  });
+
+  it('excludes a manual pick from the next scheduled push', async () => {
+    store.saveAlbums([makeAlbum('First Artist', 'First Record'), makeAlbum('Second Artist', 'Second Record')]);
+    expect(await svc.pushPicks('manual_pick', { maxAlbums: 1 })).toMatchObject({ sentCount: 1 });
+    expect(await svc.pushPicks('scheduled_pick')).toMatchObject({ sentCount: 1 });
+    const rows = store.database.prepare('SELECT album_id, kind FROM telegram_deliveries ORDER BY rowid')
+      .all() as { album_id: string; kind: string }[];
+    expect(rows.map((r) => r.kind)).toEqual(['manual_pick', 'scheduled_pick']);
+    const [manual, scheduled] = rows;
+    assert.ok(manual && scheduled, 'Expected both manual and scheduled deliveries');
+    expect(manual.album_id).not.toBe(scheduled.album_id);
+  });
+
+  it('does not deliver the same album when manual and scheduled pushes overlap', async () => {
+    const album = makeAlbum('Concurrent Artist', 'Concurrent Record');
+    store.saveAlbums([album]);
+
+    await Promise.all([svc.pushPicks('manual_pick'), svc.pushPicks('scheduled_pick')]);
+
+    const rows = store.database.prepare('SELECT kind FROM telegram_deliveries WHERE album_id = ?').all(album.id);
+    expect(rows).toHaveLength(1);
+  });
+
+  it('fills an exhausted snapshot with eligible albums despite unrelated delivery kinds', async () => {
+    const delivered = makeAlbum('Delivered Artist', 'Delivered Record');
+    const listened = { ...makeAlbum('Listened Artist', 'Listened Record'), listeningStatus: 'listened' as const };
+    store.saveAlbums([delivered, { ...listened, listeningStatus: undefined }]);
+    expect(generateRecommendations(store).items).toHaveLength(2);
+    const eligible = Array.from({ length: 3 }, (_, i) => makeAlbum(`Eligible Artist ${i}`, `Eligible Record ${i}`));
+    const hidden = { ...makeAlbum('Hidden Artist', 'Hidden Record'), excluded: true };
+    const avoided = makeAlbum('Avoided Artist', 'Avoided Record');
+    const [source] = avoided.sources;
+    assert.ok(source, 'Expected a source for the avoided album');
+    source.rawGenres = ['Black Metal'];
+    source.genreEvidenceLevel = 'album';
+    store.saveAlbums([delivered, listened, hidden, avoided, ...eligible]);
+    saveTasteCalibration(store, { hardAvoidances: ['extreme_metal'] });
+    const insert = store.database.prepare(`INSERT INTO telegram_deliveries
+      (id, album_id, chat_id, kind, delivered_at) VALUES (?, ?, '4242', ?, ?)`);
+    insert.run('manual', delivered.id, 'manual_pick', health.checkedAt);
+    const [challengeAlbum, healthAlbum] = eligible;
+    assert.ok(challengeAlbum && healthAlbum, 'Expected albums for both unrelated delivery kinds');
+    insert.run('challenge', challengeAlbum.id, 'challenge_alert', health.checkedAt);
+    insert.run('health', healthAlbum.id, 'patrol_health_alert', health.checkedAt);
+
+    expect(await svc.pushPicks('scheduled_pick')).toMatchObject({ sentCount: 3 });
+    const rows = store.database.prepare("SELECT album_id FROM telegram_deliveries WHERE kind = 'scheduled_pick'").all();
+    expect(rows).toEqual(expect.arrayContaining(eligible.map(({ id }) => ({ album_id: id }))));
+    expect(rows).toHaveLength(3);
+  });
+
+  it('rechecks hard avoidance for albums from a saved recommendation snapshot', async () => {
+    const album = makeAlbum('Metal Artist', 'Previously Recommended Record');
+    const [source] = album.sources;
+    assert.ok(source, 'Expected a source for the previously recommended album');
+    source.rawGenres = ['Black Metal'];
+    source.genreEvidenceLevel = 'album';
+    store.saveAlbums([album]);
+    expect(generateRecommendations(store).items.map((item) => item.album.id)).toEqual([album.id]);
+    saveTasteCalibration(store, { hardAvoidances: ['extreme_metal'] });
+
+    expect(await svc.pushPicks('scheduled_pick')).toMatchObject({ sentCount: 0 });
+  });
+
+  it.each([true, false])('orders scheduled picks with review priority=%s', async (waitForAiReview) => {
+    const { scheduledPush } = svc.getSettings();
+    await svc.saveSettings({ scheduledPush: { ...scheduledPush, waitForAiReview } });
+    saveAiSettings(store, { ...DEFAULT_AI_SETTINGS, enabled: true });
+    store.saveAlbums(Array.from({ length: 3 }, (_, i) => makeAlbum(`New Artist ${i}`, `New Record ${i}`)));
+    const [first, second, reviewed] = generateRecommendations(store).items;
+    assert.ok(first && second && reviewed, 'Expected three recommendations for the scheduled push');
+    store.database.prepare(`INSERT INTO album_reviews_ai
+      (album_id, evidence_hash, evidence_level, short_review, long_review, model, generated_at)
+      VALUES (?, 'hash', 'full', '完整短评', '完整长评', 'test', ?)`)
+      .run(reviewed.album.id, new Date().toISOString());
+
+    expect(await svc.pushPicks('scheduled_pick')).toMatchObject({ sentCount: 3, skippedCount: 0 });
+    const captions = calls.filter((call) => call.method === 'sendPhoto').map((call) => String(call.body.caption));
+    expect(captions).toHaveLength(3);
+    const expectedOrder = waitForAiReview ? [reviewed, first, second] : [first, second, reviewed];
+    expectedOrder.forEach(({ album }, index) => expect(captions[index]).toContain(album.title));
+    expect(captions[waitForAiReview ? 0 : 2]).toContain('完整短评');
+  });
+
+  it.each([true, false])('reports the next local push in /status with health provider=%s', async (hasHealthProvider) => {
+    if (!hasHealthProvider) {
+      await svc.stop();
+      svc = new TelegramService({ store, enablePolling: false, fetchImpl: fetchTelegram });
+    }
+    const [failure] = health.failedToday;
+    assert.ok(failure, 'Expected a failed patrol target');
+    failure.message = 'Timeout <upstream> & retry';
+    const settings = store.settings();
+    const timeZone = 'America/New_York';
+    store.saveSettings({ ...settings, schedule: { ...settings.schedule, timezone: timeZone } });
+    svc.reconfigureSchedule();
+    const nextPush = svc.nextScheduledPush();
+    expect(nextPush).toBeTruthy();
+
+    await svc.handleUpdate({
+      update_id: 1,
+      message: {
+        message_id: 1,
+        date: 1,
+        chat: { id: 4242, type: 'private', first_name: 'Owner' },
+        from: { id: 4242, is_bot: false, first_name: 'Owner' },
+        text: '/status',
+        entities: [{ type: 'bot_command', offset: 0, length: 7 }]
+      }
+    });
+    const status = String(calls.find((call) => call.method === 'sendMessage')?.body.text);
+    if (hasHealthProvider) {
+      expect(status).toContain('今日巡检：成功 0 / 到期 1，失败 1');
+      expect(status).toContain('AOTY &lt;榜单&gt;');
+      expect(status).toContain('Timeout &lt;upstream&gt; &amp; retry');
+      expect(status).toContain('Pitchfork');
+    } else {
+      expect(status).toContain('今日巡检：暂无服务端数据');
+    }
+    expect(status).toContain(new Date(nextPush!).toLocaleString('zh-CN', { timeZone, hour12: false }));
+    expect(status).not.toContain('状态正常');
+  });
+
+  it('sends one combined patrol alert and deduplicates each condition by its own period', async () => {
+    const now = new Date(health.checkedAt);
+    expect(await Promise.all([svc.notifyPatrolHealth(health, now), svc.notifyPatrolHealth(health, now)]))
+      .toEqual([true, false]);
+    expect(await svc.notifyPatrolHealth(health, now)).toBe(false);
+    const messages = () => calls.filter((call) => call.method === 'sendMessage');
+    expect(messages()).toHaveLength(1);
+    const [combined] = messages();
+    assert.ok(combined, 'Expected a combined patrol alert');
+    expect(combined.body).toMatchObject({ parse_mode: 'HTML' });
+    expect(combined.body.text).toContain('过半失败');
+    expect(combined.body.text).toContain('Pitchfork');
+    expect(combined.body.text).toContain('HTTP 503');
+    const deliveries = store.database.prepare(
+      "SELECT album_id, message_id, delivered_at FROM telegram_deliveries WHERE kind = 'patrol_health_alert' ORDER BY album_id"
+    ).all();
+    expect(deliveries).toEqual([
+      { album_id: 'patrol:majority:2026-12-27', message_id: 1, delivered_at: health.checkedAt },
+      { album_id: 'patrol:stale:stale:2026-12-19T08:00:00.000Z', message_id: 1, delivered_at: health.checkedAt }
+    ]);
+
+    const nextDay = { ...health, date: '2026-12-28' };
+    expect(await svc.notifyPatrolHealth(nextDay, new Date('2026-12-28T08:00:00.000Z'))).toBe(true);
+    const [, nextDayAlert] = messages();
+    assert.ok(nextDayAlert, 'Expected a new majority-failure alert on the next day');
+    expect(nextDayAlert.body.text).toContain('过半失败');
+    expect(nextDayAlert.body.text).not.toContain('Pitchfork');
+
+    const [staleTarget] = health.staleTargets;
+    assert.ok(staleTarget, 'Expected a stale patrol target');
+    const staleAgain = {
+      ...nextDay,
+      date: '2027-01-06',
+      majorityFailed: false,
+      failedToday: [],
+      staleTargets: [{ ...staleTarget, lastSuccessAt: '2026-12-29T08:00:00.000Z' }]
+    };
+    expect(await svc.notifyPatrolHealth(staleAgain, new Date('2027-01-06T08:00:00.000Z'))).toBe(true);
+    expect(await svc.notifyPatrolHealth(staleAgain)).toBe(false);
+    expect(messages()).toHaveLength(3);
+    const [, , repeatStaleAlert] = messages();
+    assert.ok(repeatStaleAlert, 'Expected an alert for the new stale period');
+    expect(repeatStaleAlert.body.text).toContain('Pitchfork');
+    expect(repeatStaleAlert.body.text).not.toContain('过半失败');
+  });
+
+  it('retries rejected patrol alerts and escapes source labels and error details', async () => {
+    const [failure] = health.failedToday;
+    const [staleTarget] = health.staleTargets;
+    assert.ok(failure && staleTarget, 'Expected failed and stale patrol targets');
+    failure.message = 'Request <limit> & retry';
+    staleTarget.label = 'Pitchfork <daily> & weekly';
+    staleTarget.lastMessage = 'HTTP <503> & retry';
+    rejectNextMessage = true;
+    const deliveries = store.database.prepare("SELECT album_id FROM telegram_deliveries WHERE kind = 'patrol_health_alert'");
+
+    expect(await svc.notifyPatrolHealth(health)).toBe(false);
+    expect(deliveries.all()).toHaveLength(0);
+    expect(await svc.notifyPatrolHealth(health)).toBe(true);
+    expect(await svc.notifyPatrolHealth(health)).toBe(false);
+    expect(deliveries.all()).toHaveLength(2);
+    const messages = calls.filter((call) => call.method === 'sendMessage');
+    expect(messages).toHaveLength(2);
+    const [, retry] = messages;
+    assert.ok(retry, 'Expected a retry after the rejected patrol alert');
+    const alert = retry.body.text;
+    expect(alert).toContain('Request &lt;limit&gt; &amp; retry');
+    expect(alert).toContain('Pitchfork &lt;daily&gt; &amp; weekly');
+    expect(alert).toContain('HTTP &lt;503&gt; &amp; retry');
   });
 });

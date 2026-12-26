@@ -4,7 +4,7 @@ import { formatSourceScore } from '../shared/format';
 import { hasAlbumReviewEvidence, normalizeAiInlineText, parseLongReviewBlocks } from '../shared/review-evidence';
 import type { Album, AlbumAiReview, ListenLinks, PlatformLink, SourceName } from '../shared/types';
 
-import { getWebSourceLabel } from './sourceMeta';
+import { getWebSourceLabel, getWebSourceName } from './sourceMeta';
 
 const SOURCE_ORIGINS: Record<string, string> = {
   aoty: 'https://www.albumoftheyear.org',
@@ -108,6 +108,7 @@ export function SourceReviewLinks({
     .map((source) => {
       const obs = album.sources.find((s) => s.source === source);
       const label = getWebSourceLabel(source);
+      const name = getWebSourceName(source);
       const hasCanonical = Boolean(obs && isCanonicalDetailUrl(source, obs.url));
       const stanceClass = lowSet.has(source) ? 'is-low' : highSet.has(source) ? 'is-high' : '';
       const stanceMark = lowSet.has(source) ? ' ↓' : highSet.has(source) ? ' ↑' : '';
@@ -120,7 +121,7 @@ export function SourceReviewLinks({
             target="_blank"
             rel="noopener noreferrer"
             onClick={(e) => e.stopPropagation()}
-            title={`打开 ${label} 推荐原页`}
+            title={`打开 ${name} 推荐原页`}
           >
             <span>{label} 精选{stanceMark}</span>
             <ExternalLink size={10} />
@@ -138,7 +139,7 @@ export function SourceReviewLinks({
             target="_blank"
             rel="noopener noreferrer"
             onClick={(e) => e.stopPropagation()}
-            title={`打开 ${label} 乐评原页`}
+            title={`打开 ${name} 乐评原页`}
           >
             <span>
               {label} {formatSourceScore(obs.score, obs.scale)}
@@ -159,7 +160,7 @@ export function SourceReviewLinks({
             target="_blank"
             rel="noopener noreferrer"
             onClick={(e) => e.stopPropagation()}
-            title={`在 ${label} 查看《${album.title}》`}
+            title={`在 ${name} 查看《${album.title}》`}
           >
             <span>
               {label} {formatSourceScore(obs.score, obs.scale)}
@@ -179,7 +180,7 @@ export function SourceReviewLinks({
             target="_blank"
             rel="noopener noreferrer"
             onClick={(e) => e.stopPropagation()}
-            title={`在 ${label} 搜索《${album.title}》`}
+            title={`在 ${name} 搜索《${album.title}》`}
           >
             <span>搜 {label}</span>
             <ExternalLink size={10} />
@@ -481,7 +482,7 @@ export function AlbumAiReviewBlock({
             type="button"
             className="btn btn-secondary btn-sm"
             disabled={busy || !hasEvidence || (!aiEnabled && !review)}
-            title={!hasEvidence ? '待 Chrome 扩展补抓原页乐评或描述词后方可生成' : undefined}
+            title={!hasEvidence ? '等待采集到原页乐评素材后生成' : undefined}
             onClick={() => generate(Boolean(review))}
           >
             {busy ? <LoaderCircle size={12} className="spin" /> : <Sparkles size={12} />}
@@ -499,10 +500,10 @@ export function AlbumAiReviewBlock({
       {!review ? (
         <p className="field-hint" style={{ fontSize: 'var(--text-xs)' }}>
           {!hasEvidence
-            ? '待补抓原页乐评：需等 Chrome 扩展补抓详情页后基于真实原页内容自动提炼。'
+            ? '等待采集到原页乐评素材后生成。'
             : aiEnabled
               ? '已采集原页乐评素材，点击「生成乐评」基于原页内容提炼档案笔记。'
-              : '在「设置 → AI 与高级」启用模型后，可基于原页乐评素材生成中文档案笔记。'}
+              : '在「设置 → 连接」启用模型后，可基于原页乐评素材生成中文档案笔记。'}
         </p>
       ) : (
         <>

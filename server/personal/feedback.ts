@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { getEffectiveAlbumDescriptors } from '../../shared/review-evidence.js';
 import type { FeedbackQueueState, FeedbackReaction, FeedbackReasonTag } from '../../shared/personal.js';
 import type { Album, ListeningStatus } from '../../shared/types.js';
 import type { Store } from '../store.js';
@@ -46,12 +47,7 @@ export function recordAlbumFeedback(
   const mapped = mapStatus(status, explicitReaction);
   const artistNorm = normalizeIdentity(album.artist);
   const titleNorm = normalizeIdentity(album.title);
-  const descriptors = [
-    ...new Set([
-      ...(album.descriptors ?? []),
-      ...(album.sources ?? []).flatMap((s) => s.descriptors ?? [])
-    ].map((d) => d.trim()).filter(Boolean))
-  ].slice(0, 20);
+  const descriptors = getEffectiveAlbumDescriptors(album).slice(0, 20);
   const reasonTags = [...new Set(extra.reasonTags ?? [])];
   const sourceTags = [...new Set((album.sources ?? []).filter((s) => s.status === 'ok').map((s) => s.source))];
 

@@ -1,15 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../server/app.js';
 import { DEFAULT_AI_SETTINGS, saveAiSettings, type LlmClient, type LlmJsonRequest } from '../server/ai/client.js';
-import { generateRecommendationsSmart } from '../server/ai/curator.js';
+import { generateRecommendationsSmart, maintainWeeklyRecommendations } from '../server/ai/curator.js';
 import { recordAlbumFeedback } from '../server/personal/feedback.js';
 import { importPersonalData } from '../server/personal/imports.js';
 import { computeTasteModel } from '../server/personal/learning.js';
-import { computeTasteData } from '../server/personal/profile.js';
-import { generateRecommendations } from '../server/recommendations/ranker.js';
+import { buildCorroborationQueue, buildTasteProfile, computeTasteData, TASTE_CALIBRATION_KEY } from '../server/personal/profile.js';
+import { generateRecommendations, getIsoWeekKey, listRecommendationSets, scoreEligibleCandidates } from '../server/recommendations/ranker.js';
 import { albumId, decide, defaultSettings } from '../server/policy.js';
 import { Runner } from '../server/runner.js';
 import { Store } from '../server/store.js';
@@ -62,7 +62,7 @@ function makeAlbum(
   return album;
 }
 
-describe('Phase 1: feedback-learning ranker, exposure cooldown, overrides & P0 fixes', () => {
+describe('Phase 1: feedback-learning ranker, weekly recommendations, overrides & P0 fixes', () => {
   it('suppresses matching genres/descriptors/artists from negative feedback and respects reasonTags & manual avoidance overrides', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'lb-feedback-learn-'));
     const store = new Store(dir);
@@ -139,7 +139,7 @@ describe('Phase 1: feedback-learning ranker, exposure cooldown, overrides & P0 f
     }
   });
 
-  it('activates adaptive weights after >= 5 explicit feedbacks, rebounds cleanly on supersession/reset, and rotates exposed unclicked albums', () => {
+  it('activates adaptive weights after >= 5 explicit feedbacks, rebounds on reset, and preserves ranking after repeated generation', () => {
     const dir = mkdtempSync(join(tmpdir(), 'lb-adaptive-weights-'));
     const store = new Store(dir);
     try {
@@ -176,13 +176,13 @@ describe('Phase 1: feedback-learning ranker, exposure cooldown, overrides & P0 f
       recordAlbumFeedback(store, pool[4]!, 'liked', 'liked');
       expect(computeTasteModel(store).activeAdaptiveWeights).toBe(true);
 
-      // Exposure cooldown rotates out previously shown unclicked albums when generating next set
+      // Generating a set alone does not change ranking.
       const set1 = generateRecommendations(store, { preferenceSlots: 1, explorationSlots: 0 });
       const firstRankId = set1.items[0]!.album.id;
       const set2 = generateRecommendations(store, { preferenceSlots: 1, explorationSlots: 0 });
-      expect(set2.items[0]!.album.id).not.toBe(firstRankId);
+      expect(set2.items[0]!.album.id).toBe(firstRankId);
       const set3 = generateRecommendations(store, { preferenceSlots: 3, explorationSlots: 0 });
-      expect(set3.items.some((i) => i.breakdown.exposurePenalty! >= 6)).toBe(true);
+      expect(set3.items.map((i) => i.breakdown.exposurePenalty)).toEqual([0, 0, 0]);
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
@@ -377,7 +377,7 @@ describe('Phase 1: feedback-learning ranker, exposure cooldown, overrides & P0 f
       });
       recordAlbumFeedback(store, makeAlbum('Like Gaze', 'Velvet', ['Shoegaze', 'Dream Pop'], ['ethereal', 'lush']), 'liked', 'liked');
 
-      // Generate twice so exposurePenalty accumulates on top preference items
+      // Repeat generation without applying any feedback.
       const rec1 = generateRecommendations(store, { preferenceSlots: 3, explorationSlots: 1 });
       const rec2 = generateRecommendations(store, { preferenceSlots: 3, explorationSlots: 1 });
 
@@ -390,13 +390,14 @@ describe('Phase 1: feedback-learning ranker, exposure cooldown, overrides & P0 f
       for (let i = 1; i < prefItems.length; i++) {
         expect(prefItems[i - 1]!.matchIndex).toBeGreaterThanOrEqual(prefItems[i]!.matchIndex);
       }
-      // Top preference fitScore must NOT drop below exploration due to exposurePenalty
+      // The highest preference fit remains ahead of exploration.
       expect(prefItems[0]!.matchIndex).toBeGreaterThan(expItems[0]!.matchIndex);
-      // Verify fitScore stays consistent between rec1 and rec2 even when exposurePenalty increases
+      // Feature snapshots do not change fit or preference scores.
       const fav1 = rec1.items.find((i) => i.album.id === favoriteBand.id)!;
       const fav2 = rec2.items.find((i) => i.album.id === favoriteBand.id)!;
       expect(fav2.matchIndex).toBe(fav1.matchIndex);
-      expect(fav2.breakdown.exposurePenalty).toBeGreaterThan(0);
+      expect(fav2.breakdown.exposurePenalty).toBe(0);
+      expect(fav2.breakdown.totalScore).toBe(fav1.breakdown.totalScore);
 
       // AI curator must sort returned items descending by calibrated matchIndex
       saveAiSettings(store, { ...DEFAULT_AI_SETTINGS, enabled: true, model: 'test-model' });
@@ -439,9 +440,200 @@ describe('Phase 1: feedback-learning ranker, exposure cooldown, overrides & P0 f
       } finally {
         await app.close();
       }
+
+      const maintained = await maintainWeeklyRecommendations(store, { preferenceSlots: 3, explorationSlots: 1 }, aiMock);
+      expect(maintained.id).toBe(aiSet.id);
+      expect(maintained.items).toEqual(aiSet.items);
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+it.each(['listened', 'liked', 'disliked', 'hard avoidance'] as const)(
+  'keeps weekly order and AI fields after %s, fills only the gap, and starts a fresh set on local Monday',
+  async (removal) => {
+    const dir = mkdtempSync(join(tmpdir(), 'lb-weekly-'));
+    const store = new Store(dir);
+    try {
+      const now = new Date('2026-12-27T15:00:00Z');
+      const nextWeek = new Date('2026-12-27T16:00:00Z');
+      expect(getIsoWeekKey(now, 'Asia/Taipei')).toBe('2026-W52');
+      expect(getIsoWeekKey(nextWeek, 'Asia/Taipei')).toBe('2026-W53');
+      expect(getIsoWeekKey(new Date('2027-01-01T12:00:00Z'), 'Asia/Taipei')).toBe('2026-W53');
+      const albums = Array.from({ length: 4 }, (_, i) => {
+        const album = makeAlbum(`Artist ${i}`, `Album ${i}`, ['Indie Rock']);
+        return { ...album, releaseDate: '2026-12-17', sources: album.sources.map((source) => ({ ...source, observedAt: now.toISOString() })) };
+      });
+      store.saveAlbums(albums);
+      const client = { checkConnection: vi.fn(), completeJson: vi.fn() };
+      const options = { preferenceSlots: 2, explorationSlots: 0, now };
+      const [first, concurrent] = await Promise.all([
+        maintainWeeklyRecommendations(store, options, client),
+        maintainWeeklyRecommendations(store, options, client)
+      ]);
+      expect(concurrent.id).toBe(first.id);
+      expect(first.items).toHaveLength(2);
+      const [removed, kept] = first.items;
+      const customized = { ...kept!, rank: 1, slotType: 'exploration', matchIndex: 99, reasons: ['AI reason'] };
+      const seeded = { ...first, engine: 'ai', items: [customized, { ...removed!, rank: 2 }] };
+      store.database.prepare('UPDATE recommendation_sets SET payload_json = ? WHERE id = ?').run(JSON.stringify(seeded), first.id);
+      const impressions = () => store.database.prepare('SELECT * FROM recommendation_impressions ORDER BY rowid').all();
+      const snapshot = impressions();
+      expect((await maintainWeeklyRecommendations(store, options, client)).items).toEqual(seeded.items);
+
+      if (removal === 'hard avoidance') {
+        store.saveAlbums(albums.map((album) => album.id === removed!.album.id
+          ? {
+            ...album,
+            sources: album.sources.map((source) => ({
+              ...source, rawGenres: ['Black Metal'], genreEvidenceLevel: 'album' as const
+            }))
+          }
+          : album));
+        store.setValue(TASTE_CALIBRATION_KEY, JSON.stringify({
+          version: 'v1', updatedAt: now.toISOString(), hardAvoidances: ['extreme_metal']
+        }));
+      } else {
+        recordAlbumFeedback(store, removed!.album, removal);
+      }
+      const maintained = await maintainWeeklyRecommendations(store, options, client);
+      expect(maintained.id).toBe(first.id);
+      expect(maintained.items).toHaveLength(2);
+      expect(maintained.items[0]).toEqual(customized);
+      expect(maintained.items[1]!.rank).toBe(2);
+      expect(maintained.items.map(({ album }) => album.id)).not.toContain(removed!.album.id);
+      expect(listRecommendationSets(store)).toHaveLength(1);
+      const afterMaintainedImpressions = impressions() as Array<{ album_id: string }>;
+      expect(afterMaintainedImpressions.slice(0, snapshot.length)).toEqual(snapshot);
+      expect(afterMaintainedImpressions).toHaveLength(snapshot.length + 1);
+      expect(afterMaintainedImpressions.at(-1)!.album_id).toBe(maintained.items[1]!.album.id);
+      expect(afterMaintainedImpressions.filter((row) => row.album_id === kept!.album.id)).toHaveLength(1);
+      expect((await maintainWeeklyRecommendations(store, options, client)).items).toEqual(maintained.items);
+      expect(impressions()).toHaveLength(snapshot.length + 1);
+      expect(client.completeJson).not.toHaveBeenCalled();
+
+      store.database.prepare(`
+        INSERT INTO telegram_deliveries (id, album_id, chat_id, kind, delivered_at)
+        VALUES ('prior', ?, 'chat', 'instant_pick', ?)
+      `).run(kept!.album.id, '2026-12-27T15:59:59.999Z');
+      const next = await maintainWeeklyRecommendations(store, { ...options, now: nextWeek }, client);
+      expect(next.id).not.toBe(first.id);
+      expect(next.items).toHaveLength(2);
+      expect(next.items.map(({ album }) => album.id)).not.toContain(kept!.album.id);
+      expect(listRecommendationSets(store)).toHaveLength(2);
+      expect(impressions()).toHaveLength(snapshot.length + 3);
+
+      const fallback = await maintainWeeklyRecommendations(store, {
+        ...options, preferenceSlots: 3, forceRegenerate: true, now: new Date(nextWeek.getTime() + 1)
+      }, client);
+      expect(fallback.items.map(({ album }) => album.id)).toContain(kept!.album.id);
+      expect(fallback.items).toHaveLength(3);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+);
+
+it('keeps an exhausted weekly set stable across a month boundary within the same ISO week', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-weekly-exhausted-'));
+  const store = new Store(dir);
+  try {
+    const now = new Date('2026-12-31T15:59:59Z');
+    const nextMonth = new Date('2026-12-31T16:00:00Z');
+    expect(getIsoWeekKey(now, 'Asia/Taipei')).toBe('2026-W53');
+    expect(getIsoWeekKey(nextMonth, 'Asia/Taipei')).toBe('2026-W53');
+    const album = makeAlbum('Exhausted Artist', 'Only Candidate', ['Indie Rock']);
+    store.saveAlbums([{
+      ...album,
+      releaseDate: '2026-12-17',
+      sources: album.sources.map((source) => ({ ...source, observedAt: now.toISOString() }))
+    }]);
+    const client = { checkConnection: vi.fn(), completeJson: vi.fn() };
+    const options = { preferenceSlots: 1, explorationSlots: 0, now };
+    const first = await maintainWeeklyRecommendations(store, options, client);
+    expect(first.items).toHaveLength(1);
+    recordAlbumFeedback(store, album, 'listened');
+    const cleared = await maintainWeeklyRecommendations(store, options, client);
+    expect(cleared.id).toBe(first.id);
+    expect(cleared.items).toEqual([]);
+    const repeated = await maintainWeeklyRecommendations(store, { ...options, now: nextMonth }, client);
+    expect(repeated.id).toBe(first.id);
+    expect(listRecommendationSets(store)).toHaveLength(1);
+    expect(client.completeJson).not.toHaveBeenCalled();
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('keeps a same-week recommendation set empty when the AI puts every eligible album on hold', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-weekly-hold-'));
+  const store = new Store(dir);
+  try {
+    const album = makeAlbum('Slowdive', 'Starlight', ['Shoegaze', 'Dream Pop']);
+    store.saveAlbums([album]);
+    importPersonalData(store, {
+      source: 'netease', fileName: 'fav.txt', content: 'Slowdive - Alison\nSlowdive - Souvlaki Space Station'
+    });
+    recordAlbumFeedback(store, makeAlbum('Like Gaze', 'Velvet', ['Shoegaze']), 'liked', 'liked');
+    saveAiSettings(store, { ...DEFAULT_AI_SETTINGS, enabled: true, model: 'test-model' });
+    const llmCall = vi.fn();
+    const client: LlmClient = {
+      checkConnection: vi.fn(),
+      async completeJson<T>(req: LlmJsonRequest<T>): Promise<T> {
+        llmCall();
+        return req.schema.parse(req.system.includes('私人音乐品味顾问')
+          ? {
+              summary: 'Prefers shoegaze and dream pop.', sonicSignatures: ['ethereal'],
+              preferredGenres: ['Shoegaze'], avoidances: [], explorationAngles: ['IDM']
+            }
+          : { items: [{ albumId: album.id, slotType: 'hold', matchIndex: 50, confidence: 'high', reasons: ['Hold'] }] });
+      }
+    };
+    const options = { now: new Date(), preferenceSlots: 1, explorationSlots: 0 };
+
+    const initial = await maintainWeeklyRecommendations(store, options, client);
+    expect(initial).toMatchObject({ engine: 'ai', eligibleCount: 1, items: [] });
+    llmCall.mockClear();
+
+    const maintained = await maintainWeeklyRecommendations(store, options, client);
+    expect(maintained).toMatchObject({ id: initial.id, eligibleCount: 1, items: [] });
+    expect(listRecommendationSets(store)).toHaveLength(1);
+    expect(llmCall).not.toHaveBeenCalled();
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('uses settings.lookbackDays in ranker and profile for 120-day-old browser-capture albums', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-lookback-180-'));
+  const store = new Store(dir);
+  try {
+    const now = new Date('2026-12-27T08:00:00Z');
+    const oldMs = now.getTime() - 120 * 86_400_000;
+    const oldIso = new Date(oldMs).toISOString();
+    const oldDate = oldIso.slice(0, 10);
+    const oldSelected = makeAlbum('Lookback Selected', '120 Days Old', ['Dream Pop'], ['lush'], { daysOld: 120 });
+    oldSelected.releaseDate = oldDate;
+    oldSelected.sources = oldSelected.sources.map((s) => ({ ...s, observedAt: oldIso }));
+    const oldPending = makeAlbum('Lookback Pending', 'Needs Corroboration', ['Ambient'], [], { daysOld: 120 });
+    oldPending.releaseDate = oldDate;
+    oldPending.sources = [{ ...oldPending.sources[0]!, observedAt: oldIso, score: 3.6, votes: 150 }];
+
+    store.saveSettings({ ...defaultSettings, lookbackDays: 180, allowSingleSourceAcclaim: false });
+    store.saveAlbums([oldSelected, oldPending]);
+
+    const taste = computeTasteData(store, now);
+    expect(buildTasteProfile(store, now).coverage.eligibleCandidates).toBe(1);
+    expect(scoreEligibleCandidates(store, taste, now).map((c) => c.album.id)).toEqual([oldSelected.id]);
+    expect(generateRecommendations(store, { now, preferenceSlots: 3, explorationSlots: 0 }).items.map((i) => i.album.id)).toEqual([oldSelected.id]);
+    expect(buildCorroborationQueue(store, now).map((i) => i.album.id)).toEqual([oldPending.id]);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

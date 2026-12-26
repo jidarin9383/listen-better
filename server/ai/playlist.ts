@@ -1,19 +1,18 @@
 import { z } from 'zod';
-import { formatSourceScore } from '../../shared/format.js';
 import { normalizeLongReview } from '../../shared/review-evidence.js';
-import type { AiProviderKind, Album, MonthlyAiDraft, MonthlyAiDraftItem, Playlist, Settings, SourceName } from '../../shared/types.js';
+import type { AiProviderKind, Album, MonthlyAiDraft, MonthlyAiDraftItem, Playlist, Settings } from '../../shared/types.js';
 import type { AlbumFitSummary, TastePersona } from '../../shared/personal.js';
 import { computeAllAlbumFitScores } from '../personal/profile.js';
-import { countIndependentClusters, decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
+import { computeWeeklyPlaylistAllowance, decide, recoverExpiredObservations, todayInTimezone } from '../policy.js';
 import { playlistName } from '../planner.js';
 import { generateDescription } from '../reasons.js';
+import { formatQualifyingSources, monthlyAlbumRankScore } from '../recommendations/ranker.js';
 import type { Store } from '../store.js';
 import { getAiApiKey, getAiSettings, type LlmClient } from './client.js';
 import { readLatestPersona } from './curator.js';
 import { readAiReviewsMap } from './reviews.js';
 
 const MONTHLY_DRAFT_KEY = 'latest-monthly-ai-draft';
-const SOURCE_LABELS: Record<SourceName, string> = { aoty: 'AOTY', rym: 'RYM', pitchfork: 'P4K' };
 
 const isDismissed = (album: Album) => album.listeningStatus === 'disliked' || album.listeningStatus === 'skipped';
 
@@ -40,6 +39,8 @@ export interface MonthlyCurationResult {
   engine: 'ai' | 'heuristic';
   provider?: AiProviderKind;
   model?: string;
+  weeklyAllowance?: number;
+  fallbackReason?: MonthlyAiDraft['fallbackReason'];
   admittedAlbums: Album[];
   admitted: MonthlyAiDraftItem[];
   held: MonthlyAiDraftItem[];
@@ -73,27 +74,12 @@ function tryReadReviews(store: StoreLike) {
 }
 
 function formatQualifyingBrief(album: Album): string {
-  const quals = album.decision?.qualifyingSources ?? [];
-  const parts = quals
-    .map((src) => {
-      const obs = album.sources.find((s) => s.source === src && s.status === 'ok' && s.score !== null);
-      if (!obs) return SOURCE_LABELS[src];
-      return `${SOURCE_LABELS[src]} ${formatSourceScore(obs.score!, obs.scale)}${obs.bestNewMusic ? ' BNM' : ''}`;
-    })
-    .filter(Boolean);
-  return parts.length ? `口碑达标：${parts.join(' · ')}` : '达到公开口碑精选门槛';
+  const brief = formatQualifyingSources(album, album.decision?.qualifyingSources ?? []);
+  return brief ? `口碑达标：${brief}` : '达到公开口碑精选门槛';
 }
 
 export function acclaimRankScore(album: Album): number {
-  let score = countIndependentClusters(album.decision?.qualifyingSources ?? []) * 15;
-  for (const obs of album.sources) {
-    if (obs.status !== 'ok' || obs.score === null) continue;
-    if (obs.source === 'rym') score += obs.score * 10 + (obs.votes && obs.votes >= 1000 ? 6 : 0);
-    if (obs.source === 'aoty') score += obs.score * 0.45 + (obs.votes && obs.votes >= 1000 ? 5 : 0);
-    if (obs.source === 'pitchfork') score += obs.score * 4 + (obs.bestNewMusic ? 12 : 0);
-  }
-  if (album.listeningStatus === 'liked' || album.listeningStatus === 'saved') score += 20;
-  return score;
+  return monthlyAlbumRankScore(album);
 }
 
 export function rankAlbumsForMonthlyCap(
@@ -102,27 +88,25 @@ export function rankAlbumsForMonthlyCap(
   fitScoresInput?: Record<string, AlbumFitSummary>
 ): Album[] {
   const fitScores = fitScoresInput ?? tryComputeFitScores(store);
-  const composite = (a: Album) => {
-    const fit = fitScores[a.id]?.score ?? 0;
-    const acclaim = acclaimRankScore(a);
-    const statusBoost = a.listeningStatus === 'liked' ? 15 : a.listeningStatus === 'saved' ? 10 : 0;
-    return fit * 1.2 + acclaim * 0.35 + statusBoost;
-  };
-  return [...albums].sort((a, b) => composite(b) - composite(a) || a.id.localeCompare(b.id));
+  const composite = (album: Album) => monthlyAlbumRankScore(album, fitScores[album.id]?.score);
+  return albums.filter((album) => !album.excluded && !isDismissed(album))
+    .sort((a, b) => composite(b) - composite(a) || a.id.localeCompare(b.id));
 }
 
 function heuristicCurate(
-  candidates: Album[],
+  ranked: Album[],
   maxNewAlbums: number,
   fitScores: Record<string, AlbumFitSummary>,
-  rankedInput?: Album[]
+  fallbackReason: NonNullable<MonthlyAiDraft['fallbackReason']>,
+  weeklyAllowance?: number
 ): MonthlyCurationResult {
-  const ranked = rankedInput ?? [...candidates].sort((a, b) => acclaimRankScore(b) - acclaimRankScore(a));
   const cap = Math.max(0, maxNewAlbums);
   const admittedAlbums = ranked.slice(0, cap);
   const heldAlbums = ranked.slice(cap);
   return {
     engine: 'heuristic',
+    fallbackReason,
+    ...(weeklyAllowance !== undefined ? { weeklyAllowance } : {}),
     admittedAlbums,
     admitted: admittedAlbums.map((a) => ({
       albumId: a.id,
@@ -138,7 +122,7 @@ function heuristicCurate(
       artist: a.artist,
       title: a.title,
       decision: 'hold',
-      reason: '超出本月单期入单容量上限，暂留待下轮评估',
+      reason: '本轮入单名额已满，暂留待下轮评估',
       ...(fitScores[a.id] ? { fitScore: fitScores[a.id]!.score } : {}),
       matchedOnNetease: Boolean(a.match?.tracks.length)
     }))
@@ -161,25 +145,30 @@ export async function curateMonthlyPlaylistAlbums(
   store: StoreLike,
   candidates: Album[],
   client: LlmClient,
-  options: { maxNewAlbums?: number; maxCandidatesToAdmit?: number; currentMonthCount?: number; month?: string } = {}
+  options: { maxNewAlbums?: number; maxCandidatesToAdmit?: number; currentMonthCount?: number; weeklyAllowance?: number; month?: string } = {}
 ): Promise<MonthlyCurationResult> {
   const settings = store.settings();
   const maxMonthly = settings.playlist.maxAlbumsPerMonth ?? 12;
-  const maxNewAlbums = options.maxNewAlbums ?? Math.max(0, maxMonthly - (options.currentMonthCount ?? 0));
+  const { currentMonthCount = 0, weeklyAllowance } = options;
+  const monthlyRemaining = Math.max(0, maxMonthly - currentMonthCount);
+  const maxNewAlbums = options.maxNewAlbums ?? Math.max(0, Math.min(maxMonthly, weeklyAllowance ?? maxMonthly) - currentMonthCount);
   const admitCap = Math.max(0, options.maxCandidatesToAdmit ?? maxNewAlbums);
   const fitScores = tryComputeFitScores(store);
   const rankedPool = rankAlbumsForMonthlyCap(store, candidates, fitScores);
 
-  if (!candidates.length) {
-    return { engine: 'heuristic', admittedAlbums: [], admitted: [], held: [] };
+  if (!rankedPool.length) {
+    return heuristicCurate(rankedPool, 0, fitScores, 'no_candidates', weeklyAllowance);
   }
   if (maxNewAlbums <= 0 || admitCap <= 0) {
-    return heuristicCurate(candidates, 0, fitScores, rankedPool);
+    const fallbackReason = monthlyRemaining === 0 || weeklyAllowance === undefined
+      ? 'monthly_cap_reached'
+      : 'weekly_cap_reached';
+    return heuristicCurate(rankedPool, 0, fitScores, fallbackReason, weeklyAllowance);
   }
 
   const aiSettings = getAiSettings(store as Store);
   if (!aiSettings.enabled || settings.playlist.aiCurated === false) {
-    return heuristicCurate(candidates, admitCap, fitScores, rankedPool);
+    return heuristicCurate(rankedPool, admitCap, fitScores, 'ai_disabled', weeklyAllowance);
   }
 
   const persona = tryReadPersona(store);
@@ -199,7 +188,7 @@ export async function curateMonthlyPlaylistAlbums(
 
   const system = [
     '你是一位独立音乐月度歌单主编，负责把「已通过公开评分初筛的新专辑」做最终入单把关。',
-    `本月歌单还可新增最多 ${maxNewAlbums} 张专辑（单月总容量上限 ${maxMonthly} 张，当前已有 ${options.currentMonthCount ?? 0} 张）。${admitCap > maxNewAlbums ? `可多批核最多 ${admitCap} 张通过审核的候选用作网易云曲库未收录时的顺延递补。` : ''}`,
+    `本轮歌单还可新增最多 ${maxNewAlbums} 张专辑（单月总容量上限 ${maxMonthly} 张，当前已有 ${options.currentMonthCount ?? 0} 张）。${admitCap > maxNewAlbums ? `可多批核最多 ${admitCap} 张通过审核的候选用作网易云曲库未收录时的顺延递补。` : ''}`,
     '判断原则：',
     '1. 宁缺毋滥：优先入选跨站高共识、契合度（fitScore）高或符合用户品味画像（persona）的作品；同一艺人尽量只留最具代表性的一张。',
     '2. 明确剔除碰撞：若某张专辑的流派气质与 persona.avoidances 明显冲突（且用户未在站内点「喜欢/想听」），果断设为 hold，不强塞进日常月单。',
@@ -228,7 +217,7 @@ export async function curateMonthlyPlaylistAlbums(
       schema: curationSchema
     });
 
-    const byId = new Map(candidates.map((a) => [a.id, a]));
+    const byId = new Map(pool.map((a) => [a.id, a]));
     const seen = new Set<string>();
     const admittedAlbums: Album[] = [];
     const admitted: MonthlyAiDraftItem[] = [];
@@ -257,7 +246,7 @@ export async function curateMonthlyPlaylistAlbums(
           artist: album.artist,
           title: album.title,
           decision: 'hold',
-          reason: item.decision === 'admit' ? '受本月入单名额上限限制，暂缓加入' : item.reason,
+          reason: item.decision === 'admit' ? '本轮入单名额已满，暂缓加入' : item.reason,
           ...(fitScore !== undefined ? { fitScore } : {}),
           matchedOnNetease
         });
@@ -265,7 +254,7 @@ export async function curateMonthlyPlaylistAlbums(
     }
 
     if (seen.size === 0) {
-      return heuristicCurate(candidates, admitCap, fitScores, rankedPool);
+      return heuristicCurate(rankedPool, admitCap, fitScores, 'ai_error', weeklyAllowance);
     }
 
     for (const remaining of rankedPool) {
@@ -284,14 +273,16 @@ export async function curateMonthlyPlaylistAlbums(
 
     return {
       engine: 'ai',
+      ...(weeklyAllowance !== undefined ? { weeklyAllowance } : {}),
       provider: aiSettings.provider,
       model: aiSettings.model,
       admittedAlbums,
       admitted,
       held
     };
-  } catch {
-    return heuristicCurate(candidates, admitCap, fitScores, rankedPool);
+  } catch (error) {
+    console.warn('月度歌单 AI 策展失败，改用本地规则', aiSettings.provider, error instanceof Error ? error.name : 'Unknown error');
+    return heuristicCurate(rankedPool, admitCap, fitScores, 'ai_error', weeklyAllowance);
   }
 }
 
@@ -315,7 +306,7 @@ export async function generateAiPlaylistDescription(
   }
 
   const reviewsMap = tryReadReviews(store);
-  const footer = `\n\n本期收录 ${albums.length} 张新专 · 依据 AOTY / RYM / P4K 跨站口碑与 AI 策展生成。`;
+  const footer = `\n\n本期收录 ${albums.length} 张新专 · 依据公开来源口碑与 AI 策展生成。`;
   const proseBudget = Math.max(80, Math.min(460, limit - footer.length - 10));
 
   const digest = albums.slice(0, 16).map((a) => ({
@@ -384,16 +375,8 @@ export async function buildMonthlyAiDraft(
   const today = todayInTimezone(settings.schedule.timezone, now);
   const nowMs = now.getTime();
 
-  const evaluated = store.albums().map((a) => {
-    const copy = structuredClone(a);
-    for (const o of copy.sources) {
-      if (isSourceEnabled(settings, o.source) && o.status === 'ok' && !isObservationFresh(o, nowMs)) {
-        o.status = 'error';
-      }
-    }
-    copy.decision = decide(copy, settings, today);
-    return copy;
-  });
+  const { albums } = recoverExpiredObservations(store.albums(), settings, nowMs);
+  const evaluated = albums.map((a) => ({ ...a, decision: decide(a, settings, today, nowMs) }));
 
   const fitScores = tryComputeFitScores(store);
   const maxAlbums = settings.playlist.maxAlbumsPerMonth ?? 12;
@@ -410,8 +393,10 @@ export async function buildMonthlyAiDraft(
       a.decision?.status === 'selected'
   );
 
+  const { allowance: weeklyAllowance } = computeWeeklyPlaylistAllowance(today, maxAlbums);
   const curation = await curateMonthlyPlaylistAlbums(store, freshPool, client, {
     currentMonthCount: retained.length,
+    weeklyAllowance,
     month
   });
   const combined = [...retained, ...curation.admittedAlbums];
@@ -428,6 +413,8 @@ export async function buildMonthlyAiDraft(
     month,
     playlistName: name,
     engine: curation.engine,
+    weeklyAllowance: curation.weeklyAllowance,
+    ...(curation.fallbackReason ? { fallbackReason: curation.fallbackReason } : {}),
     ...(curation.provider ? { provider: curation.provider } : {}),
     ...(curation.model ? { model: curation.model } : {}),
     description,

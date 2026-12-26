@@ -470,7 +470,7 @@ export class DefaultLlmClient implements LlmClient {
   async completeJson<T>(request: LlmJsonRequest<T>): Promise<T> {
     if (request.settings.provider === 'gemini') {
       if (!request.apiKey || !request.apiKey.trim()) {
-        throw new Error('AI 调用失败：请先在「设置 → AI 与高级」填写 Gemini API Key');
+        throw new Error('AI 调用失败：请先在「设置 → 连接」填写 Gemini API Key');
       }
       const apiKey = request.apiKey.trim();
       const baseUrl = normalizeAiBaseUrl(request.settings.baseUrl || GEMINI_DEFAULT_BASE_URL, 'gemini');

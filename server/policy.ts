@@ -1,18 +1,15 @@
+import { getSharedSourceLabel } from '../shared/sources.js';
 import { createHash } from 'node:crypto';
 import { formatSourceScore } from '../shared/format.js';
 import type { Album, CoreSourceName, Decision, Observation, Settings, SourceName } from '../shared/types.js';
-import { getSourceCluster, getSourceDefinition, getSourceKind, getSourceLabel } from './sources/registry.js';
+import { getSourceCluster, getSourceDefinition, getSourceKind } from './sources/registry.js';
 export const SCRAPE_TTL_MS = 6 * 3600000;
-export const CAPTURE_TTL_MS = 30 * 86_400_000;
+export const CAPTURE_TTL_MS = 90 * 86_400_000;
 export const SERVER_FETCH_TTL_MS = 90 * 86_400_000;
-export function isObservationFresh(o: Observation, now = Date.now()): boolean {
+export function isObservationFresh(o: Observation, now = Date.now(), lookbackDays = 90): boolean {
  const at = Date.parse(o.observedAt);
  if (!Number.isFinite(at)) return false;
- if (o.collectionMethod === 'server-fetch') return now - at < SERVER_FETCH_TTL_MS;
- if (o.collectionMethod === 'browser-capture' || o.collectionMethod === 'rss-feed') {
-  return now - at < CAPTURE_TTL_MS;
- }
- return now - at < SCRAPE_TTL_MS;
+ return now - at < Math.max(1, lookbackDays) * 86_400_000;
 }
 export const defaultSettings: Settings = {
   allowApproximateVotes: true,
@@ -44,6 +41,24 @@ export function todayInTimezone(timezone:string,now=new Date()):string {
  const part=(name:string)=>parts.find(p=>p.type===name)!.value;
  return `${part('year')}-${part('month')}-${part('day')}`;
 }
+function parseYmd(ymd: string): number {
+ const ms = /^\d{4}-\d{2}-\d{2}$/.test(ymd) ? Date.parse(`${ymd}T00:00:00Z`) : NaN;
+ return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === ymd ? ms : NaN;
+}
+
+export function computeWeeklyPlaylistAllowance(todayYmd: string, maxMonthly: number): {
+ week: number; weeksInMonth: number; allowance: number;
+} {
+ if (!Number.isFinite(parseYmd(todayYmd))) throw new RangeError('Expected a valid YYYY-MM-DD date');
+ const year = Number(todayYmd.slice(0, 4));
+ const month = Number(todayYmd.slice(5, 7));
+ const dayOfMonth = Number(todayYmd.slice(8, 10));
+ const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+ const week = Math.max(1, Math.ceil(dayOfMonth / 7));
+ const weeksInMonth = Math.max(1, Math.ceil(daysInMonth / 7));
+ const allowance = Math.min(maxMonthly, Math.ceil((maxMonthly * week) / weeksInMonth));
+ return { week, weeksInMonth, allowance };
+}
 export function albumId(artist:string,title:string):string {const norm=(x:string)=>x.normalize('NFKD').toLowerCase().replace(/\p{M}/gu,'').replace(/[^\p{L}\p{N}]/gu,'');return createHash('sha256').update(`${norm(artist)}\0${norm(title)}`).digest('hex').slice(0,24)}
 export function effectiveVotes(s:Observation,allowApproximate?:boolean):number {
  const m=/^\s*(\d+(?:\.\d+)?)\s*([km])\s*$/i.exec(s.votesDisplay??'');
@@ -58,14 +73,6 @@ export function effectiveVotes(s:Observation,allowApproximate?:boolean):number {
  }
  return 0;
 }
-const SOURCE_DISPLAY_LABELS: Record<string, string> = {
- aoty: 'AOTY', rym: 'RYM', pitchfork: 'P4K', metacritic: 'MC', fantano: 'Fantano',
-  angry_metal_guy: 'AMG',
-  rapreviews: 'RapReviews',
-  post_trash: 'Post-Trash',
- listenbrainz: '艺人雷达', douban: '豆瓣', stereogum: 'Stereogum', the_quietus: 'Quietus'
-};
-
 function isCoreSource(source: string): source is CoreSourceName {
   return source === 'aoty' || source === 'rym' || source === 'pitchfork';
 }
@@ -87,7 +94,7 @@ export function countIndependentClusters(sources: SourceName[]): number {
   return clusters.size + Number([...editorialClusters].some((cluster) => !clusters.has(cluster)));
 }
 
-export function decide(album:Album,settings:Settings,today:string):Decision {
+export function decide(album:Album,settings:Settings,today:string,nowMs?:number):Decision {
  const result=(status:Decision['status'],reasons:string[],qualifyingSources:SourceName[]=[],negativeSources?:SourceName[]):Decision=>({
   status,
   reasons,
@@ -107,11 +114,15 @@ export function decide(album:Album,settings:Settings,today:string):Decision {
  let radarDirect = false;
  const highLabels:string[]=[],lowLabels:string[]=[];
  const allowSingle=settings.allowSingleSourceAcclaim??true;
+ const todayStartMs = nowMs === undefined ? parseYmd(today) : NaN;
+ const refMs = nowMs ?? (Number.isFinite(todayStartMs) ? todayStartMs : Date.now());
  for(const s of album.sources){
   if(s.status!=='ok'||s.source.startsWith('custom:'))continue;
+  // Legacy observations without a timestamp still participate in decisions.
+  if(s.observedAt && !isObservationFresh(s, refMs, settings.lookbackDays))continue;
   if(isCoreSource(s.source)){
    if(!settings.sources[s.source]||s.score===null)continue;
-   const label=SOURCE_DISPLAY_LABELS[s.source];
+   const label=getSharedSourceLabel(s.source, 'short');
    if(s.source==='pitchfork'){
     const t=settings.thresholds.pitchfork;
     if(s.score>=t.score||(t.allowBnm&&s.bestNewMusic)){
@@ -150,7 +161,7 @@ export function decide(album:Album,settings:Settings,today:string):Decision {
    const extraCfg=settings.extraSources?.[s.source];
    if(!extraCfg?.enabled)continue;
    const def=getSourceDefinition(s.source);
-   const label=SOURCE_DISPLAY_LABELS[s.source]??getSourceLabel(s.source);
+   const label=getSharedSourceLabel(s.source, 'short');
    if(s.source==='listenbrainz'){
     radarDirect = true;
    }else if(def?.role==='editorial'||(!def&&s.editorialPick)){
@@ -215,4 +226,28 @@ export function decide(album:Album,settings:Settings,today:string):Decision {
   return result('selected',['高口碑佳作入选'],qualified.length?qualified:[...strongSingle]);
  }
  return result('pending',['未达入选门槛'],qualified);
+}
+
+const expiredObservationNote = /(?:评分记录已超过有效期|浏览器收录记录已超过)[^。！？\r\n]*[。！？]?/g;
+const legacyEnglishExpiryNote = 'Observation is older than the 6h refresh window; retained as historical evidence until reverified.';
+
+export function recoverExpiredObservations(albums: Album[], settings: Settings, nowMs = Date.now()): {
+ albums: Album[]; recoveredCount: number;
+} {
+ let recoveredCount = 0;
+ const recoveredAlbums = albums.map((album) => {
+  const previousCount = recoveredCount;
+  const sources = album.sources.map((o): Observation => {
+   if (o.status !== 'error' || !o.notes || !isObservationFresh(o, nowMs, settings.lookbackDays)) return o;
+   const notes = o.notes.replaceAll(legacyEnglishExpiryNote, '').replace(expiredObservationNote, '').trim();
+   if (notes === o.notes.trim()) return o;
+   recoveredCount++;
+   return { ...o, status: 'ok', notes: notes || undefined };
+  });
+  if (recoveredCount === previousCount) return album;
+  const recovered = { ...album, sources };
+  const today = todayInTimezone(settings.schedule.timezone, new Date(nowMs));
+  return { ...recovered, decision: decide(recovered, settings, today, nowMs) };
+ });
+ return { albums: recoveredAlbums, recoveredCount };
 }

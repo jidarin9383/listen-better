@@ -8,6 +8,7 @@ import type { AiConnectionCheck, AiProviderKind, AiSettings } from '../shared/ty
 interface Props {
   request<T>(path: string, body?: unknown, method?: string): Promise<T>;
   onSaved?: (settings: AiSettings) => void;
+  onBackgroundQueued?: (delayMs?: number) => void;
 }
 
 const GEMINI_RECOMMENDED_MODELS = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-4-argon'];
@@ -95,7 +96,7 @@ function detectOllamaHostPreset(url: string): 'local' | 'custom' {
   return 'custom';
 }
 
-export function AiPanel({ request, onSaved }: Props) {
+export function AiPanel({ request, onSaved, onBackgroundQueued }: Props) {
   const [savedSettings, setSavedSettings] = useState<AiSettings | null>(null);
   const [settings, setSettings] = useState<AiSettings | null>(null);
   const [draftsByProvider, setDraftsByProvider] = useState(initialProviderDrafts);
@@ -263,16 +264,17 @@ export function AiPanel({ request, onSaved }: Props) {
       const eligible = res.eligibleCount ?? res.totalSelected;
       const skipped = res.skippedNoEvidenceCount ?? 0;
       if (res.queuedCount > 0) {
+        onBackgroundQueued?.(9000);
         setNotice(
-          `已加入后台生成（${res.queuedCount} 张含原页乐评的专辑），使用「${savedSettings?.model}」${skipped ? `；另有 ${skipped} 张待扩展补抓详情页后自动生成` : ''}。`
+          `已加入后台生成（${res.queuedCount} 张含原页乐评的专辑），使用「${savedSettings?.model}」${skipped ? `；另有 ${skipped} 张等待采集到原页乐评素材后生成` : ''}。`
         );
       } else if (eligible === 0 && res.totalSelected > 0) {
         setNotice(
-          `当前 ${res.totalSelected} 张入选专辑均尚未抓到原页乐评，已跳过生成（避免编造）；待 Chrome 扩展补抓详情页后会自动生成。`
+          `当前 ${res.totalSelected} 张入选专辑均尚未抓到原页乐评，已跳过生成（避免编造）；等待采集到原页乐评素材后生成。`
         );
       } else {
         setNotice(
-          `已采集原页乐评的 ${eligible} 张入选专辑均有最新乐评${skipped ? `（另有 ${skipped} 张待扩展补抓详情页）` : ''}。`
+          `已采集原页乐评的 ${eligible} 张入选专辑均有最新乐评${skipped ? `（另有 ${skipped} 张等待采集到原页乐评素材后生成）` : ''}。`
         );
       }
     } catch (err) {
@@ -520,7 +522,7 @@ export function AiPanel({ request, onSaved }: Props) {
         <label className="ai-auto-row select-none">
           <span className="ai-auto-copy">
             <span className="ai-auto-title">新专辑入选后自动生成乐评</span>
-            <span className="ai-auto-desc">仅在扩展补抓到原页乐评或描述词后自动提炼，绝不凭空编造</span>
+            <span className="ai-auto-desc">等待采集到原页乐评素材后生成</span>
           </span>
           <Switch
             aria-label="新专辑入选后自动生成乐评"

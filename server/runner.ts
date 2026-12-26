@@ -10,7 +10,7 @@ import {
   type MonthlyCurationResult
 } from './ai/playlist.js';
 import { computeAllAlbumFitScores } from './personal/profile.js';
-import { decide, isObservationFresh, isSourceEnabled, todayInTimezone } from './policy.js';
+import { computeWeeklyPlaylistAllowance, decide, isObservationFresh, recoverExpiredObservations, todayInTimezone } from './policy.js';
 import { planSync } from './planner.js';
 import type { Store } from './store.js';
 
@@ -19,6 +19,8 @@ export interface RunnerStore {
   settings(): Settings;
   albums(): Album[];
   saveAlbums(albums: Album[]): void;
+  saveAlbumsPreservingUserState?: Store['saveAlbumsPreservingUserState'];
+  snapshotAlbums?: Store['snapshotAlbums'];
   playlists(): Playlist[];
   savePlaylist(playlist: Playlist): void;
   runs(): Run[];
@@ -62,7 +64,7 @@ interface SavedPreview {
 const hash = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const stamp = () => new Date().toISOString();
 const isDismissed = (album: Album) => album.listeningStatus === 'disliked' || album.listeningStatus === 'skipped';
-const today = (settings: Settings) => todayInTimezone(settings.schedule.timezone);
+const today = (settings: Settings, now: Date) => todayInTimezone(settings.schedule.timezone, now);
 
 export class Runner {
   private pending: Promise<void> = Promise.resolve();
@@ -108,11 +110,25 @@ export class Runner {
     this.store.saveRun(run);
   }
 
+  private persistAlbums(nextAlbums: Album[], startSnapshot: Album[], startUserStateSeq?: number): Album[] {
+    if (this.store.saveAlbumsPreservingUserState) {
+      return this.store.saveAlbumsPreservingUserState(nextAlbums, startSnapshot, { startUserStateSeq });
+    }
+    this.store.saveAlbums(nextAlbums);
+    return nextAlbums;
+  }
+
+  private readAlbumSnapshot(): { albums: Album[]; userStateSeq?: number } {
+    return this.store.snapshotAlbums?.() ?? { albums: this.store.albums() };
+  }
+
   private async execute(run: Run, selection?: SyncSelection): Promise<void> {
     let checkpointed = false;
     let writeStarted = false;
-    const writeToNetease = async (preview: SyncPreview, sourceAlbums: Album[], aiCuration?: MonthlyCurationResult | null) => {
-      writeStarted = true;
+    const writeToNetease = async (
+      preview: SyncPreview, sourceAlbums: Album[], startSnapshot: Album[], startUserStateSeq: number | undefined,
+      aiCuration?: MonthlyCurationResult | null, beforeWrite?: () => void
+    ) => {
       const runSettings = this.store.settings();
       let enrichedPreview = preview;
       if (
@@ -137,6 +153,8 @@ export class Runner {
         }
       }
       const prevPlaylistIds = new Set(preview.existingPlaylist?.albumIds ?? []);
+      beforeWrite?.();
+      writeStarted = true;
       const playlist = await this.netease.sync(
         enrichedPreview,
         (p) => {
@@ -149,7 +167,11 @@ export class Runner {
       if (!playlist) throw new Error('同步未返回已校验歌单，不能确认完成');
       this.store.savePlaylist(playlist);
       const admitted = new Set(playlist.albumIds);
-      this.store.saveAlbums(sourceAlbums.map((a) => (admitted.has(a.id) ? { ...a, admittedMonth: a.admittedMonth ?? playlist.month } : a)));
+      this.persistAlbums(
+        sourceAlbums.map((a) => (admitted.has(a.id) ? { ...a, admittedMonth: a.admittedMonth ?? playlist.month } : a)),
+        startSnapshot,
+        startUserStateSeq
+      );
       if (aiCuration) {
         const newlyAdmittedIds = new Set(aiCuration.admitted.map((item) => item.albumId));
         const retainedItems = preview.albums
@@ -165,9 +187,12 @@ export class Runner {
           month: playlist.month,
           playlistName: playlist.name,
           engine: aiCuration.engine,
+          ...(aiCuration.weeklyAllowance !== undefined ? { weeklyAllowance: aiCuration.weeklyAllowance } : {}),
+          ...(aiCuration.fallbackReason ? { fallbackReason: aiCuration.fallbackReason } : {}),
           ...(aiCuration.provider ? { provider: aiCuration.provider } : {}),
           ...(aiCuration.model ? { model: aiCuration.model } : {}),
           description: playlist.description ?? enrichedPreview.description ?? '',
+          maxAlbums: runSettings.playlist.maxAlbumsPerMonth ?? 12,
           admitted: [...retainedItems, ...aiCuration.admitted],
           held: aiCuration.held,
           generatedAt: stamp()
@@ -187,8 +212,8 @@ export class Runner {
         run.stage = 'validate';
         this.log(run, '校验最近预览、当前设置与曲目');
         let saved: SavedPreview | undefined;
+        const raw = this.store.getValue('latest-preview');
         try {
-          const raw = this.store.getValue('latest-preview');
           saved = raw ? (JSON.parse(raw) as SavedPreview) : undefined;
         } catch {
           throw new Error('已保存预览格式无效，请重新生成预览');
@@ -196,29 +221,43 @@ export class Runner {
         if (!saved?.usable || !saved.preview || Date.now() - Date.parse(saved.createdAt) > 30 * 60000 || !Number.isFinite(Date.parse(saved.createdAt))) {
           throw new Error('没有30分钟内的有效预览，请重新生成预览');
         }
-        const stored = this.store.albums();
+        const { albums: stored, userStateSeq: startUserStateSeq } = this.readAlbumSnapshot();
+        const startSnapshot = structuredClone(stored);
         if (saved.settingsHash !== hash(settings) || saved.albumsHash !== hash(stored)) {
           throw new Error('设置或专辑记录已变化，请重新生成预览');
         }
-        const reevaluated = stored.map((a) => ({ ...a, decision: decide(a, settings, today(settings)) }));
-        const preview = planSync(reevaluated, settings, this.store.playlists(), new Date(), saved.selection);
+        const evaluationMs = Date.now();
+        const evaluatedAt = new Date(evaluationMs);
+        const d = today(settings, evaluatedAt);
+        const reevaluated = stored.map((a) => ({ ...a, decision: decide(a, settings, d, evaluationMs) }));
+        const preview = planSync(reevaluated, settings, this.store.playlists(), evaluatedAt, saved.selection);
         if (hash(preview) !== hash(saved.preview)) {
           throw new Error('入选条件、月份或歌单已变化，请重新生成预览');
         }
         const targetIds = saved.selection?.albumIds?.length ? new Set(saved.selection.albumIds) : null;
         const fresh = preview.albums.filter((a) => !a.admittedMonth && !preview.existingPlaylist?.albumIds.includes(a.id) && (!targetIds || targetIds.has(a.id)));
         for (const album of fresh) {
-          if (album.sources.some((o) => isSourceEnabled(settings, o.source) && o.status === 'ok' && !isObservationFresh(o))) {
-            throw new Error('来源评分已过期，请重新生成预览');
-          }
           if (album.decision?.status !== 'selected' || !album.match?.tracks.length) {
             throw new Error('预览含未通过核验的专辑');
+          }
+          const nowMs = Date.now();
+          if (!album.decision.qualifyingSources.every((source) => album.sources.some(
+            (o) => o.source === source && o.status === 'ok' && isObservationFresh(o, nowMs, settings.lookbackDays)
+          ))) {
+            throw new Error('来源评分已过期，请重新生成预览');
           }
           const match = await this.netease.match(album, settings.lookbackDays);
           if (!match || hash(match) !== hash(album.match)) {
             throw new Error('网易云专辑或曲目已变化，请重新生成预览');
           }
         }
+        const validateCurrentPreview = () => {
+          if (this.store.getValue('latest-preview') !== raw || hash(this.store.albums()) !== saved.albumsHash ||
+            hash(this.store.settings()) !== saved.settingsHash || Date.now() - Date.parse(saved.createdAt) > 30 * 60000) {
+            throw new Error('设置或专辑记录已变化，请重新生成预览');
+          }
+        };
+        validateCurrentPreview();
         run.preview = preview;
         if (!fresh.length) {
           run.status = 'succeeded';
@@ -226,11 +265,13 @@ export class Runner {
           this.log(run, '没有新的可同步专辑，未创建空歌单');
           return;
         }
-        // Consumes a preview before the first write; a retry must create a new one from persisted checkpoints.
-        this.store.setValue('latest-preview', JSON.stringify({ ...saved, usable: false }));
         run.stage = 'write';
         this.log(run, '开始同步已核验专辑');
-        await writeToNetease(preview, stored);
+        await writeToNetease(preview, stored, startSnapshot, startUserStateSeq, undefined, () => {
+          // AI description generation can yield before the remote write.
+          validateCurrentPreview();
+          this.store.setValue('latest-preview', JSON.stringify({ ...saved, usable: false }));
+        });
         run.status = 'succeeded';
         run.stage = 'complete';
         this.log(run, '同步与歌单回读校验完成');
@@ -238,36 +279,34 @@ export class Runner {
         let albums: Album[];
         let blocked = false;
         let incomplete = false;
+        const { albums: stored, userStateSeq: startUserStateSeq } = this.readAlbumSnapshot();
+        const startSnapshot = structuredClone(stored);
+        const { albums: recoveredAlbums } = recoverExpiredObservations(stored, settings);
         if (run.mode === 'library_preview' || run.mode === 'auto_sync') {
           run.stage = 'library';
           this.log(run, '评估资料库已保存的专辑与评分证据');
-          const d = today(settings);
-          albums = this.store.albums().map((a) => {
-            const copy = structuredClone(a);
-            for (const o of copy.sources) {
-              if (isSourceEnabled(settings, o.source) && o.status === 'ok' && !isObservationFresh(o)) {
-                o.status = 'error';
-                o.notes = [o.notes, '评分记录已超过有效期，保留历史证据但需重新收录或采集后再参与筛选。'].filter(Boolean).join(' ');
-              }
-            }
-            copy.decision = decide(copy, settings, d);
-            return copy;
-          });
-          this.store.saveAlbums(albums);
+          albums = recoveredAlbums;
         } else {
           run.stage = 'sources';
           this.log(run, '获取来源与交叉评分');
-          const result = await this.sources.refresh(settings, this.store.albums(), progress, (status) => {
+          const result = await this.sources.refresh(settings, recoveredAlbums, progress, (status) => {
             this.store.saveSourceStatuses([...this.store.sourceStatuses().filter((s) => s.source !== status.source), status]);
           });
           this.store.saveSourceStatuses(result.statuses);
-          albums = result.albums.map((a) => ({ ...a, decision: decide(a, settings, today(settings)) }));
-          this.store.saveAlbums(albums);
+          albums = result.albums;
           blocked = result.statuses.some((s) => s.status === 'blocked');
           incomplete = result.statuses.some((s) => ['error', 'blocked'].includes(s.status));
         }
+        const evaluationMs = Date.now();
+        const evaluatedAt = new Date(evaluationMs);
+        const d = today(settings, evaluatedAt);
+        albums = albums.map((a) => ({ ...a, decision: decide(a, settings, d, evaluationMs) }));
+        albums = this.persistAlbums(albums, startSnapshot, startUserStateSeq);
 
         if (run.mode === 'preview' || run.mode === 'library_preview' || run.mode === 'auto_sync') {
+          const matching = this.store.snapshotAlbums?.();
+          albums = matching?.albums ?? albums;
+          const matchingSnapshot = structuredClone(albums);
           let effectiveSelection = selection;
           let aiCuration: MonthlyCurationResult | null = null;
           let fitScores: Record<string, AlbumFitSummary> | undefined;
@@ -281,13 +320,14 @@ export class Runner {
 
           if (run.mode === 'auto_sync' && !selection) {
             const existingPlaylists = this.store.playlists();
-            const currentMonthStr = today(settings).slice(0, 7);
+            const currentMonthStr = d.slice(0, 7);
             const currentMonthPlaylist = existingPlaylists.find((p) => p.month === currentMonthStr);
             const currentIds = new Set(currentMonthPlaylist?.albumIds ?? []);
             const otherIds = new Set(existingPlaylists.filter((p) => p.month !== currentMonthStr).flatMap((p) => p.albumIds));
             const retainedCount = albums.filter((a) => currentIds.has(a.id) || a.admittedMonth === currentMonthStr).length;
             const maxMonthly = settings.playlist.maxAlbumsPerMonth ?? 12;
-            const maxNewAlbums = Math.max(0, maxMonthly - retainedCount);
+            const pacing = computeWeeklyPlaylistAllowance(d, maxMonthly);
+            const maxNewAlbums = Math.max(0, Math.min(maxMonthly, pacing.allowance) - retainedCount);
 
             const eligibleFresh = albums.filter(
               (a) =>
@@ -300,8 +340,12 @@ export class Runner {
             );
 
             if (maxNewAlbums <= 0) {
-              this.log(run, `本月歌单已达或超出上限（${retainedCount}/${maxMonthly}），跳过自动新增`);
-              effectiveSelection = { albumIds: ['__monthly_cap_reached__'] };
+              if (retainedCount >= maxMonthly) {
+                this.log(run, `本月歌单已达或超出上限（${retainedCount}/${maxMonthly}），跳过自动新增`);
+              } else {
+                this.log(run, `本周入单名额已满（已收 ${retainedCount}/本周上限 ${pacing.allowance}，本月上限 ${maxMonthly}），跳过自动新增`);
+              }
+              effectiveSelection = { albumIds: ['__none_matched__'] };
             } else if (eligibleFresh.length) {
               const aiEnabled = settings.playlist.aiCurated !== false && Boolean(this.aiClient) && getAiSettings(this.store as never).enabled;
               let orderedCandidates: Album[];
@@ -313,6 +357,7 @@ export class Runner {
                   currentMonthCount: retainedCount,
                   maxNewAlbums,
                   maxCandidatesToAdmit: headroom,
+                  weeklyAllowance: pacing.allowance,
                   month: currentMonthStr
                 });
                 this.log(
@@ -337,7 +382,9 @@ export class Runner {
                     artist: live.artist,
                     title: live.title,
                     decision: 'hold',
-                    reason: '本月入单名额已满，顺延至下轮评估',
+                    reason: pacing.allowance < maxMonthly
+                      ? '本周入单名额已满，顺延至下轮评估'
+                      : '本月入单名额已满，顺延至下轮评估',
                     ...(fitScores?.[live.id] ? { fitScore: fitScores[live.id]!.score } : {}),
                     matchedOnNetease: Boolean(live.match?.tracks.length)
                   });
@@ -412,13 +459,15 @@ export class Runner {
               }
             }
           }
-          this.store.saveAlbums(albums);
+          albums = this.persistAlbums(albums, matchingSnapshot, matching?.userStateSeq);
+          const writeSnapshot = run.mode === 'auto_sync' ? this.readAlbumSnapshot() : undefined;
+          albums = writeSnapshot?.albums ?? albums;
           // Keep existing admissions, but never admit a dismissed album via an older catalog match.
-          const planningAlbums = run.mode === 'auto_sync'
+          const planningAlbums = writeSnapshot
             ? albums.map((album) => isDismissed(album) ? { ...album, excluded: true } : album)
             : albums;
-          const preview = planSync(planningAlbums, settings, this.store.playlists(), new Date(), effectiveSelection, fitScores);
-          if (run.mode === 'auto_sync') {
+          const preview = planSync(planningAlbums, settings, this.store.playlists(), evaluatedAt, effectiveSelection, fitScores);
+          if (writeSnapshot) {
             const fresh = preview.albums.filter(
               (a) => !a.admittedMonth && !preview.existingPlaylist?.albumIds.includes(a.id) && Boolean(a.match?.tracks.length)
             );
@@ -431,7 +480,7 @@ export class Runner {
             run.preview = preview;
             run.stage = 'write';
             this.log(run, '自动写入当月网易云歌单');
-            await writeToNetease(preview, this.store.albums(), aiCuration);
+            await writeToNetease(preview, albums, structuredClone(albums), writeSnapshot.userStateSeq, aiCuration);
             run.status = incomplete ? 'partial' : 'succeeded';
             run.stage = 'complete';
             this.log(run, incomplete ? '部分新专已完成同步，个别曲目匹配失败' : '已自动同步至当月歌单', incomplete ? 'warning' : 'info');

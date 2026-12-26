@@ -1,19 +1,23 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
-  hasAlbumReviewEvidence,
+  getEffectiveAlbumDescriptors,
+  hasAlbumReviewEvidence as hasOriginalReviewEvidence,
   normalizeAiInlineText,
   normalizeLongReview,
   sanitizeReviewSnippets
 } from '../../shared/review-evidence.js';
+import { getSharedSourceLabel } from '../../shared/sources.js';
 import { SONIC_EXTRACTOR_VERSION, SONIC_POLES, TASTE_VOCAB_VERSION } from '../../shared/taste-vocab.js';
 import type { Album, AlbumAiReview, ExtractedSonicTag } from '../../shared/types.js';
 import type { Store } from '../store.js';
 import { getAiApiKey, getAiSettings, type LlmClient } from './client.js';
 
-export { hasAlbumReviewEvidence };
+export function hasAlbumReviewEvidence(album: Pick<Album, 'sources' | 'descriptors'>): boolean {
+  return hasOriginalReviewEvidence(album);
+}
 
-const REVIEW_PROMPT_VERSION = 'v3-evidence-only';
+const REVIEW_PROMPT_VERSION = 'v4-all-sources';
 
 const sonicIds = new Set(SONIC_POLES.map(({ id }) => id));
 
@@ -32,19 +36,20 @@ export function computeAlbumEvidenceHash(album: Album): string {
     title: album.title,
     releaseDate: album.releaseDate,
     genres: [...(album.genres ?? [])].sort(),
-    descriptors: [...(album.descriptors ?? [])].sort(),
+    descriptors: [...getEffectiveAlbumDescriptors(album)].sort(),
     sources: [...(album.sources ?? [])]
+      .filter((s) => s.status === 'ok')
       .map((s) => ({
         source: s.source,
         status: s.status,
         score: s.score,
         scale: s.scale,
-        votes: s.votes,
         bnm: Boolean(s.bestNewMusic),
         criticScore: s.criticScore ?? null,
-        criticVotes: s.criticVotes ?? null,
+        editorialPick: Boolean(s.editorialPick),
         editorialSummary: s.editorialSummary ?? null,
         detailCaptured: Boolean(s.detailCaptured),
+        descriptors: [...(s.descriptors ?? [])].sort(),
         snippets: sanitizeReviewSnippets(s.reviewSnippets, s.source)
       }))
       .sort((a, b) => a.source.localeCompare(b.source))
@@ -53,12 +58,12 @@ export function computeAlbumEvidenceHash(album: Album): string {
 }
 
 export function computeSonicExtractionHash(album: Album): string {
+  const validSources = (album.sources ?? []).filter((source) => source.status === 'ok');
   const text = [
-    ...(album.descriptors ?? []),
-    ...album.sources.flatMap((source) => [
-      ...(source.reviewSnippets ?? []).map(({ text }) => text),
-      source.editorialSummary ?? '',
-      ...(source.descriptors ?? [])
+    ...getEffectiveAlbumDescriptors(album),
+    ...validSources.flatMap((source) => [
+      ...sanitizeReviewSnippets(source.reviewSnippets, source.source).map(({ text }) => text),
+      source.editorialSummary?.trim() ?? ''
     ])
   ].filter(Boolean);
   return createHash('sha256').update(JSON.stringify({
@@ -208,31 +213,8 @@ export function getAiReview(store: Store, albumId: string): AlbumAiReview | null
 }
 
 function buildReviewEvidencePacket(album: Album) {
-  const rym = album.sources.find((s) => s.source === 'rym' && s.score !== null);
-  const aoty = album.sources.find((s) => s.source === 'aoty' && (s.score !== null || s.criticScore != null));
-  const p4k = album.sources.find((s) => s.source === 'pitchfork' && s.score !== null);
-
-  const descriptors = [
-    ...new Set([
-      ...(album.descriptors ?? []),
-      ...album.sources.flatMap((s) => s.descriptors ?? [])
-    ])
-  ].slice(0, 15);
-
-  const audienceSnippets = album.sources
-    .flatMap((s) =>
-      sanitizeReviewSnippets(s.reviewSnippets, s.source)
-        .filter((r) => r.kind === 'user')
-        .map((r) => ({ source: s.source, ...r }))
-    )
-    .slice(0, 6);
-  const criticSnippets = album.sources
-    .flatMap((s) =>
-      sanitizeReviewSnippets(s.reviewSnippets, s.source)
-        .filter((r) => r.kind === 'critic')
-        .map((r) => ({ source: s.source, ...r }))
-    )
-    .slice(0, 6);
+  const validSources = (album.sources ?? []).filter((source) => source.status === 'ok');
+  const descriptors = getEffectiveAlbumDescriptors(album).slice(0, 15);
 
   return {
     album: {
@@ -243,39 +225,19 @@ function buildReviewEvidencePacket(album: Album) {
       genres: album.genres ?? [],
       descriptors
     },
-    audienceReception: {
-      rym: rym
-        ? {
-            score: `${rym.score}/${rym.scale}`,
-            votes: rym.votesDisplay || rym.votes || '未知'
-          }
-        : null,
-      aotyUser:
-        aoty && aoty.score !== null
-          ? {
-              score: `${aoty.score}/${aoty.scale}`,
-              votes: aoty.votesDisplay || aoty.votes || '未知'
-            }
-          : null,
-      snippets: audienceSnippets
-    },
-    criticReception: {
-      pitchfork: p4k
-        ? {
-            score: `${p4k.score}/${p4k.scale}`,
-            bestNewMusic: Boolean(p4k.bestNewMusic),
-            editorialSummary: p4k.editorialSummary || null
-          }
-        : null,
-      aotyCritic:
-        aoty && aoty.criticScore != null
-          ? {
-              score: `${aoty.criticScore}/100`,
-              reviewCount: aoty.criticVotes ?? null
-            }
-          : null,
-      snippets: criticSnippets
-    }
+    allSources: validSources.map((source) => ({
+      source: source.source,
+      label: getSharedSourceLabel(source.source),
+      score: source.score,
+      scale: source.scale,
+      votes: source.votesDisplay || source.votes,
+      criticScore: source.criticScore ?? null,
+      criticVotes: source.criticVotes ?? null,
+      bestNewMusic: Boolean(source.bestNewMusic),
+      editorialPick: Boolean(source.editorialPick),
+      editorialSummary: source.editorialSummary?.trim() || null,
+      snippets: sanitizeReviewSnippets(source.reviewSnippets, source.source)
+    }))
   };
 }
 
@@ -291,11 +253,11 @@ export async function generateAlbumAiReview(
 ): Promise<AlbumAiReview> {
   const settings = getAiSettings(store);
   if (!settings.enabled) {
-    throw new Error('请先在「设置 → AI 与高级」中启用并配置大模型');
+    throw new Error('请先在「设置 → 连接」中启用并配置大模型');
   }
   if (!hasAlbumReviewEvidence(album)) {
     throw new Error(
-      '暂无原页乐评素材：为避免模型编造，需等浏览器扩展补抓该专辑的 RYM / AOTY / Pitchfork 详情页（含评论摘录、描述词或媒体导语）后再生成 AI 乐评。'
+      '暂无原页乐评素材：为避免模型编造，需采集到该专辑的评论摘录、描述词或媒体导语后再生成 AI 乐评。'
     );
   }
 
@@ -310,14 +272,15 @@ export async function generateAlbumAiReview(
   const packet = buildReviewEvidencePacket(album);
   const sonicEvidence = [
     ...packet.album.descriptors,
-    ...album.sources.flatMap((source) => source.editorialSummary ? [source.editorialSummary] : []),
-    ...packet.audienceReception.snippets.map(({ text }) => text),
-    ...packet.criticReception.snippets.map(({ text }) => text)
+    ...packet.allSources.flatMap((source) => [
+      ...(source.editorialSummary ? [source.editorialSummary] : []),
+      ...source.snippets.map(({ text }) => text)
+    ])
   ];
 
   const system = [
-    '你是一位资深独立音乐档案编辑，负责将采集到的海外原站乐评与听众反馈高密度提炼成中文唱片档案笔记，克制、精准、言之有物。',
-    '请严格且仅依据用户 JSON 输入中的专辑元数据、原页描述词（descriptors）、大众评分/评论摘录（audienceReception）、媒体评分/导语/评论摘录（criticReception）输出严格 JSON 对象，不要附加任何解释文字。',
+    '你是一位资深独立音乐档案编辑，负责将采集到的原站乐评与听众反馈高密度提炼成中文唱片档案笔记，克制、精准、言之有物。',
+    '请严格且仅依据用户 JSON 输入中的专辑元数据、原页描述词（descriptors）、各站评分、编辑推荐、导语和评论摘录（allSources）输出严格 JSON 对象，不要附加任何解释文字。',
     '严守以下零编造写作纪律：',
     '1. 绝对禁止脑补与调用外部印象：严禁使用模型自身记忆或流派刻板印象脑补任何未在输入素材中明确提及的声音质感、具体乐器、制作手法、曲目名、制作人、合作嘉宾、发行故事或原话引语；输入里没写到的信息一概不得写入。',
     '2. 禁止车轱辘话与跨字段重复：shortReview 与 longReview 内禁止照抄 UI 已展示的原始分数或网站名（如不要写“RYM 3.83、Pitchfork 8.3”）；audienceSummary 与 criticSummary 不得与 shortReview 措辞雷同。',
@@ -330,8 +293,8 @@ export async function generateAlbumAiReview(
     '  【风格坐标】仅结合输入流派、描述词与原文对创作定位的讨论做概括。',
     '  【口碑拆解】解读大众评分与媒体评价之间的共识点、关注焦点或分歧所在（不复述数字）。',
     '  【适听与劝退】仅提炼原文或受众反馈中明确提到的偏爱理由或听感门槛。',
-    '- audienceSummary: 12–38 字概括输入中 RYM/AOTY 乐迷评语或评分反映的核心反馈；若无听众评论且仅大众高分共识则如实写清「核心乐迷高分认可，暂无具体听众短评摘录」。',
-    '- criticSummary: 12–38 字概括输入中 Pitchfork/媒体导语与乐评摘录态度；若输入中无任何媒体评分/导语时诚实写「暂无媒体评分与乐评摘录」。',
+    '- audienceSummary: 12–38 字概括听众评分站（如 RYM、AOTY、豆瓣）的乐迷评语或评分反映的核心反馈；若无听众评论且仅大众高分共识则如实写清「核心乐迷高分认可，暂无具体听众短评摘录」。',
+    '- criticSummary: 12–38 字概括媒体评分、导语与乐评摘录所体现的评价；若输入中无任何媒体评分/导语时诚实写「暂无媒体评分与乐评摘录」。',
     '- sonicTags: 可选数组，每项为 { "id": "...", "evidence": "..." }，最多 4 项。仅依据 sonicEvidence 的原文，逐字引用直接支撑该 ID 的短语。无依据时返回空数组。',
     `合法听感 ID 与含义：${SONIC_POLES.map(({ id, labelEn }) => `${id} (${labelEn})`).join('、')}`,
     '再次强调：宁可简短诚实，绝不为了篇幅流畅而编造任何输入中不存在的听感判断。'
@@ -461,8 +424,8 @@ export class ReviewQueue {
           if (!album || !hasAlbumReviewEvidence(album)) continue;
           try {
             await generateAlbumAiReview(store, album, client);
-          } catch {
-            // Swallow background errors so remaining albums continue processing cleanly.
+          } catch (err) {
+            console.warn(`[ai-review] failed for ${album.artist} — ${album.title}:`, err instanceof Error ? err.message : err);
           }
         }
       } finally {

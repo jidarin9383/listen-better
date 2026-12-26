@@ -5,6 +5,7 @@ import type {
   Album,
   ChartCapture,
   CoreSourceName,
+  PatrolHealthSummary,
   PatrolSelectorConfig,
   PatrolTarget,
   ReviewSnippet,
@@ -15,6 +16,7 @@ import type { AutomationCoordinator } from './automation.js';
 import { saveCapture } from './capture.js';
 import { ExtensionService, MAX_REFRESH_TARGETS, resolveTarget } from './extension.js';
 import { isCanonicalSourceDetailUrl } from './links.js';
+import { todayInTimezone } from './policy.js';
 import { parseCapturedPage } from './sources/charts.js';
 import { parseCustomCapturedPage } from './sources/custom-parser.js';
 import { CaptureError } from './sources/parsers.js';
@@ -29,13 +31,40 @@ import {
   type PatrolPreset
 } from './sources/registry.js';
 import { assertSafePublicUrl, fetchAndParseRssFeed } from './sources/rss.js';
-import { fetchAndParseServerPage, fetchServerAlbumDetail } from './sources/server-fetch.js';
+import { fetchAndParseServerPage, fetchServerAlbumDetail, publicProxyOptions } from './sources/server-fetch.js';
 import type { Store } from './store.js';
 
 const PATROL_TARGETS_KEY = 'patrol-targets';
 const SPECIALIST_SERVER_SOURCES = new Set(['angry_metal_guy', 'rapreviews', 'post_trash']);
 const NEW_SERVER_SOURCES = new Set(['metacritic', 'fantano', 'listenbrainz', 'bandcamp_daily', ...SPECIALIST_SERVER_SOURCES]);
 const DETAIL_BACKFILL_ORDER = ['pitchfork', 'douban', 'the_quietus', 'stereogum', 'bandcamp_daily'];
+const DAY_MS = 86_400_000;
+const WEEK_MS = 7 * DAY_MS;
+
+function effectiveLastSuccessAt(target: PatrolTarget): string | undefined {
+  return target.lastSuccessAt ?? (target.lastState === 'ok' ? target.lastCapturedAt : undefined);
+}
+
+function isOnDate(timestamp: string | undefined, date: string, timezone: string): boolean {
+  const time = timestamp ? Date.parse(timestamp) : NaN;
+  return Number.isFinite(time) && todayInTimezone(timezone, new Date(time)) === date;
+}
+
+function captureStatus(target: PatrolTarget, state: NonNullable<PatrolTarget['lastState']>, message: string, nowIso: string): PatrolTarget {
+  const incomingTime = Date.parse(nowIso);
+  const previousSuccess = effectiveLastSuccessAt(target);
+  const previousSuccessTime = Date.parse(previousSuccess ?? '');
+  const lastSuccessAt = state === 'ok' && (!Number.isFinite(previousSuccessTime) || incomingTime > previousSuccessTime)
+    ? nowIso : previousSuccess;
+  if (Date.parse(target.lastCapturedAt ?? '') > incomingTime) return { ...target, lastSuccessAt };
+  return {
+    ...target,
+    lastCapturedAt: nowIso,
+    lastSuccessAt,
+    lastState: state,
+    lastMessage: message
+  };
+}
 
 const LEGACY_RSS_REPLACEMENTS: Record<string, { url: string; sourceId: string; label: string }> = {
   'https://daily.bandcamp.com/feed': {
@@ -138,6 +167,8 @@ interface PatrolRunOptions {
   targetId?: string;
   cadence?: PatrolTarget['cadence'];
   skipDns?: boolean;
+  onlyDue?: boolean;
+  now?: Date;
 }
 
 interface ServerPatrolRunOptions extends PatrolRunOptions {
@@ -175,14 +206,17 @@ export interface PatrolServiceOptions {
   skipDns?: boolean;
   llm?: LlmClient;
   automation?: AutomationCoordinator;
+  onDailyHealthSummary?: (summary: PatrolHealthSummary) => Promise<void> | void;
 }
 
 export class PatrolService {
   private cron?: Cron;
+  private failedDetailDay?: { date: string; urls: Set<string> };
   private readonly fetchImpl?: typeof fetch;
   private readonly skipDns: boolean;
   private readonly llm?: LlmClient;
   private readonly automation?: AutomationCoordinator;
+  private readonly onDailyHealthSummary?: PatrolServiceOptions['onDailyHealthSummary'];
 
   constructor(
     private readonly store: Store,
@@ -193,6 +227,7 @@ export class PatrolService {
     this.skipDns = Boolean(options?.skipDns);
     this.llm = options?.llm;
     this.automation = options?.automation;
+    this.onDailyHealthSummary = options?.onDailyHealthSummary;
   }
 
   private seedFromExtension(): PatrolTarget[] {
@@ -463,7 +498,8 @@ export class PatrolService {
     const trimmedUrl = input.url.trim();
     const resolved = resolveTarget(trimmedUrl);
     if (input.transport !== 'extension') {
-      await assertSafePublicUrl(resolved, { skipDns: this.skipDns });
+      const url = URL.parse(resolved);
+      await assertSafePublicUrl(resolved, { skipDns: this.skipDns || Boolean(url && publicProxyOptions(url)) });
     } else {
       let parsed: URL;
       try {
@@ -490,6 +526,7 @@ export class PatrolService {
             : 'ai_extract');
 
     const existingIdx = input.id ? targets.findIndex((t) => t.id === input.id) : -1;
+    const existing = targets[existingIdx];
     const enabled = input.enabled ?? true;
     const candidateCount =
       targets.filter((t, i) => i !== existingIdx && t.enabled).length + (enabled ? 1 : 0);
@@ -498,7 +535,7 @@ export class PatrolService {
     }
 
     const base: PatrolTarget = {
-      id: existingIdx >= 0 ? targets[existingIdx]!.id : input.id?.trim() || `pt_${randomUUID().slice(0, 8)}`,
+      id: existing?.id ?? (input.id?.trim() || `pt_${randomUUID().slice(0, 8)}`),
       label: input.label.trim() || defaultLabelForUrl(trimmedUrl),
       url: trimmedUrl,
       sourceId,
@@ -507,11 +544,12 @@ export class PatrolService {
       cadence: input.cadence ?? 'daily',
       parserMode,
       ...(input.selectorConfig?.itemSelector ? { selectorConfig: input.selectorConfig } : {}),
-      ...(existingIdx >= 0
+      ...(existing && existing.url === trimmedUrl && existing.transport === input.transport
         ? {
-            lastCapturedAt: targets[existingIdx]!.lastCapturedAt,
-            lastState: targets[existingIdx]!.lastState,
-            lastMessage: targets[existingIdx]!.lastMessage
+            lastCapturedAt: existing.lastCapturedAt,
+            lastSuccessAt: existing.lastSuccessAt,
+            lastState: existing.lastState,
+            lastMessage: existing.lastMessage
           }
         : {})
     };
@@ -551,12 +589,7 @@ export class PatrolService {
       }
     });
     if (idx < 0) return;
-    targets[idx] = {
-      ...targets[idx]!,
-      lastCapturedAt: new Date().toISOString(),
-      lastState: state,
-      lastMessage: message.slice(0, 180)
-    };
+    targets[idx] = captureStatus(targets[idx]!, state, message.slice(0, 180), new Date().toISOString());
     this.store.setValue(PATROL_TARGETS_KEY, JSON.stringify(targets));
   }
 
@@ -569,16 +602,58 @@ export class PatrolService {
     return this.runPatrolTargets(options, true, includeRss, options?.detailBackfillLimit ?? 4);
   }
 
+  getHealthSummary(now = new Date()): PatrolHealthSummary {
+    const timezone = this.store.settings().schedule.timezone;
+    const date = todayInTimezone(timezone, now);
+    const summary: PatrolHealthSummary = {
+      checkedAt: now.toISOString(), date, dueServerTotal: 0, succeededToday: 0,
+      failedToday: [], staleTargets: [], majorityFailed: false
+    };
+    for (const target of this.listTargets()) {
+      if (!target.enabled || (target.transport !== 'server' && target.transport !== 'rss')) continue;
+      const lastSuccessAt = effectiveLastSuccessAt(target);
+      const age = now.getTime() - Date.parse(lastSuccessAt ?? '');
+      const stale = Number.isFinite(age) ? age >= WEEK_MS : Boolean(target.lastCapturedAt || target.lastState);
+      const succeededToday = isOnDate(lastSuccessAt, date, timezone);
+      const due = target.cadence === 'daily' || !Number.isFinite(age) || stale || succeededToday;
+      const identity = { targetId: target.id, sourceId: target.sourceId, label: target.label };
+      if (due) summary.dueServerTotal++;
+      if (succeededToday) summary.succeededToday++;
+      if (due && !succeededToday && (target.lastState === 'error' || target.lastState === 'challenge') &&
+          isOnDate(target.lastCapturedAt, date, timezone)) {
+        summary.failedToday.push({ ...identity, state: target.lastState, message: target.lastMessage ?? '' });
+      }
+      if (stale) {
+        summary.staleTargets.push({
+          ...identity, lastSuccessAt, daysSinceSuccess: Number.isFinite(age) ? Math.floor(age / DAY_MS) : null,
+          lastMessage: target.lastMessage
+        });
+      }
+    }
+    summary.majorityFailed = summary.dueServerTotal > 0 && summary.failedToday.length * 2 >= summary.dueServerTotal;
+    return summary;
+  }
+
   private async runPatrolTargets(
     options: PatrolRunOptions | undefined,
     includeServer: boolean,
     includeRss: boolean,
     detailBackfillLimit: number
   ): Promise<RssPatrolRunResult> {
+    const now = options?.now ?? new Date();
+    const nowIso = now.toISOString();
+    const timezone = this.store.settings().schedule.timezone;
+    const today = todayInTimezone(timezone, now);
     const selected = this.listTargets().filter((target) => {
       if (!((includeRss && target.transport === 'rss') || (includeServer && target.transport === 'server'))) return false;
       if (options?.targetId) return target.id === options.targetId;
-      return target.enabled && (!options?.cadence || target.cadence === options.cadence);
+      if (!target.enabled || (options?.cadence && target.cadence !== options.cadence)) return false;
+      if (!options?.onlyDue) return true;
+      if (target.lastState === 'challenge' && isOnDate(target.lastCapturedAt, today, timezone)) return false;
+      const lastSuccessAt = effectiveLastSuccessAt(target);
+      return target.cadence === 'daily'
+        ? !isOnDate(lastSuccessAt, today, timezone)
+        : !(now.getTime() - Date.parse(lastSuccessAt ?? '') < WEEK_MS);
     });
     const summary: RssPatrolRunResult = {
       targetsChecked: selected.length,
@@ -589,7 +664,6 @@ export class PatrolService {
       results: []
     };
     const fetchOptions = { fetchImpl: this.fetchImpl, skipDns: options?.skipDns ?? this.skipDns, store: this.store, llm: this.llm };
-    const nowIso = new Date().toISOString();
 
     for (const target of selected) {
       const url = resolveTarget(target.url);
@@ -618,9 +692,7 @@ export class PatrolService {
       const current = this.listTargets();
       const idx = current.findIndex((item) => item.id === target.id && item.url === target.url && item.transport === target.transport);
       if (idx >= 0) {
-        current[idx] = {
-          ...current[idx]!, lastCapturedAt: nowIso, lastState: state, lastMessage: state === 'ok' ? message : message.slice(0, 180)
-        };
+        current[idx] = captureStatus(current[idx]!, state, state === 'ok' ? message : message.slice(0, 180), nowIso);
         this.store.setValue(PATROL_TARGETS_KEY, JSON.stringify(current));
       }
       summary.albumsParsed += albums;
@@ -629,8 +701,8 @@ export class PatrolService {
       summary.results.push({ targetId: target.id, sourceId: target.sourceId, label: target.label, state, albums, added, updated, message });
     }
 
-    if (selected.length && detailBackfillLimit > 0) {
-      await this.backfillServerDetails(detailBackfillLimit, fetchOptions, summary);
+    if (detailBackfillLimit > 0 && (selected.length || (options?.onlyDue && !options.targetId))) {
+      await this.backfillServerDetails(detailBackfillLimit, fetchOptions, summary, today);
     }
     if (summary.added > 0 || summary.updated > 0) this.automation?.scheduleAfterCapture();
     return summary;
@@ -639,21 +711,26 @@ export class PatrolService {
   private async backfillServerDetails(
     limit: number,
     fetchOptions: { fetchImpl?: typeof fetch; skipDns: boolean },
-    summary: RssPatrolRunResult
+    summary: RssPatrolRunResult,
+    today: string
   ): Promise<void> {
+    if (this.failedDetailDay?.date !== today) this.failedDetailDay = { date: today, urls: new Set() };
+    const failedUrls = this.failedDetailDay.urls;
     const albums = this.store.albums().filter((album) => !album.excluded);
-    const candidates = new Map<string, { sourceId: string; url: string }>();
+    const candidates = new Map<string, { sourceId: string; url: string; priority: number }>();
     for (const sourceId of DETAIL_BACKFILL_ORDER) {
       for (const album of albums) {
         for (const obs of album.sources) {
-          if (obs.source === sourceId && !obs.detailCaptured && isCanonicalSourceDetailUrl(sourceId, obs.url)) {
-            candidates.set(obs.url, { sourceId, url: obs.url });
+          if (obs.source === sourceId && !obs.detailCaptured && !failedUrls.has(obs.url) &&
+              isCanonicalSourceDetailUrl(sourceId, obs.url)) {
+            const priority = album.decision?.status === 'selected' ? 1 : 0;
+            if (!candidates.has(obs.url) || priority) candidates.set(obs.url, { sourceId, url: obs.url, priority });
           }
         }
       }
     }
 
-    const selected = [...candidates.values()].slice(0, limit);
+    const selected = [...candidates.values()].sort((a, b) => b.priority - a.priority).slice(0, limit);
     for (const [index, target] of selected.entries()) {
       if (index > 0) await delay(250);
       try {
@@ -663,7 +740,7 @@ export class PatrolService {
         summary.added += receipt.added;
         summary.updated += receipt.updated;
       } catch {
-        // A detail page can fail independently of its index or other albums.
+        failedUrls.add(target.url);
       }
     }
   }
@@ -746,10 +823,30 @@ export class PatrolService {
   start(): void {
     this.stop();
     const timezone = this.store.settings().schedule.timezone;
-    this.cron = new Cron('15 8 * * *', { timezone, protect: true }, async () => {
-      const weekday = new Intl.DateTimeFormat('en', { timeZone: timezone, weekday: 'short' }).format();
-      await this.runServerPatrol({ cadence: weekday === 'Mon' ? undefined : 'daily', detailBackfillLimit: 2 });
+    const localHour = new Intl.DateTimeFormat('en', { timeZone: timezone, hour: 'numeric', hourCycle: 'h23' });
+    this.cron = new Cron('15 8,10,13,17 * * *', { timezone, protect: true }, async () => {
+      try {
+        const hour = localHour.format(new Date());
+        const lockOwner = `patrol:scheduled:${randomUUID()}`;
+        if (!this.store.acquireLock(lockOwner)) return;
+        try {
+          await this.runServerPatrol({ onlyDue: true, detailBackfillLimit: 2 });
+          if (hour === '17') await this.onDailyHealthSummary?.(this.getHealthSummary());
+        } finally {
+          this.store.releaseLock(lockOwner);
+        }
+      } catch (err) {
+        console.error('[patrol] scheduled run failed:', err);
+      }
     });
+  }
+
+  nextRun(): string | null {
+    return this.cron?.nextRun()?.toISOString() ?? null;
+  }
+
+  reconfigureSchedule(): void {
+    if (this.cron) this.start();
   }
 
   stop(): void {

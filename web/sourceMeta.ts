@@ -1,3 +1,5 @@
+import { getSharedSourceLabel } from '../shared/sources';
+
 export interface WebSourceMeta {
   id: string;
   label: string;
@@ -119,47 +121,25 @@ export const EXTRA_WEB_SOURCES: WebSourceMeta[] = [
   }
 ];
 
-const CORE_LABELS: Record<string, string> = {
-  aoty: 'AOTY',
-  rym: 'RYM',
-  pitchfork: 'P4K'
-};
-
-const LEGACY_LABELS: Record<string, string> = {
-  anydecentmusic: 'ADM'
-};
-
-const CORE_NAMES: Record<string, string> = {
-  aoty: 'Album of the Year',
-  rym: 'Rate Your Music',
-  pitchfork: 'Pitchfork'
-};
-
-const LEGACY_NAMES: Record<string, string> = {
-  anydecentmusic: 'AnyDecentMusic?'
-};
-
-const EXTRA_MAP = new Map(EXTRA_WEB_SOURCES.map((s) => [s.id, s]));
+const sourceDisplay = new Map<string, string>([
+  ['aoty', 'Album of the Year'],
+  ['rym', 'Rate Your Music'],
+  ['pitchfork', 'Pitchfork'],
+  ['anydecentmusic', 'AnyDecentMusic?']
+]);
+const extraById = new Map(EXTRA_WEB_SOURCES.map((source) => [source.id, source]));
+for (const source of EXTRA_WEB_SOURCES) {
+  sourceDisplay.set(source.id, source.name);
+}
 
 export function getWebSourceMeta(sourceId: string): WebSourceMeta | undefined {
-  return EXTRA_MAP.get(sourceId);
+  return extraById.get(sourceId);
 }
 
 export function getWebSourceLabel(sourceId: string): string {
-  if (CORE_LABELS[sourceId]) return CORE_LABELS[sourceId]!;
-  if (LEGACY_LABELS[sourceId]) return LEGACY_LABELS[sourceId]!;
-  const extra = EXTRA_MAP.get(sourceId);
-  if (extra) return extra.label;
-  if (sourceId.startsWith('custom:')) {
-    return sourceId.slice('custom:'.length).replace(/^www\./, '');
-  }
-  return sourceId.toUpperCase();
+  return getSharedSourceLabel(sourceId, 'short');
 }
 
 export function getWebSourceName(sourceId: string): string {
-  if (CORE_NAMES[sourceId]) return CORE_NAMES[sourceId]!;
-  if (LEGACY_NAMES[sourceId]) return LEGACY_NAMES[sourceId]!;
-  const extra = EXTRA_MAP.get(sourceId);
-  if (extra) return extra.name;
-  return getWebSourceLabel(sourceId);
+  return sourceDisplay.get(sourceId) ?? getWebSourceLabel(sourceId);
 }

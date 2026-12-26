@@ -57,6 +57,18 @@ function readState(store: Store): SyncState | null {
   return raw ? JSON.parse(raw) as SyncState : null;
 }
 
+export function readNeteaseListenedAlbumIds(store: Store): Set<string> {
+  if (!store.database) return new Set();
+  const ids = new Set<string>();
+  for (const { candidateId, evidence } of Object.values(readState(store)?.attributions ?? {})) {
+    if (candidateId && (evidence === 'positive_multi_track' ||
+        evidence === 'positive_favorite' || evidence === 'positive_cross_day_replay')) {
+      ids.add(candidateId);
+    }
+  }
+  return ids;
+}
+
 export function getNeteaseSyncStatus(store: Store): NeteaseSyncStatus {
   const state = readState(store);
   return {
@@ -228,9 +240,12 @@ export async function syncNeteaseTaste(
       newEventsAdded: 0, newSignalsAdded: 0, newConversions: 0,
       uniqueMatched: 0, ambiguous: 0, unmatched: 0, streamWarnings
     };
-    const firstImpression = store.database.prepare(`
-      SELECT shown_at FROM recommendation_impressions
-      WHERE album_id = ? ORDER BY shown_at LIMIT 1
+    const firstExposure = store.database.prepare(`
+      SELECT COALESCE(
+        (SELECT MIN(delivered_at) FROM telegram_deliveries
+         WHERE album_id = ? AND kind IN ('scheduled_pick', 'instant_pick', 'manual_pick')),
+        (SELECT MIN(shown_at) FROM recommendation_impressions WHERE album_id = ?)
+      ) AS exposed_at
     `);
     const insertEvent = store.database.prepare(`
       INSERT OR IGNORE INTO listening_events (
@@ -335,10 +350,10 @@ export async function syncNeteaseTaste(
         attributions[albumKey] = { albumKey, artist, title: album.title, candidateId, evidence: retained, updatedAt: observedAt };
       }
       if (previous?.baselineEstablishedAt && candidateId && !convertedCandidateIds.has(candidateId)) {
-        const impression = firstImpression.get(candidateId) as { shown_at: string } | undefined;
+        const exposure = firstExposure.get(candidateId, candidateId) as { exposed_at: string | null };
         const untimedPositive = freshPositive || (freshTrack && tracks.size >= 2);
-        if (impression && (latestFreshPlay > impression.shown_at ||
-            (untimedPositive && observedAt > impression.shown_at))) {
+        if (exposure.exposed_at && (latestFreshPlay > exposure.exposed_at ||
+            (untimedPositive && observedAt > exposure.exposed_at))) {
           convertedCandidateIds.add(candidateId);
           summary.newConversions++;
         }

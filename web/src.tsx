@@ -29,6 +29,7 @@ import type {
   ExtensionState,
   ListeningStatus,
   MonthlyAiDraft,
+  PatrolHealthSummary,
   Playlist,
   Run,
   Settings,
@@ -43,8 +44,6 @@ import { SettingsPage } from './SettingsPage';
 import { getWebSourceLabel } from './sourceMeta';
 import { useAlbumKeyboardNav, useIsWideDesktop } from './useAlbumKeyboardNav';
 
-const sourceShort: Record<string, string> = { aoty: 'AOTY', rym: 'RYM', pitchfork: 'Pitchfork' };
-const sourceDisplayLabel = (s: string) => sourceShort[s] ?? getWebSourceLabel(s);
 const activeRun = (run: Run) => ['queued', 'running'].includes(run.status);
 
 async function api<T>(path: string, body?: unknown, method?: string): Promise<T> {
@@ -125,6 +124,7 @@ function App() {
   const [connection, setConnection] = useState<ConnectionStatus | null>(null);
   const [sourceStatuses, setSourceStatuses] = useState<SourceStatus[]>([]);
   const [extensionState, setExtensionState] = useState<ExtensionState | null>(null);
+  const [patrolHealth, setPatrolHealth] = useState<PatrolHealthSummary | null>(null);
   const [personal, setPersonal] = useState<PersonalOverview | null>(null);
   const [aiSettings, setAiSettings] = useState<AiSettings | null>(null);
   const [monthlyDraft, setMonthlyDraft] = useState<MonthlyAiDraft | null>(null);
@@ -167,11 +167,17 @@ function App() {
     });
   }, []);
 
-  const navigate = useCallback((nextPage: NavPage, nextTab?: SettingsTab) => {
-    setPage(nextPage);
-    if (nextTab) setSettingsTab(nextTab);
-    setMobileMenu(false);
+  const pendingBackgroundRefreshRef = useRef(false);
+  const backgroundRefreshTimerRef = useRef<number | null>(null);
+
+  const clearBackgroundRefreshTimer = useCallback(() => {
+    if (backgroundRefreshTimerRef.current !== null) {
+      window.clearTimeout(backgroundRefreshTimerRef.current);
+      backgroundRefreshTimerRef.current = null;
+    }
   }, []);
+
+  useEffect(() => () => clearBackgroundRefreshTimer(), [clearBackgroundRefreshTimer]);
 
   const loadPersonal = useCallback(async () => {
     const p = await api<PersonalOverview>('/personal/overview');
@@ -179,10 +185,98 @@ function App() {
   }, []);
 
   const lastLoadAtRef = useRef(0);
+
+  const refreshBackground = useCallback(async () => {
+    try {
+      const [a, r, p, ss, ext, pers, draftRes, health] = await Promise.all([
+        api<Album[]>('/albums'),
+        api<Run[]>('/runs'),
+        api<Playlist[]>('/playlists'),
+        api<SourceStatus[]>('/sources'),
+        api<ExtensionState>('/extension'),
+        api<PersonalOverview>('/personal/overview'),
+        api<{ draft: MonthlyAiDraft | null }>('/playlists/draft'),
+        api<{ status: string; patrol?: PatrolHealthSummary }>('/health').catch(() => null)
+      ]);
+      lastLoadAtRef.current = Date.now();
+      setAlbums(a);
+      setRuns(r);
+      setPlaylists(p);
+      setSourceStatuses(ss);
+      setExtensionState(ext);
+      setPatrolHealth(health?.patrol ?? null);
+      setPersonal(pers);
+      setMonthlyDraft(draftRes.draft);
+    } catch (e) {
+      reportError((e as Error).message);
+    }
+  }, [reportError]);
+
+  const scheduleBackgroundRefresh = useCallback(
+    (delayMs = 2500) => {
+      if (!authenticatedRef.current) return;
+      pendingBackgroundRefreshRef.current = true;
+      clearBackgroundRefreshTimer();
+      const boundedDelay = Math.max(500, Math.min(delayMs, 30000));
+      backgroundRefreshTimerRef.current = window.setTimeout(() => {
+        backgroundRefreshTimerRef.current = null;
+        pendingBackgroundRefreshRef.current = false;
+        if (authenticatedRef.current) {
+          void refreshBackground();
+        }
+      }, boundedDelay);
+    },
+    [clearBackgroundRefreshTimer, refreshBackground]
+  );
+
+  const navigate = useCallback(
+    (nextPage: NavPage, nextTab?: SettingsTab) => {
+      setPage(nextPage);
+      if (nextTab) setSettingsTab(nextTab);
+      setMobileMenu(false);
+      if (pendingBackgroundRefreshRef.current) {
+        pendingBackgroundRefreshRef.current = false;
+        clearBackgroundRefreshTimer();
+        void refreshBackground();
+      }
+    },
+    [clearBackgroundRefreshTimer, refreshBackground]
+  );
+
+  const refreshSources = useCallback(async () => {
+    await Promise.all([
+      api<Album[]>('/albums').then(setAlbums),
+      api<SourceStatus[]>('/sources').then(setSourceStatuses),
+      api<ExtensionState>('/extension').then(setExtensionState),
+      api<{ status: string; patrol?: PatrolHealthSummary }>('/health')
+        .catch(() => null)
+        .then((health) => setPatrolHealth(health?.patrol ?? null)),
+      loadPersonal()
+    ]);
+  }, [loadPersonal]);
+
+  const saveSettings = async (next: Settings) => {
+    const saved = await api<Settings>('/settings', next, 'PUT');
+    setSettings(saved);
+    await refreshSources();
+    scheduleBackgroundRefresh(2500);
+  };
+
+  const refreshPlaylists = async () => {
+    await Promise.all([
+      api<Album[]>('/albums').then(setAlbums),
+      api<Playlist[]>('/playlists').then(setPlaylists),
+      api<Run[]>('/runs').then(setRuns),
+      api<{ draft: MonthlyAiDraft | null }>('/playlists/draft')
+        .then(({ draft }) => setMonthlyDraft(draft))
+    ]);
+  };
+
   const load = useCallback(async () => {
+    lastLoadAtRef.current = Date.now();
     setLoading(true);
     try {
-      const [a, s, r, p, c, ss, ext, pers, aiRes, draftRes] = await Promise.all([
+      const [a, s, r, p, c, ss, ext, pers, aiRes, draftRes, health] = await Promise.all([
         api<Album[]>('/albums'),
         api<Settings>('/settings'),
         api<Run[]>('/runs'),
@@ -192,7 +286,8 @@ function App() {
         api<ExtensionState>('/extension'),
         api<PersonalOverview>('/personal/overview'),
         api<{ settings: AiSettings }>('/ai'),
-        api<{ draft: MonthlyAiDraft | null }>('/playlists/draft')
+        api<{ draft: MonthlyAiDraft | null }>('/playlists/draft'),
+        api<{ status: string; patrol?: PatrolHealthSummary }>('/health').catch(() => null)
       ]);
       lastLoadAtRef.current = Date.now();
       setAlbums(a);
@@ -202,6 +297,7 @@ function App() {
       setConnection(c);
       setSourceStatuses(ss);
       setExtensionState(ext);
+      setPatrolHealth(health?.patrol ?? null);
       setPersonal(pers);
       setAiSettings(aiRes.settings);
       setMonthlyDraft(draftRes.draft);
@@ -241,33 +337,34 @@ function App() {
 
   const running = runs.find(activeRun);
   useEffect(() => {
-    if (!session?.authenticated) return;
-    const pollMs = running ? 15000 : 30000;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void load();
-      }
-    }, pollMs);
-    return () => window.clearInterval(timer);
-  }, [session?.authenticated, Boolean(running), load]);
-  useEffect(() => {
-    if (!running) return;
+    if (!session?.authenticated || !running) return;
+    let disposed = false;
+    let checking = false;
     const timer = window.setInterval(async () => {
+      if (checking) return;
+      checking = true;
       try {
         const next = await api<Run>(`/runs/${running.id}`);
+        if (disposed) return;
         setRuns((current) => current.map((r) => (r.id === next.id ? next : r)));
         if (!activeRun(next)) {
+          window.clearInterval(timer);
           void load();
           if (next.mode === 'auto_sync' && next.status === 'succeeded') {
             notify(next.message || '当月歌单已同步。');
           }
         }
       } catch (e) {
-        reportError((e as Error).message);
+        if (!disposed) reportError((e as Error).message);
+      } finally {
+        checking = false;
       }
-    }, 2500);
-    return () => clearInterval(timer);
-  }, [running?.id, load, notify, reportError]);
+    }, 3000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [session?.authenticated, running?.id, load, notify, reportError]);
 
   useEffect(() => {
     if (connection?.loginState !== 'waiting') return;
@@ -332,7 +429,7 @@ function App() {
       const run = await api<Run>('/runs', { mode: 'auto_sync' });
       setRuns((current) => [run, ...current.filter((r) => r.id !== run.id)]);
       notify('已开始同步当月网易云歌单，请稍候…');
-      if (!activeRun(run)) await load();
+      if (!activeRun(run)) await refreshPlaylists();
     });
   };
 
@@ -449,7 +546,7 @@ function App() {
             <button
               type="button"
               className={`rail-status-pill ${connection?.loggedIn ? '' : 'is-muted-pill'}`}
-              title={connection?.loggedIn ? '网易云音乐已连接 · 点击管理同步设置' : '网易云音乐未连接 · 点击前往「连接与同步」'}
+              title={connection?.loggedIn ? '网易云音乐已连接 · 点击管理同步设置' : '网易云音乐未连接 · 点击前往「连接」'}
               onClick={() => navigate('settings', 'connect')}
             >
               <span className={`status-dot ${connection?.loggedIn ? '' : 'is-offline'}`} aria-hidden="true" />
@@ -466,7 +563,7 @@ function App() {
                   ? `AI 引擎运行中：${aiSettings.provider === 'gemini' ? 'Google Gemini' : aiSettings.provider === 'ollama' ? 'oMLX 本地' : 'OpenAI 兼容'} · ${aiSettings.model}`
                   : 'AI 策展与乐评当前未启用 · 点击前往配置'
               }
-              onClick={() => navigate('settings', 'advanced')}
+              onClick={() => navigate('settings', 'connect')}
             >
               <span className={`status-dot ${aiSettings?.enabled ? '' : 'is-idle'}`} aria-hidden="true" />
               <span className="rail-status-copy">
@@ -492,6 +589,8 @@ function App() {
             className="rail-logout-btn"
             onClick={() =>
               void runAction('logout', async () => {
+                pendingBackgroundRefreshRef.current = false;
+                clearBackgroundRefreshTimer();
                 await api('/logout', {});
                 setSession({ authenticated: false, setupRequired: false });
               })
@@ -529,7 +628,7 @@ function App() {
               <AlertTriangle size={16} style={{ flexShrink: 0 }} />
               <span style={{ flex: '1 1 auto' }}>
                 {(blockedChallenges.length > 0 ? blockedChallenges : blockedSources)
-                  .map((s) => `${sourceDisplayLabel(s.source)} 需要完成一次验证`)
+                  .map((s) => `${getWebSourceLabel(s.source)} 需要完成一次验证`)
                   .join(' · ')}
               </span>
               {blockedChallenges[0]?.url ? (
@@ -537,7 +636,7 @@ function App() {
                   前往验证 <ExternalLink size={12} />
                 </a>
               ) : (
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => navigate('settings', 'connect')}>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => navigate('settings', 'sources')}>
                   查看详情
                 </button>
               )}
@@ -557,6 +656,8 @@ function App() {
                   playlists={playlists}
                   connection={connection}
                   extensionPaired={Boolean(extensionState?.paired)}
+                  weeklyCheckup={extensionState?.weeklyCheckup}
+                  patrolHealth={patrolHealth}
                   personal={personal}
                   busy={busy}
                   request={api}
@@ -594,13 +695,9 @@ function App() {
                   busy={busy === 'auto_sync' || Boolean(running)}
                   previewBusy={busy === 'preview-monthly-ai'}
                   request={api}
-                  onSaveSettings={async (next) => {
-                    const saved = await api<Settings>('/settings', next, 'PUT');
-                    setSettings(saved);
-                    await load();
-                  }}
+                  onSaveSettings={saveSettings}
                   onDraftChange={setMonthlyDraft}
-                  onDataUpdated={load}
+                  onDataUpdated={refreshPlaylists}
                   onPreviewAi={handlePreviewMonthlyAi}
                   onSyncNow={handleSyncNow}
                   notify={(msg) => {
@@ -622,18 +719,17 @@ function App() {
                   runs={runs}
                   busy={busy}
                   request={api}
-                  onSaveSettings={async (next) => {
-                    const saved = await api<Settings>('/settings', next, 'PUT');
-                    setSettings(saved);
-                    await load();
-                  }}
-                  onSyncNow={handleSyncNow}
+                  onSaveSettings={saveSettings}
+                  onOpenPlaylists={() => navigate('playlists')}
+                  extensionState={extensionState}
+                  onExtensionUpdated={setExtensionState}
                   onAiSaved={(nextAi) => {
                     setAiSettings(nextAi);
                     setPersonal((cur) => (cur ? { ...cur, aiEnabled: nextAi.enabled } : cur));
                   }}
                   onPersonalUpdated={loadPersonal}
-                  onDataUpdated={load}
+                  onDataUpdated={refreshSources}
+                  onBackgroundQueued={scheduleBackgroundRefresh}
                   setConnection={setConnection}
                   notify={(msg) => {
                     reportError('');
@@ -1024,14 +1120,14 @@ function AlbumsPage({
             >
               <SelectTrigger size="sm" aria-label="按来源筛选" className="w-auto min-w-[124px] bg-card font-medium">
                 <SelectValue>
-                  {sourceFilter === 'all' ? '全部来源' : `来源：${sourceDisplayLabel(sourceFilter)}`}
+                  {sourceFilter === 'all' ? '全部来源' : `来源：${getWebSourceLabel(sourceFilter)}`}
                 </SelectValue>
               </SelectTrigger>
               <SelectPopup>
                 <SelectItem value="all">全部来源</SelectItem>
                 {availableSources.map((src) => (
                   <SelectItem key={src} value={src}>
-                    来源：{sourceDisplayLabel(src)}
+                    来源：{getWebSourceLabel(src)}
                   </SelectItem>
                 ))}
               </SelectPopup>

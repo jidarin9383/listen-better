@@ -1,9 +1,10 @@
+import { lookup } from 'node:dns/promises';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../server/app.js';
-import type { PatrolTarget } from '../shared/types.js';
+import type { Album, PatrolTarget } from '../shared/types.js';
 import { PatrolService } from '../server/patrol.js';
 import { ExtensionService } from '../server/extension.js';
 import { decide, defaultSettings, isObservationFresh } from '../server/policy.js';
@@ -20,6 +21,9 @@ import {
 } from '../server/sources/normalize.js';
 import { assertSafePublicUrl, parseRssFeed } from '../server/sources/rss.js';
 import { Store } from '../server/store.js';
+import { autoCorroborateAlbums } from '../server/personal/corroborate.js';
+
+vi.mock('node:dns/promises', { spy: true });
 
 describe('SSRF guard, multi-site parsers, RSS patrol & extensible sources', () => {
   it('blocks private, loopback, CGNAT, link-local, metadata, IPv6 private & local hostnames in SSRF guard', async () => {
@@ -674,6 +678,365 @@ it('continues to the next server target after 403, 429 and timeout', async () =>
   });
 });
 
+function rssTarget(id: string, overrides: Partial<PatrolTarget> = {}): PatrolTarget {
+  return {
+    id, sourceId: id, label: id, url: `https://feeds.example/${id}`, enabled: true,
+    transport: 'rss', cadence: 'daily', parserMode: 'rss', ...overrides
+  };
+}
+
+it('skips local DNS when saving a proxied target and keeps DNS validation for a port-specific bypass', async () => {
+  const dnsLookup = vi.mocked(lookup).mockRejectedValue(new Error('Local DNS unavailable'));
+  vi.stubEnv('https_proxy', 'http://127.0.0.1:8080');
+  vi.stubEnv('no_proxy', 'feeds.example:8443');
+  try {
+    await withPatrol(vi.fn<typeof fetch>(), async (_, store, extension) => {
+      const patrol = new PatrolService(store, extension);
+      const target = rssTarget('proxied');
+      await expect(patrol.upsertTarget(target)).resolves.toMatchObject({ url: target.url });
+      expect(dnsLookup).not.toHaveBeenCalled();
+      await expect(patrol.upsertTarget({
+        ...target, url: 'https://feeds.example:8443/proxied'
+      })).rejects.toThrow('无法解析目标域名: feeds.example');
+      expect(dnsLookup).toHaveBeenCalledExactlyOnceWith('feeds.example', { all: true, verbatim: true });
+    });
+  } finally {
+    dnsLookup.mockRestore();
+    vi.unstubAllEnvs();
+  }
+});
+
+it('runs the four local cron slots with onlyDue and leaves manual runs independent', async () => {
+  const fetchImpl = vi.fn<typeof fetch>(async () => new Response('<rss><channel/></rss>'));
+  await withPatrol(fetchImpl, async (_, store, extension) => {
+    const health = vi.fn();
+    const patrol = new PatrolService(store, extension, { fetchImpl, skipDns: true, onDailyHealthSummary: health });
+    const run = vi.spyOn(patrol, 'runServerPatrol');
+    const acquireLock = vi.spyOn(store, 'acquireLock');
+    store.setValue('patrol-targets', JSON.stringify([rssTarget('daily')]));
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-26T23:00:00Z'));
+      patrol.start();
+      const slots = [1.25, 2, 3, 4];
+      const expectedRuns = [
+        '2026-12-27T00:15:00.000Z',
+        '2026-12-27T02:15:00.000Z',
+        '2026-12-27T05:15:00.000Z',
+        '2026-12-27T09:15:00.000Z'
+      ];
+      for (const [index, hours] of slots.entries()) {
+        expect(patrol.nextRun()).toBe(expectedRuns[index]);
+        await vi.advanceTimersByTimeAsync(hours * 3_600_000 - 1);
+        expect(run).toHaveBeenCalledTimes(index);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(run).toHaveBeenCalledTimes(index + 1);
+        expect(run).toHaveBeenLastCalledWith({ onlyDue: true, detailBackfillLimit: 2 });
+      }
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(acquireLock).toHaveBeenCalledTimes(4);
+      for (const [owner] of acquireLock.mock.calls) expect(owner).toMatch(/^patrol:scheduled:/);
+      expect(health).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        checkedAt: '2026-12-27T09:15:00.000Z',
+        succeededToday: 1
+      }));
+      expect((await patrol.runServerPatrol({ detailBackfillLimit: 0 })).targetsChecked).toBe(1);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(acquireLock).toHaveBeenCalledTimes(4);
+    } finally {
+      patrol.stop();
+      vi.useRealTimers();
+    }
+  });
+});
+
+it('reconfigures the patrol timezone only while its schedule is started', async () => {
+  await withPatrol(vi.fn<typeof fetch>(), async (patrol, store) => {
+    const settings = store.settings();
+    store.saveSettings({ ...settings, schedule: { ...settings.schedule, timezone: 'Asia/Taipei' } });
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-26T23:00:00Z'));
+      const initialTimers = vi.getTimerCount();
+      patrol.reconfigureSchedule();
+      expect(patrol.nextRun()).toBeNull();
+      expect(vi.getTimerCount()).toBe(initialTimers);
+
+      patrol.start();
+      expect(patrol.nextRun()).toBe('2026-12-27T00:15:00.000Z');
+      store.saveSettings({ ...settings, schedule: { ...settings.schedule, timezone: 'UTC' } });
+      patrol.reconfigureSchedule();
+      expect(patrol.nextRun()).toBe('2026-12-27T08:15:00.000Z');
+      expect(vi.getTimerCount()).toBe(initialTimers + 1);
+
+      patrol.stop();
+      expect(patrol.nextRun()).toBeNull();
+      patrol.reconfigureSchedule();
+      expect(patrol.nextRun()).toBeNull();
+      expect(vi.getTimerCount()).toBe(initialTimers);
+    } finally {
+      patrol.stop();
+      vi.useRealTimers();
+    }
+  });
+});
+
+it('skips a locked scheduled patrol and releases its own lock after completion', async () => {
+  const fetchImpl = vi.fn<typeof fetch>(async () => new Response('<rss><channel/></rss>'));
+  await withPatrol(fetchImpl, async (patrol, store) => {
+    const run = vi.spyOn(patrol, 'runServerPatrol');
+    const release = vi.spyOn(store, 'releaseLock');
+    let completePatrol!: () => void;
+    const inProgress = new Promise<void>((resolve) => { completePatrol = resolve; });
+    const runServerPatrol = patrol.runServerPatrol.bind(patrol);
+    run.mockImplementationOnce(async (options) => {
+      await inProgress;
+      return runServerPatrol(options);
+    });
+    store.setValue('patrol-targets', JSON.stringify([]));
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-26T23:00:00Z'));
+      expect(store.acquireLock('busy')).toBe(true);
+      patrol.start();
+      await vi.advanceTimersByTimeAsync(1.25 * 3_600_000);
+      expect(run).not.toHaveBeenCalled();
+      expect(release).not.toHaveBeenCalled();
+      expect(store.acquireLock('probe')).toBe(false);
+      store.releaseLock('busy');
+
+      await vi.advanceTimersByTimeAsync(2 * 3_600_000);
+      expect(run).toHaveBeenCalledOnce();
+      expect(store.acquireLock('probe')).toBe(false);
+      completePatrol();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(release).toHaveBeenLastCalledWith(expect.stringMatching(/^patrol:scheduled:/));
+      expect(store.acquireLock('probe')).toBe(true);
+      store.releaseLock('probe');
+    } finally {
+      completePatrol();
+      await vi.advanceTimersByTimeAsync(0);
+      patrol.stop();
+      vi.useRealTimers();
+    }
+  });
+});
+
+it('releases the scheduled job lock after a patrol rejection and runs manually under the caller lock', async () => {
+  await withPatrol(vi.fn<typeof fetch>(), async (patrol, store) => {
+    store.setValue('patrol-targets', '[]');
+    const run = vi.spyOn(patrol, 'runServerPatrol').mockRejectedValueOnce(new Error('patrol interrupted'));
+    const acquire = vi.spyOn(store, 'acquireLock');
+    patrol.start();
+    try {
+      // Trigger the actual cron callback with an awaited rejection.
+      const scheduled = (patrol as unknown as { cron: { trigger(): Promise<void> } }).cron;
+      await scheduled.trigger().catch((error: unknown) => {
+        expect(error).toEqual(new Error('patrol interrupted'));
+      });
+      expect(run).toHaveBeenCalledOnce();
+      expect(store.acquireLock('http-action:manual')).toBe(true);
+      acquire.mockClear();
+      await expect(patrol.runServerPatrol({ detailBackfillLimit: 0 })).resolves.toMatchObject({ targetsChecked: 0 });
+      expect(acquire).not.toHaveBeenCalled();
+      expect(store.acquireLock('probe')).toBe(false);
+      store.releaseLock('http-action:manual');
+    } finally {
+      patrol.stop();
+    }
+  });
+});
+
+it.each(['none', 'removed', 'both'] as const)('merges corroboration records with feedback on %s', async (feedback) => {
+  const fetchImpl = vi.fn<typeof fetch>();
+  await withPatrol(fetchImpl, async (_, store) => {
+    const kept: Album = {
+      id: 'kept', title: 'A Record', artist: 'A Band', releaseDate: '2026-12-01',
+      format: 'LP', genres: [], sources: [], excluded: false
+    };
+    store.saveAlbums([kept, { ...kept, id: 'removed', listeningStatus: 'saved' }]);
+    let sendResponse!: (response: Response) => void;
+    let markFetchStarted!: () => void;
+    const response = new Promise<Response>((resolve) => { sendResponse = resolve; });
+    const fetchStarted = new Promise<void>((resolve) => { markFetchStarted = resolve; });
+    fetchImpl.mockImplementationOnce(() => {
+      markFetchStarted();
+      return response;
+    });
+    const task = autoCorroborateAlbums(store, {
+      now: new Date('2026-12-27T00:00:00Z'), fetchImpl, maxCatalogLookups: 0,
+      maxWikidataUrls: 0, maxMusicBrainzLookups: 1, musicBrainzDelayMs: 0
+    });
+    try {
+      await Promise.race([fetchStarted, task]);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      const removedFeedback = { listeningStatus: 'liked', excluded: true, format: 'Reissue' } as const;
+      if (feedback !== 'none') {
+        expect(store.setUserAlbumState('removed', removedFeedback)).toMatchObject(removedFeedback);
+      }
+      if (feedback === 'both') {
+        expect(store.setUserAlbumState('kept', { listeningStatus: 'saved' })?.listeningStatus).toBe('saved');
+      }
+    } finally {
+      sendResponse(Response.json({ 'release-groups': [] }));
+      await task;
+    }
+    expect((await task).mergedDuplicates).toBe(1);
+    const expectedFeedback = feedback === 'none'
+      ? { listeningStatus: 'saved', excluded: false, format: 'LP' }
+      : {
+          listeningStatus: feedback === 'both' ? 'saved' : 'liked',
+          excluded: true, format: 'Reissue', decision: { status: 'excluded' }
+        };
+    expect(store.albums()).toMatchObject([{ id: 'kept', ...expectedFeedback }]);
+  });
+});
+
+it('treats a replacement URL as due even when its previous URL succeeded today', async () => {
+  const fetchImpl = vi.fn<typeof fetch>(async () => new Response('<rss><channel/></rss>'));
+  await withPatrol(fetchImpl, async (patrol, store) => {
+    const original = rssTarget('edited', {
+      lastSuccessAt: '2026-12-27T00:15:00Z', lastState: 'ok'
+    });
+    store.setValue('patrol-targets', JSON.stringify([original]));
+    const replacement = await patrol.upsertTarget({ ...original, url: 'https://feeds.example/replacement' });
+
+    await patrol.runServerPatrol({
+      onlyDue: true, now: new Date('2026-12-27T02:15:00Z'), detailBackfillLimit: 0
+    });
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([replacement.url]);
+  });
+});
+
+it('keeps the newest successful timestamp when a scheduled run finishes after a manual run', async () => {
+  let finishScheduled!: (response: Response) => void;
+  const fetchImpl = vi.fn<typeof fetch>()
+    .mockReturnValueOnce(new Promise<Response>((resolve) => { finishScheduled = resolve; }))
+    .mockResolvedValueOnce(new Response('<rss><channel/></rss>'));
+  await withPatrol(fetchImpl, async (patrol, store) => {
+    const target = rssTarget('overlap');
+    store.setValue('patrol-targets', JSON.stringify([target]));
+    const scheduled = patrol.runServerPatrol({
+      onlyDue: true, now: new Date('2026-12-27T00:15:00Z'), detailBackfillLimit: 0
+    });
+    await patrol.runServerPatrol({
+      targetId: target.id, now: new Date('2026-12-27T00:16:00Z'), detailBackfillLimit: 0
+    });
+    finishScheduled(new Response('<rss><channel/></rss>'));
+    await scheduled;
+    expect(patrol.listTargets().find(({ id }) => id === target.id)?.lastSuccessAt).toBe('2026-12-27T00:16:00.000Z');
+  });
+});
+
+it('retries only due targets at the next scheduled run and preserves the last successful capture', async () => {
+  const unsupported = rssTarget('challenge');
+  const retry = rssTarget('retry', { lastCapturedAt: '2026-12-26T00:15:00Z', lastState: 'ok' });
+  const success = rssTarget('success');
+  const weekly = rssTarget('weekly', { cadence: 'weekly', lastSuccessAt: '2026-12-20T02:15:00Z' });
+  const firstRun = new Date('2026-12-27T00:15:00Z');
+  const secondRun = new Date('2026-12-27T02:15:00Z');
+  const fetchImpl = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 403 }))
+    .mockResolvedValueOnce(new Response(null, { status: 500 }))
+    .mockResolvedValueOnce(new Response('<rss><channel/></rss>'))
+    .mockResolvedValueOnce(new Response('<rss><channel/></rss>'))
+    .mockResolvedValueOnce(new Response('<rss><channel/></rss>'));
+
+  await withPatrol(fetchImpl, async (patrol, store) => {
+    store.setValue('patrol-targets', JSON.stringify([unsupported, retry, success, weekly]));
+    const morning = await patrol.runServerPatrol({ onlyDue: true, now: firstRun, detailBackfillLimit: 0 });
+    expect(morning.results.map(({ state }) => state)).toEqual(['challenge', 'error', 'ok']);
+    expect(patrol.listTargets().find(({ id }) => id === retry.id)).toMatchObject({
+      lastCapturedAt: firstRun.toISOString(), lastSuccessAt: retry.lastCapturedAt, lastState: 'error'
+    });
+    expect(patrol.listTargets().find(({ id }) => id === unsupported.id)?.lastSuccessAt).toBeUndefined();
+
+    const catchUp = await patrol.runServerPatrol({ onlyDue: true, now: secondRun, detailBackfillLimit: 0 });
+    expect(catchUp.results.map(({ targetId, state }) => [targetId, state])).toEqual([
+      [retry.id, 'ok'], [weekly.id, 'ok']
+    ]);
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([unsupported.url, retry.url, success.url, retry.url, weekly.url]);
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const manualFailure = new Date('2026-12-27T03:15:00Z');
+      vi.setSystemTime(manualFailure);
+      patrol.recordCaptureResult(retry.url, 'error', 'manual failure');
+      const edited = await patrol.upsertTarget({ ...retry, label: 'Edited' });
+      expect(edited).toMatchObject({
+        lastState: 'error', lastCapturedAt: manualFailure.toISOString(), lastSuccessAt: secondRun.toISOString()
+      });
+
+      vi.setSystemTime(new Date('2026-12-27T05:15:00Z'));
+      patrol.recordCaptureResult(retry.url, 'ok', 'manual success');
+      expect(patrol.listTargets().find(({ id }) => id === retry.id)).toMatchObject({
+        lastSuccessAt: '2026-12-27T05:15:00.000Z', lastCapturedAt: '2026-12-27T05:15:00.000Z'
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+it('summarizes due failures and stale targets using the configured local date', async () => {
+  const now = new Date('2026-12-27T01:15:00Z');
+  const today = '2026-12-26T17:15:00Z';
+  await withPatrol(vi.fn<typeof fetch>(), async (patrol, store) => {
+    const targets = [
+      rssTarget('daily-failure', { lastCapturedAt: today, lastState: 'error', lastMessage: 'DNS error' }),
+      rssTarget('expired-weekly', {
+        cadence: 'weekly', lastSuccessAt: '2026-12-20T01:15:00Z', lastCapturedAt: today, lastState: 'challenge'
+      }),
+      rssTarget('weekly-success', { cadence: 'weekly', lastState: 'ok', lastCapturedAt: today }),
+      rssTarget('weekly-fresh', { cadence: 'weekly', lastSuccessAt: '2026-12-25T01:15:00Z' }),
+      rssTarget('success-before-failure', { lastSuccessAt: today, lastCapturedAt: now.toISOString(), lastState: 'error' }),
+      rssTarget('disabled', { enabled: false }),
+      rssTarget('browser', { transport: 'extension' })
+    ];
+    store.setValue('patrol-targets', JSON.stringify(targets));
+    expect(patrol.getHealthSummary(now)).toMatchObject({
+      checkedAt: now.toISOString(), date: '2026-12-27', dueServerTotal: 4, succeededToday: 2,
+      majorityFailed: true,
+      failedToday: [
+        { targetId: 'daily-failure', state: 'error', message: 'DNS error' },
+        { targetId: 'expired-weekly', state: 'challenge' }
+      ],
+      staleTargets: [
+        { targetId: 'daily-failure', daysSinceSuccess: null },
+        { targetId: 'expired-weekly', daysSinceSuccess: 7 }
+      ]
+    });
+    expect(patrol.getHealthSummary(new Date('2026-12-28T01:15:00Z')).majorityFailed).toBe(false);
+  });
+});
+
+it('prioritizes selected details and skips a failed URL until the next local day', async () => {
+  const first = pitchforkIndexUrl + 'first/';
+  const selected = pitchforkIndexUrl + 'selected/';
+  const fetchImpl = vi.fn<typeof fetch>(async (url) => {
+    if (url === pitchforkBnmUrl) return new Response(pitchforkIndex({ slug: 'first' }, { slug: 'selected' }));
+    if (url === selected) return new Response(null, { status: 500 });
+    if (url === first) return new Response(pitchforkDetail('first', 8.6));
+    throw new Error('Unexpected backfill request');
+  });
+  await withPatrol(fetchImpl, async (patrol, store) => {
+    patrol.migrateToServerFirstTargets();
+    const options = { targetId: 'preset-pitchfork-bnm', detailBackfillLimit: 1 };
+    await patrol.runServerPatrol({ ...options, detailBackfillLimit: 0 });
+    store.saveAlbums(store.albums().map((album) => ({
+      ...album,
+      decision: { status: album.sources.some(({ url }) => url === selected) ? 'selected' : 'pending', qualifyingSources: [], reasons: [] }
+    })));
+    store.setValue('patrol-targets', JSON.stringify([rssTarget('done', { lastSuccessAt: '2026-12-27T00:00:00Z' })]));
+    const scheduled = { onlyDue: true, detailBackfillLimit: 1 };
+    expect((await patrol.runServerPatrol({ ...scheduled, now: new Date('2026-12-27T00:15:00Z') })).targetsChecked).toBe(0);
+    expect((await patrol.runServerPatrol({ ...scheduled, now: new Date('2026-12-27T02:15:00Z') })).targetsChecked).toBe(0);
+    store.setValue('patrol-targets', '[]');
+    await patrol.runServerPatrol({ ...scheduled, now: new Date('2026-12-28T00:15:00Z') });
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([pitchforkBnmUrl, selected, first, selected]);
+  });
+});
+
 it('bounds backfill attempts, skips completed details and continues after a failed detail', async () => {
   const completed = pitchforkIndexUrl + 'completed/';
   const failed = pitchforkIndexUrl + 'failed/';
@@ -764,4 +1127,26 @@ it('keeps server observations for 90 days', () => {
   const expiresAt = Date.parse(observation.observedAt) + 90 * 86_400_000;
   expect(isObservationFresh(serverObservation, expiresAt - 1)).toBe(true);
   expect(isObservationFresh(serverObservation, expiresAt)).toBe(false);
+});
+
+it('excludes brand-new never-run targets from staleTargets while flagging targets that failed without ever succeeding', async () => {
+  await withPatrol(vi.fn<typeof fetch>(), async (patrol, store) => {
+    patrol.migrateToServerFirstTargets();
+    const now = new Date('2026-12-27T02:00:00Z');
+    const freshSummary = patrol.getHealthSummary(now);
+    expect(freshSummary.dueServerTotal).toBeGreaterThan(0);
+    expect(freshSummary.staleTargets).toEqual([]);
+
+    const targets = patrol.listTargets();
+    const serverTarget = targets.find((t) => t.enabled && (t.transport === 'server' || t.transport === 'rss'))!;
+    store.setValue('patrol-targets', JSON.stringify(targets.map((t) =>
+      t.id === serverTarget.id
+        ? { ...t, lastCapturedAt: now.toISOString(), lastState: 'error', lastMessage: 'HTTP 500' }
+        : t
+    )));
+    const failedSummary = patrol.getHealthSummary(now);
+    expect(failedSummary.staleTargets).toEqual([
+      expect.objectContaining({ targetId: serverTarget.id, daysSinceSuccess: null, lastMessage: 'HTTP 500' })
+    ]);
+  });
 });

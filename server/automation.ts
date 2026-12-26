@@ -2,12 +2,14 @@ import { randomUUID } from 'node:crypto';
 import type { Store } from './store.js';
 import type { LlmClient } from './ai/client.js';
 import { getAiSettings } from './ai/client.js';
-import { generateRecommendationsSmart } from './ai/curator.js';
+import { maintainWeeklyRecommendations } from './ai/curator.js';
 import type { ReviewQueue } from './ai/reviews.js';
 import { resolveAlbumListenLinks, readListenLinksCacheMap } from './links.js';
 import type { NeteaseClient } from './netease.js';
 import { autoCorroborateAlbums } from './personal/corroborate.js';
 import { enrichArtistGenres } from './personal/enrichment.js';
+import { getNeteaseSyncStatus, syncNeteaseTaste } from './personal/netease-sync.js';
+import { todayInTimezone } from './policy.js';
 import { listRecommendationSets } from './recommendations/ranker.js';
 import type { Runner } from './runner.js';
 import type { TelegramService } from './telegram/service.js';
@@ -89,7 +91,7 @@ export class AutomationCoordinator {
         const { store, aiClient } = this.deps;
         const hasSelected = store.albums().some((a) => !a.excluded && a.decision?.status === 'selected');
         if (hasSelected && listRecommendationSets(store, 1).length === 0) {
-          await generateRecommendationsSmart(store, {}, aiClient);
+          await maintainWeeklyRecommendations(store, {}, aiClient);
         }
       });
     }, 500);
@@ -115,6 +117,22 @@ export class AutomationCoordinator {
     }
 
     if (this.stopped) return;
+    try {
+      if (store.getValue('netease-configured') === 'true') {
+        const timezone = store.settings().schedule.timezone;
+        const { lastSyncAt } = getNeteaseSyncStatus(store);
+        const lastSync = lastSyncAt ? new Date(lastSyncAt) : null;
+        const syncedToday = lastSync && Number.isFinite(lastSync.getTime()) &&
+          todayInTimezone(timezone, lastSync) === todayInTimezone(timezone);
+        if (!syncedToday && (await netease.status()).loggedIn && !this.stopped) {
+          await syncNeteaseTaste(store, netease);
+        }
+      }
+    } catch (error) {
+      console.warn('Automatic NetEase listening sync failed:', error instanceof Error ? error.name : 'unknown error');
+    }
+
+    if (this.stopped) return;
     const cacheMap = readListenLinksCacheMap(store);
     const linkTargets = store
       .albums()
@@ -136,9 +154,9 @@ export class AutomationCoordinator {
 
     if (this.stopped) return;
     try {
-      await generateRecommendationsSmart(store, {}, aiClient);
+      await maintainWeeklyRecommendations(store, {}, aiClient);
     } catch {
-      // Fallback already logged/handled inside generateRecommendationsSmart.
+      // Recommendation failures do not block reviews or delivery.
     }
 
     if (this.stopped) return;
@@ -192,7 +210,7 @@ export class AutomationCoordinator {
     }
     if (this.stopped) return;
     try {
-      await generateRecommendationsSmart(store, {}, aiClient);
+      await maintainWeeklyRecommendations(store, {}, aiClient);
     } catch {
       // Non-fatal
     }

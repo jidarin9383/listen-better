@@ -1,18 +1,18 @@
 import { useEffect, useState } from 'react';
-import { ArrowDownToLine, Check, ChevronRight, Headphones, LoaderCircle, Plus, Radio, RefreshCw, RotateCcw, Sparkles, Upload, X } from 'lucide-react';
+import { Check, ChevronRight, Headphones, LoaderCircle, Plus, Radio, RefreshCw, RotateCcw, Sparkles, Upload, X } from 'lucide-react';
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTab } from '@/components/ui/tabs';
 import type { AvoidanceKind, ImportBatchSummary, ImportSource, NeteaseAlbumAttribution, NeteaseSyncResult, PersonalOverview } from '../shared/personal';
-import type { AiSettings, ConnectionStatus, CoreSourceName, Run, RunMode, Settings } from '../shared/types';
+import type { AiSettings, ConnectionStatus, CoreSourceName, ExtensionState, Run, RunMode, Settings } from '../shared/types';
 import { AiPanel } from './AiPanel';
 import { CapturePanel } from './CapturePanel';
 import { ExtensionPanel } from './ExtensionPanel';
 import { PatrolPanel } from './PatrolPanel';
 import { TasteCalibrationPanel } from './TasteCalibrationPanel';
 import { TelegramPanel } from './TelegramPanel';
-import { getWebSourceMeta, getWebSourceName } from './sourceMeta';
+import { getWebSourceLabel, getWebSourceMeta, getWebSourceName } from './sourceMeta';
 import type { SettingsTab } from './ForYouPage';
 
 interface Props {
@@ -25,23 +25,25 @@ interface Props {
   busy: string | null;
   request: <T>(path: string, body?: unknown, method?: string) => Promise<T>;
   onSaveSettings: (next: Settings) => Promise<void>;
-  onSyncNow: () => void;
+  onOpenPlaylists: () => void;
+  extensionState: ExtensionState | null;
+  onExtensionUpdated: (state: ExtensionState) => void;
   onAiSaved: (settings: AiSettings) => void;
   onPersonalUpdated: () => Promise<void>;
   onDataUpdated: () => Promise<void>;
+  onBackgroundQueued?: (delayMs?: number) => void;
   setConnection: (c: ConnectionStatus) => void;
   notify: (msg: string) => void;
   reportError: (msg: string) => void;
 }
 
 const SETTINGS_TABS: { id: SettingsTab; label: string }[] = [
-  { id: 'connect', label: '连接与同步' },
-  { id: 'taste', label: '口味数据' },
-  { id: 'rules', label: '入选门槛' },
-  { id: 'advanced', label: 'AI 与高级' }
+  { id: 'connect', label: '连接' },
+  { id: 'taste', label: '口味' },
+  { id: 'sources', label: '来源' },
+  { id: 'advanced', label: '高级' }
 ];
 
-const sourceNames: Record<CoreSourceName, string> = { aoty: 'AOTY', rym: 'RYM', pitchfork: 'Pitchfork' };
 const sourceOrder: CoreSourceName[] = ['aoty', 'rym', 'pitchfork'];
 
 const importSourceOptions: { id: ImportSource; label: string; hint: string; placeholder: string }[] = [
@@ -117,17 +119,6 @@ const runStateNames: Record<string, string> = {
 const fmtTime = (iso?: string | null) =>
   iso ? new Date(iso).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
 
-function MetadataSettings() {
-  return (
-    <section className="rules-section" aria-labelledby="metadata-settings-title">
-      <div className="section-bar">
-        <h2 id="metadata-settings-title" className="cjk-heading">元数据与风格标签补全</h2>
-      </div>
-      <p>MusicBrainz 默认启用，无需 API Key。补齐首发日和流派标签，并识别重制、现场与合辑等发行版本。</p>
-    </section>
-  );
-}
-
 export function SettingsPage({
   tab,
   onTabChange,
@@ -138,10 +129,13 @@ export function SettingsPage({
   busy,
   request,
   onSaveSettings,
-  onSyncNow,
+  onOpenPlaylists,
+  extensionState,
+  onExtensionUpdated,
   onAiSaved,
   onPersonalUpdated,
   onDataUpdated,
+  onBackgroundQueued,
   setConnection,
   notify,
   reportError
@@ -149,21 +143,10 @@ export function SettingsPage({
   const [localBusy, setLocalBusy] = useState('');
   const [appId, setAppId] = useState('');
   const [privateKey, setPrivateKey] = useState('');
-  const [playlistPattern, setPlaylistPattern] = useState(settings?.playlist.namePattern ?? '高分新专辑｜YYYY-MM');
-  const [playlistMax, setPlaylistMax] = useState(settings?.playlist.maxAlbumsPerMonth ?? 12);
-  const [playlistAiCurated, setPlaylistAiCurated] = useState(settings?.playlist.aiCurated ?? true);
-  const [playlistAiDesc, setPlaylistAiDesc] = useState(settings?.playlist.aiDescription ?? true);
-
   // Rules draft
   const [rulesDraft, setRulesDraft] = useState<Settings | null>(settings);
   useEffect(() => {
     setRulesDraft(settings);
-    if (settings) {
-      setPlaylistPattern(settings.playlist.namePattern);
-      setPlaylistMax(settings.playlist.maxAlbumsPerMonth ?? 12);
-      setPlaylistAiCurated(settings.playlist.aiCurated ?? true);
-      setPlaylistAiDesc(settings.playlist.aiDescription ?? true);
-    }
   }, [settings]);
 
   // Taste favorite & import states
@@ -269,23 +252,6 @@ export function SettingsPage({
               </div>
 
               <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
-                {connection?.loggedIn && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      disabled={!!busy || !!localBusy}
-                      onClick={handleNeteaseTasteSync}
-                    >
-                      {localBusy === 'ncm-taste-sync' ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}
-                      <span>{localBusy === 'ncm-taste-sync' ? '同步口味中…' : '同步听歌口味'}</span>
-                    </button>
-                    <button type="button" className="btn btn-primary btn-sm" disabled={!!busy || !!localBusy} onClick={onSyncNow}>
-                      <ArrowDownToLine size={14} />
-                      <span>立即同步歌单</span>
-                    </button>
-                  </>
-                )}
                 {connection?.configured && !connection?.loggedIn && (
                   <button
                     type="button"
@@ -322,45 +288,9 @@ export function SettingsPage({
               </p>
             )}
 
-            {neteaseSync?.lastSyncAt && (
-              <div className="ncm-sync-box" style={{ marginBottom: 'var(--sp-4)' }}>
-                <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
-                  <span className="field-label">听歌口味同步</span>
-                  <span className="field-hint mono-num" style={{ fontSize: 'var(--text-xs)' }}>
-                    上次：{new Date(neteaseSync.lastSyncAt).toLocaleString('zh-CN')}
-                  </span>
-                </div>
-                {neteaseSync.lastSummary && (
-                  <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
-                    <span className="clean-genre-chip mono-num">收听 +{neteaseSync.lastSummary.newEventsAdded}</span>
-                    <span className="clean-genre-chip mono-num">偏好 +{neteaseSync.lastSummary.newSignalsAdded}</span>
-                    <span className="clean-genre-chip mono-num">转化 +{neteaseSync.lastSummary.newConversions}</span>
-                  </div>
-                )}
-                {neteaseSync.lastSummary?.streamWarnings.length ? (
-                  <div className="ncm-sync-warnings" role="note">
-                    {neteaseSync.lastSummary.streamWarnings.join('；')}
-                  </div>
-                ) : null}
-              </div>
-            )}
-
-            {settings && (
-              <div style={{ marginBottom: 'var(--sp-4)' }}>
-                <ToggleSwitchRow
-                  checked={settings.autoSyncPlaylist ?? true}
-                  disabled={!!localBusy}
-                  onCheckedChange={(checked) => {
-                    const next = { ...settings, autoSyncPlaylist: checked };
-                    void runLocal('auto-sync-toggle', async () => {
-                      await onSaveSettings(next);
-                      notify(checked ? '已开启自动同步歌单。' : '已暂停自动同步歌单。');
-                    });
-                  }}
-                  label="有新入选专辑时，自动同步写入当月网易云歌单"
-                />
-              </div>
-            )}
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenPlaylists}>
+              月度歌单规则 <ChevronRight size={13} />
+            </button>
 
             {connection?.qrCodeUrl && connection.loginState === 'waiting' && (
               <div className="rule-source-box" style={{ marginBottom: 'var(--sp-4)' }}>
@@ -394,7 +324,7 @@ export function SettingsPage({
               <CollapsibleTrigger className="group flex w-full cursor-pointer items-center justify-between text-left text-sm font-semibold text-foreground">
                 <span className="inline-flex items-center gap-1.5">
                   <ChevronRight className="size-3.5 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
-                  <span>歌单命名与开发者凭据</span>
+                  <span>网易云开发者凭据</span>
                   <span className="field-hint ml-1.5 font-normal">
                     {connection?.configured ? '已配置' : '首次连接网易云需填写'}
                   </span>
@@ -403,70 +333,7 @@ export function SettingsPage({
 
               <CollapsiblePanel>
                 <div className="od-stack" style={{ '--od-gap': '16px', marginTop: 'var(--sp-4)' } as React.CSSProperties}>
-                  {settings && (
-                    <form
-                      className="od-stack"
-                      style={{ '--od-gap': '12px' } as React.CSSProperties}
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void runLocal('save-pattern', async () => {
-                          await onSaveSettings({
-                            ...settings,
-                            playlist: {
-                              ...settings.playlist,
-                              namePattern: playlistPattern,
-                              maxAlbumsPerMonth: playlistMax,
-                              aiCurated: playlistAiCurated,
-                              aiDescription: playlistAiDesc
-                            }
-                          });
-                          notify('月度歌单命名与 AI 规则已更新。');
-                        });
-                      }}
-                    >
-                      <div className="od-row" style={{ '--od-gap': '10px', flexWrap: 'wrap', alignItems: 'flex-end' } as React.CSSProperties}>
-                        <label className="form-field" style={{ flex: '1 1 240px' }}>
-                          <span className="field-label">月度歌单名称模板（需包含 YYYY-MM）</span>
-                          <input
-                            required
-                            className="input-control"
-                            value={playlistPattern}
-                            onChange={(e) => setPlaylistPattern(e.target.value)}
-                          />
-                        </label>
-                        <label className="form-field" style={{ width: '130px' }}>
-                          <span className="field-label">单月入单上限（张）</span>
-                          <input
-                            type="number"
-                            min={1}
-                            max={50}
-                            required
-                            className="input-control mono-num"
-                            value={playlistMax}
-                            onChange={(e) => setPlaylistMax(Number(e.target.value))}
-                          />
-                        </label>
-                        <button type="submit" className="btn btn-secondary btn-sm" disabled={localBusy === 'save-pattern'}>
-                          保存歌单设置
-                        </button>
-                      </div>
-                      <div className="od-cluster" style={{ '--od-gap': '16px' } as React.CSSProperties}>
-                        <ToggleSwitchRow
-                          checked={playlistAiCurated}
-                          onCheckedChange={setPlaylistAiCurated}
-                          label="由 AI 对达标新专做月度入单把关（避免强塞风格碰撞专辑）"
-                        />
-                        <ToggleSwitchRow
-                          checked={playlistAiDesc}
-                          onCheckedChange={setPlaylistAiDesc}
-                          label="由 AI 撰写连贯的月度歌单导语（替代流水账罗列）"
-                        />
-                      </div>
-                    </form>
-                  )}
-
                   <form
-                    style={{ borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)' }}
                     onSubmit={(e) => {
                       e.preventDefault();
                       void runLocal('configure-ncm', async () => {
@@ -510,10 +377,8 @@ export function SettingsPage({
             </Collapsible>
           </section>
 
-          <MetadataSettings />
-          <PatrolPanel request={request} onTargetsUpdated={onDataUpdated} notify={notify} reportError={reportError} />
-          <ExtensionPanel request={request} onChanged={onDataUpdated} notify={notify} reportError={reportError} />
           <TelegramPanel request={request} notify={notify} reportError={reportError} />
+          <AiPanel request={request} onSaved={onAiSaved} onBackgroundQueued={onBackgroundQueued} />
         </div>
       )}
 
@@ -522,7 +387,10 @@ export function SettingsPage({
         <div className="od-stack" style={{ '--od-gap': '24px' } as React.CSSProperties}>
           <TasteCalibrationPanel
             request={request}
-            onPersonalUpdated={onPersonalUpdated}
+            onPersonalUpdated={async () => {
+              await onPersonalUpdated();
+              onBackgroundQueued?.(2500);
+            }}
             notify={notify}
             reportError={reportError}
           />
@@ -634,6 +502,7 @@ export function SettingsPage({
                   setFavArtist('');
                   setFavGenres('');
                   await onPersonalUpdated();
+                  onBackgroundQueued?.(2500);
                   notify(`已添加「${name}」，正在更新推荐。`);
                 });
               }}
@@ -696,6 +565,7 @@ export function SettingsPage({
                     void runLocal('learning-reset', async () => {
                       await request('/personal/learning/reset', {});
                       await onPersonalUpdated();
+                      onBackgroundQueued?.(2500);
                       notify('已重置算法学习权重与避雷覆盖标记。');
                     })
                   }
@@ -797,6 +667,7 @@ export function SettingsPage({
                                 'DELETE'
                               );
                               await onPersonalUpdated();
+                              onBackgroundQueued?.(2500);
                               notify(`已移除避雷标签「${item.name}」。`);
                             })
                           }
@@ -840,6 +711,7 @@ export function SettingsPage({
                                 genres: cand.genres
                               });
                               await onPersonalUpdated();
+                              onBackgroundQueued?.(2500);
                               notify(`已确认 ${a.artistName} 风格标签。`);
                             })
                           }
@@ -876,6 +748,7 @@ export function SettingsPage({
                   });
                   setContent('');
                   await onPersonalUpdated();
+                  onBackgroundQueued?.(2500);
                   notify(
                     res.batch.idempotentReplay
                       ? '该文件已导入过。'
@@ -1004,286 +877,287 @@ export function SettingsPage({
         </div>
       )}
 
-      {/* 3. THRESHOLDS & RULES */}
-      {tab === 'rules' && rulesDraft && (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void runLocal('save-rules', async () => {
-              await onSaveSettings(rulesDraft);
-              notify('入选门槛已保存，列表已重算。');
-            });
-          }}
-        >
-          <section className="rules-section" aria-labelledby="rules-heading">
-            <div className="section-bar">
-              <h2 id="rules-heading" className="cjk-heading" style={{ fontSize: 'var(--text-h2)' }}>
-                筛选门槛
-              </h2>
-            </div>
-
-            <div style={{ marginBottom: 'var(--sp-5)' }}>
-              <ToggleSwitchRow
-                checked={rulesDraft.allowSingleSourceAcclaim ?? true}
-                onCheckedChange={(checked) => setRulesDraft({ ...rulesDraft, allowSingleSourceAcclaim: checked })}
-                label="单站高口碑直接入选（Metacritic ≥ 80 且 ≥ 4 评，Pitchfork BNM / ≥ 8.3，豆瓣 ≥ 8.3 且 ≥ 1000 票，RYM / AOTY 高分高票）"
-              />
-            </div>
-
-            <div className="rule-source-grid">
-              {sourceOrder.map((source) => {
-                const t = rulesDraft.thresholds[source];
-                const updateThreshold = (key: string, val: number | boolean) =>
-                  setRulesDraft({
-                    ...rulesDraft,
-                    thresholds: { ...rulesDraft.thresholds, [source]: { ...rulesDraft.thresholds[source], [key]: val } }
-                  });
-                return (
-                  <div className="rule-source-box" key={source}>
-                    <div className="od-row" style={{ justifyContent: 'space-between' }}>
-                      <strong>{sourceNames[source]}</strong>
-                      <ToggleSwitchRow
-                        checked={rulesDraft.sources[source]}
-                        onCheckedChange={(checked) =>
-                          setRulesDraft({
-                            ...rulesDraft,
-                            sources: { ...rulesDraft.sources, [source]: checked }
-                          })
-                        }
-                        label="启用"
-                      />
-                    </div>
-
-                    <label className="form-field">
-                      <span className="field-label">入选分数 ≥</span>
-                      <input
-                        type="number"
-                        className="input-control mono-num"
-                        required
-                        min={0}
-                        max={source === 'aoty' ? 100 : source === 'rym' ? 5 : 10}
-                        step={source === 'aoty' ? 1 : 0.1}
-                        value={t.score}
-                        onChange={(e) => updateThreshold('score', Number(e.target.value))}
-                      />
-                    </label>
-
-                    {source !== 'pitchfork' ? (
-                      <label className="form-field">
-                        <span className="field-label">最低票数</span>
-                        <input
-                          type="number"
-                          className="input-control mono-num"
-                          required
-                          min={0}
-                          value={rulesDraft.thresholds[source].votes}
-                          onChange={(e) => updateThreshold('votes', Number(e.target.value))}
-                        />
-                      </label>
-                    ) : (
-                      <ToggleSwitchRow
-                        checked={rulesDraft.thresholds.pitchfork.allowBnm}
-                        onCheckedChange={(checked) => updateThreshold('allowBnm', checked)}
-                        label="直接入选 Best New Music"
-                        className="py-1.5"
-                      />
-                    )}
-
-                    <label className="form-field">
-                      <span className="field-label">评分分歧警告线 &lt;</span>
-                      <input
-                        type="number"
-                        className="input-control mono-num"
-                        required
-                        min={0}
-                        max={source === 'aoty' ? 100 : source === 'rym' ? 5 : 10}
-                        step={source === 'aoty' ? 1 : 0.1}
-                        value={t.negative}
-                        onChange={(e) => updateThreshold('negative', Number(e.target.value))}
-                      />
-                    </label>
-                  </div>
-                );
-              })}
-            </div>
-
-            <div style={{ marginTop: 'var(--sp-5)', marginBottom: 'var(--sp-5)', paddingTop: 'var(--sp-4)', borderTop: '1px solid var(--line-subtle)' }}>
-              <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', marginBottom: 'var(--sp-3)', gap: '8px' }}>
-                <h3 className="cjk-heading" style={{ fontSize: 'var(--text-base)' }}>
-                  服务端与扩展数据源门槛
-                </h3>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => onTabChange('connect')}>
-                  管理巡检站点 <ChevronRight size={13} />
-                </button>
-              </div>
-              <p className="field-hint" style={{ margin: '0 0 var(--sp-3)' }}>
-                Metacritic、Fantano、豆瓣音乐、Stereogum、The Quietus 和 ListenBrainz 艺人雷达默认由服务端采集。采集开关在「连接与同步」，这里控制各来源如何参与入选。
-              </p>
-              {(() => {
-                const extraIds = Object.keys(rulesDraft.extraSources ?? {});
-                if (!extraIds.length) return null;
-                return (
-                  <div className="rule-source-grid">
-                    {extraIds.map((sourceId) => {
-                      const meta = getWebSourceMeta(sourceId);
-                      const cur = rulesDraft.extraSources?.[sourceId] ?? { enabled: true };
-                      const updateExtra = (patch: Partial<NonNullable<Settings['extraSources']>[string]>) =>
-                        setRulesDraft({
-                          ...rulesDraft,
-                          extraSources: {
-                            ...(rulesDraft.extraSources ?? {}),
-                            [sourceId]: { ...cur, ...patch }
-                          }
-                        });
-                      const isEditorial = meta?.role === 'editorial' || (!meta && cur.scoreThreshold === undefined);
-                      const maxScale = meta?.scale ?? 10;
-                      return (
-                        <div className="rule-source-box" key={sourceId}>
-                          <div className="od-row" style={{ justifyContent: 'space-between', gap: '8px' }}>
-                            <strong>{getWebSourceName(sourceId)}</strong>
-                            {sourceId !== 'listenbrainz' && (
-                              <ToggleSwitchRow
-                                checked={cur.enabled}
-                                onCheckedChange={(checked) => updateExtra({ enabled: checked })}
-                                label="启用"
-                              />
-                            )}
-                          </div>
-
-                          {sourceId === 'listenbrainz' ? (
-                            <ToggleSwitchRow
-                              checked={cur.enabled}
-                              onCheckedChange={(checked) => updateExtra({ enabled: checked })}
-                              label="常听艺人新专雷达（命中后需至少一个质量来源印证才入围，遇到偏低评分会标记为分歧）"
-                              className="mt-2 text-xs"
-                            />
-                          ) : isEditorial ? (
-                            <ToggleSwitchRow
-                              checked={Boolean(cur.countTowardSelection)}
-                              onCheckedChange={(checked) => updateExtra({ countTowardSelection: checked })}
-                              label="计入跨站入选票数"
-                              className="mt-2 text-xs"
-                            />
-                          ) : (
-                            <>
-                              <label className="form-field">
-                                <span className="field-label">入选分数 ≥（满分 {maxScale}）</span>
-                                <input
-                                  type="number"
-                                  className="input-control mono-num"
-                                  min={0}
-                                  max={maxScale}
-                                  step={maxScale === 100 ? 1 : 0.1}
-                                  value={cur.scoreThreshold ?? meta?.defaultScore ?? 8}
-                                  onChange={(e) => updateExtra({ scoreThreshold: Number(e.target.value) })}
-                                />
-                              </label>
-                              <label className="form-field">
-                                <span className="field-label">分歧警告线 &lt;（0 关闭）</span>
-                                <input
-                                  type="number"
-                                  className="input-control mono-num"
-                                  min={0}
-                                  max={maxScale}
-                                  step={maxScale === 100 ? 1 : 0.1}
-                                  value={cur.negativeThreshold ?? meta?.defaultNegative ?? 0}
-                                  onChange={(e) => updateExtra({ negativeThreshold: Number(e.target.value) })}
-                                />
-                              </label>
-                            </>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                );
-              })()}
-            </div>
-
-            <div className="od-grid" style={{ '--od-cols': 2, '--od-gap': '16px', marginBottom: 'var(--sp-4)' } as React.CSSProperties}>
-              <label className="form-field">
-                <span className="field-label">收录时间范围（仅看最近多少天内发行）</span>
-                <input
-                  type="number"
-                  className="input-control mono-num"
-                  min={1}
-                  max={365}
-                  required
-                  value={rulesDraft.lookbackDays}
-                  onChange={(e) => setRulesDraft({ ...rulesDraft, lookbackDays: Number(e.target.value) })}
-                />
-              </label>
-            </div>
-
-            <Collapsible style={{ borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)', marginBottom: 'var(--sp-4)' }}>
-              <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-secondary-foreground hover:text-foreground">
-                <ChevronRight className="size-3.5 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
-                <span>更多细项参数</span>
-              </CollapsibleTrigger>
-              <CollapsiblePanel>
-                <div className="od-stack" style={{ '--od-gap': '14px', marginTop: 'var(--sp-4)' } as React.CSSProperties}>
-                  <ToggleSwitchRow
-                    checked={rulesDraft.allowApproximateVotes ?? true}
-                    onCheckedChange={(checked) => setRulesDraft({ ...rulesDraft, allowApproximateVotes: checked })}
-                    label="计入估算票数（如 RYM 榜单中的 6k 票）"
-                  />
-                  <div className="od-grid" style={{ '--od-cols': 3, '--od-gap': '16px' } as React.CSSProperties}>
-                    <label className="form-field">
-                      <span className="field-label">跨站共识最少达标数</span>
-                      <input
-                        type="number"
-                        className="input-control mono-num"
-                        min={1}
-                        max={3}
-                        required
-                        value={rulesDraft.minSources}
-                        onChange={(e) => setRulesDraft({ ...rulesDraft, minSources: Number(e.target.value) })}
-                      />
-                    </label>
-                    <label className="form-field">
-                      <span className="field-label">发行沉淀天数</span>
-                      <input
-                        type="number"
-                        className="input-control mono-num"
-                        min={0}
-                        max={365}
-                        required
-                        value={rulesDraft.minimumAgeDays}
-                        onChange={(e) => setRulesDraft({ ...rulesDraft, minimumAgeDays: Number(e.target.value) })}
-                      />
-                    </label>
-                    <label className="form-field">
-                      <span className="field-label">抓取限流间隔（毫秒）</span>
-                      <input
-                        type="number"
-                        className="input-control mono-num"
-                        min={6000}
-                        step={100}
-                        required
-                        value={rulesDraft.requestDelayMs}
-                        onChange={(e) => setRulesDraft({ ...rulesDraft, requestDelayMs: Number(e.target.value) })}
-                      />
-                    </label>
-                  </div>
+      {/* 3. SOURCES */}
+      {tab === 'sources' && (
+        <div className="od-stack" style={{ '--od-gap': '24px' } as React.CSSProperties}>
+          <PatrolPanel
+            request={request}
+            onTargetsUpdated={onDataUpdated}
+            onBackgroundQueued={onBackgroundQueued}
+            notify={notify}
+            reportError={reportError}
+          />
+          <ExtensionPanel
+            request={request}
+            state={extensionState}
+            onStateUpdated={onExtensionUpdated}
+            notify={notify}
+            reportError={reportError}
+          />
+          {rulesDraft && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void runLocal('save-rules', async () => {
+                  await onSaveSettings(rulesDraft);
+                  notify('入选门槛已保存，列表已重算。');
+                });
+              }}
+            >
+              <section className="rules-section" aria-labelledby="rules-heading">
+                <div className="section-bar">
+                  <h2 id="rules-heading" className="cjk-heading" style={{ fontSize: 'var(--text-h2)' }}>
+                    筛选门槛
+                  </h2>
                 </div>
-              </CollapsiblePanel>
-            </Collapsible>
 
-            <div className="od-row" style={{ justifyContent: 'flex-end' }}>
-              <button type="submit" className="btn btn-primary" disabled={localBusy === 'save-rules'}>
-                {localBusy === 'save-rules' ? <SpinnerTiny /> : <Check size={15} />}
-                <span>保存设置</span>
-              </button>
-            </div>
-          </section>
-        </form>
+                <div style={{ marginBottom: 'var(--sp-5)' }}>
+                  <ToggleSwitchRow
+                    checked={rulesDraft.allowSingleSourceAcclaim ?? true}
+                    onCheckedChange={(checked) => setRulesDraft({ ...rulesDraft, allowSingleSourceAcclaim: checked })}
+                    label="单站高口碑直接入选（Metacritic ≥ 80 且 ≥ 4 评，Pitchfork BNM / ≥ 8.3，豆瓣 ≥ 8.3 且 ≥ 1000 票，RYM / AOTY 高分高票）"
+                  />
+                </div>
+
+                <div className="rule-source-grid">
+                  {sourceOrder.map((source) => {
+                    const t = rulesDraft.thresholds[source];
+                    const updateThreshold = (key: string, val: number | boolean) =>
+                      setRulesDraft({
+                        ...rulesDraft,
+                        thresholds: { ...rulesDraft.thresholds, [source]: { ...rulesDraft.thresholds[source], [key]: val } }
+                      });
+                    return (
+                      <div className="rule-source-box" key={source}>
+                        <div className="od-row" style={{ justifyContent: 'space-between' }}>
+                          <strong>{getWebSourceLabel(source)}</strong>
+                          <ToggleSwitchRow
+                            checked={rulesDraft.sources[source]}
+                            onCheckedChange={(checked) =>
+                              setRulesDraft({
+                                ...rulesDraft,
+                                sources: { ...rulesDraft.sources, [source]: checked }
+                              })
+                            }
+                            label="启用"
+                          />
+                        </div>
+
+                        <label className="form-field">
+                          <span className="field-label">入选分数 ≥</span>
+                          <input
+                            type="number"
+                            className="input-control mono-num"
+                            required
+                            min={0}
+                            max={source === 'aoty' ? 100 : source === 'rym' ? 5 : 10}
+                            step={source === 'aoty' ? 1 : 0.1}
+                            value={t.score}
+                            onChange={(e) => updateThreshold('score', Number(e.target.value))}
+                          />
+                        </label>
+
+                        {source !== 'pitchfork' ? (
+                          <label className="form-field">
+                            <span className="field-label">最低票数</span>
+                            <input
+                              type="number"
+                              className="input-control mono-num"
+                              required
+                              min={0}
+                              value={rulesDraft.thresholds[source].votes}
+                              onChange={(e) => updateThreshold('votes', Number(e.target.value))}
+                            />
+                          </label>
+                        ) : (
+                          <ToggleSwitchRow
+                            checked={rulesDraft.thresholds.pitchfork.allowBnm}
+                            onCheckedChange={(checked) => updateThreshold('allowBnm', checked)}
+                            label="直接入选 Best New Music"
+                            className="py-1.5"
+                          />
+                        )}
+
+                        <label className="form-field">
+                          <span className="field-label">评分分歧警告线 &lt;</span>
+                          <input
+                            type="number"
+                            className="input-control mono-num"
+                            required
+                            min={0}
+                            max={source === 'aoty' ? 100 : source === 'rym' ? 5 : 10}
+                            step={source === 'aoty' ? 1 : 0.1}
+                            value={t.negative}
+                            onChange={(e) => updateThreshold('negative', Number(e.target.value))}
+                          />
+                        </label>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div style={{ marginTop: 'var(--sp-5)', marginBottom: 'var(--sp-5)', paddingTop: 'var(--sp-4)', borderTop: '1px solid var(--line-subtle)' }}>
+                  <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', marginBottom: 'var(--sp-3)', gap: '8px' }}>
+                    <h3 className="cjk-heading" style={{ fontSize: 'var(--text-base)' }}>
+                      服务端与扩展数据源门槛
+                    </h3>
+                  </div>
+                  <p className="field-hint" style={{ margin: '0 0 var(--sp-3)' }}>
+                    Metacritic、Fantano、豆瓣音乐、Stereogum、The Quietus 和 ListenBrainz 艺人雷达默认由服务端采集。上方可管理采集站点，下方可设置各来源的入选门槛。
+                  </p>
+                  {(() => {
+                    const extraIds = Object.keys(rulesDraft.extraSources ?? {});
+                    if (!extraIds.length) return null;
+                    return (
+                      <div className="rule-source-grid">
+                        {extraIds.map((sourceId) => {
+                          const meta = getWebSourceMeta(sourceId);
+                          const cur = rulesDraft.extraSources?.[sourceId] ?? { enabled: true };
+                          const updateExtra = (patch: Partial<NonNullable<Settings['extraSources']>[string]>) =>
+                            setRulesDraft({
+                              ...rulesDraft,
+                              extraSources: {
+                                ...(rulesDraft.extraSources ?? {}),
+                                [sourceId]: { ...cur, ...patch }
+                              }
+                            });
+                          const isEditorial = meta?.role === 'editorial' || (!meta && cur.scoreThreshold === undefined);
+                          const maxScale = meta?.scale ?? 10;
+                          return (
+                            <div className="rule-source-box" key={sourceId}>
+                              <div className="od-row" style={{ justifyContent: 'space-between', gap: '8px' }}>
+                                <strong>{getWebSourceName(sourceId)}</strong>
+                                {sourceId !== 'listenbrainz' && (
+                                  <ToggleSwitchRow
+                                    checked={cur.enabled}
+                                    onCheckedChange={(checked) => updateExtra({ enabled: checked })}
+                                    label="启用"
+                                  />
+                                )}
+                              </div>
+
+                              {sourceId === 'listenbrainz' ? (
+                                <ToggleSwitchRow
+                                  checked={cur.enabled}
+                                  onCheckedChange={(checked) => updateExtra({ enabled: checked })}
+                                  label="常听艺人新专雷达（命中后需至少一个质量来源印证才入围，遇到偏低评分会标记为分歧）"
+                                  className="mt-2 text-xs"
+                                />
+                              ) : isEditorial ? (
+                                <ToggleSwitchRow
+                                  checked={Boolean(cur.countTowardSelection)}
+                                  onCheckedChange={(checked) => updateExtra({ countTowardSelection: checked })}
+                                  label="计入跨站入选票数"
+                                  className="mt-2 text-xs"
+                                />
+                              ) : (
+                                <>
+                                  <label className="form-field">
+                                    <span className="field-label">入选分数 ≥（满分 {maxScale}）</span>
+                                    <input
+                                      type="number"
+                                      className="input-control mono-num"
+                                      min={0}
+                                      max={maxScale}
+                                      step={maxScale === 100 ? 1 : 0.1}
+                                      value={cur.scoreThreshold ?? meta?.defaultScore ?? 8}
+                                      onChange={(e) => updateExtra({ scoreThreshold: Number(e.target.value) })}
+                                    />
+                                  </label>
+                                  <label className="form-field">
+                                    <span className="field-label">分歧警告线 &lt;（0 关闭）</span>
+                                    <input
+                                      type="number"
+                                      className="input-control mono-num"
+                                      min={0}
+                                      max={maxScale}
+                                      step={maxScale === 100 ? 1 : 0.1}
+                                      value={cur.negativeThreshold ?? meta?.defaultNegative ?? 0}
+                                      onChange={(e) => updateExtra({ negativeThreshold: Number(e.target.value) })}
+                                    />
+                                  </label>
+                                </>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                <div className="od-grid" style={{ '--od-cols': 2, '--od-gap': '16px', marginBottom: 'var(--sp-4)' } as React.CSSProperties}>
+                  <label className="form-field">
+                    <span className="field-label">收录时间范围（仅看最近多少天内发行）</span>
+                    <input
+                      type="number"
+                      className="input-control mono-num"
+                      min={1}
+                      max={365}
+                      required
+                      value={rulesDraft.lookbackDays}
+                      onChange={(e) => setRulesDraft({ ...rulesDraft, lookbackDays: Number(e.target.value) })}
+                    />
+                  </label>
+                </div>
+
+                <Collapsible style={{ borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-4)', marginBottom: 'var(--sp-4)' }}>
+                  <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-secondary-foreground hover:text-foreground">
+                    <ChevronRight className="size-3.5 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
+                    <span>更多细项参数</span>
+                  </CollapsibleTrigger>
+                  <CollapsiblePanel>
+                    <div className="od-stack" style={{ '--od-gap': '14px', marginTop: 'var(--sp-4)' } as React.CSSProperties}>
+                      <ToggleSwitchRow
+                        checked={rulesDraft.allowApproximateVotes ?? true}
+                        onCheckedChange={(checked) => setRulesDraft({ ...rulesDraft, allowApproximateVotes: checked })}
+                        label="计入估算票数（如 RYM 榜单中的 6k 票）"
+                      />
+                      <div className="od-grid" style={{ '--od-cols': 3, '--od-gap': '16px' } as React.CSSProperties}>
+                        <label className="form-field">
+                          <span className="field-label">跨站共识最少达标数</span>
+                          <input
+                            type="number"
+                            className="input-control mono-num"
+                            min={1}
+                            max={3}
+                            required
+                            value={rulesDraft.minSources}
+                            onChange={(e) => setRulesDraft({ ...rulesDraft, minSources: Number(e.target.value) })}
+                          />
+                        </label>
+                        <label className="form-field">
+                          <span className="field-label">发行沉淀天数</span>
+                          <input
+                            type="number"
+                            className="input-control mono-num"
+                            min={0}
+                            max={365}
+                            required
+                            value={rulesDraft.minimumAgeDays}
+                            onChange={(e) => setRulesDraft({ ...rulesDraft, minimumAgeDays: Number(e.target.value) })}
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  </CollapsiblePanel>
+                </Collapsible>
+
+                <div className="od-row" style={{ justifyContent: 'flex-end' }}>
+                  <button type="submit" className="btn btn-primary" disabled={localBusy === 'save-rules'}>
+                    {localBusy === 'save-rules' ? <SpinnerTiny /> : <Check size={15} />}
+                    <span>保存设置</span>
+                  </button>
+                </div>
+              </section>
+            </form>
+          )}
+        </div>
       )}
 
-      {/* 4. AI & ADVANCED TROUBLESHOOTING */}
+      {/* 4. ADVANCED TROUBLESHOOTING */}
       {tab === 'advanced' && (
         <div className="od-stack" style={{ '--od-gap': '16px' } as React.CSSProperties}>
-          <AiPanel request={request} onSaved={onAiSaved} />
-
           <Collapsible className="manual-records-disclosure overflow-hidden">
             <CollapsibleTrigger className="manual-records-summary group flex w-full cursor-pointer items-center justify-between text-left">
               <span className="manual-records-title">
@@ -1309,6 +1183,7 @@ export function SettingsPage({
                       onClick={() =>
                         void runLocal('trigger-auto', async () => {
                           await request('/automation/run', {});
+                          onBackgroundQueued?.(9000);
                           notify('已触发后台流水线更新，稍后可查看结果。');
                         })
                       }
