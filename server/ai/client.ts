@@ -19,8 +19,8 @@ export const GEMINI_RECOMMENDED_MODELS = [
 export const DEFAULT_AI_SETTINGS: Omit<AiSettings, 'hasApiKey'> = {
   enabled: false,
   provider: 'ollama',
-  baseUrl: 'http://127.0.0.1:11434/v1',
-  model: 'qwen3.6:35b-a3b-mxfp8',
+  baseUrl: 'http://127.0.0.1:8000/v1',
+  model: 'qwen4',
   autoReviewSelected: true,
   timeoutMs: 60_000
 };

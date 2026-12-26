@@ -11,7 +11,7 @@ interface Props {
 }
 
 const GEMINI_RECOMMENDED_MODELS = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-4-argon'];
-const OLLAMA_RECOMMENDED_MODELS = ['qwen3.6:35b-a3b-mxfp8', 'qwen3.5:4b', 'qwen3.8:27b-mlx'];
+const OLLAMA_RECOMMENDED_MODELS = ['qwen4', 'qwen4:35b-a3b', 'qwen3.6:35b-a3b-mxfp8'];
 const OPENAI_RECOMMENDED_MODELS = ['gpt-4o-mini', 'gpt-4.1-mini', 'deepseek-chat'];
 
 type ProviderDraft = { baseUrl: string; model: string };
@@ -28,11 +28,11 @@ const PROVIDER_META: Record<
   }
 > = {
   ollama: {
-    title: 'Ollama 本地',
+    title: 'oMLX / Ollama 本地',
     subtitle: '本机或局域网私有运行',
-    defaultUrl: 'http://127.0.0.1:11434/v1',
-    defaultModel: 'qwen3.6:35b-a3b-mxfp8',
-    keyPlaceholder: '仅在网关鉴权时填写',
+    defaultUrl: 'http://127.0.0.1:8000/v1',
+    defaultModel: 'qwen4',
+    keyPlaceholder: 'oMLX 局域网鉴权或留空',
     defaultTimeoutMs: 60000
   },
   gemini: {
@@ -81,6 +81,10 @@ function formatHostSummary(url: string, timeoutMs: number): string {
 function detectOllamaHostPreset(url: string): 'local' | 'custom' {
   const normalized = url.trim().replace(/\/+$/, '');
   if (
+    normalized === 'http://127.0.0.1:8000/v1' ||
+    normalized === 'http://127.0.0.1:8000' ||
+    normalized === 'http://localhost:8000/v1' ||
+    normalized === 'http://localhost:8000' ||
     normalized === 'http://127.0.0.1:11434/v1' ||
     normalized === 'http://127.0.0.1:11434' ||
     normalized === 'http://localhost:11434/v1' ||
@@ -420,7 +424,7 @@ export function AiPanel({ request, onSaved }: Props) {
                 className={`seg-tab ${ollamaHostMode === 'local' ? 'is-active' : ''}`}
                 onClick={() => {
                   setCustomOllamaSelected(false);
-                  setSettings({ ...settings, baseUrl: 'http://127.0.0.1:11434/v1' });
+                  setSettings({ ...settings, baseUrl: 'http://127.0.0.1:8000/v1' });
                 }}
               >
                 本机 127.0.0.1
@@ -553,7 +557,7 @@ export function AiPanel({ request, onSaved }: Props) {
                   setCustomOllamaSelected(false);
                   setSettings({ ...settings, baseUrl: e.target.value });
                 }}
-                placeholder={isOllama && ollamaHostMode === 'custom' ? 'http://<host>:11434/v1' : draftMeta.defaultUrl}
+                placeholder={isOllama && ollamaHostMode === 'custom' ? 'http://<host>:8000/v1' : draftMeta.defaultUrl}
                 autoComplete="off"
                 spellCheck={false}
               />
