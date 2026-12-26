@@ -463,7 +463,7 @@ function App() {
               className={`rail-status-pill ${aiSettings?.enabled ? 'is-current-surface' : 'is-muted-pill'}`}
               title={
                 aiSettings?.enabled
-                  ? `AI 引擎运行中：${aiSettings.provider === 'gemini' ? 'Google Gemini' : aiSettings.provider === 'ollama' ? 'Ollama 本地' : 'OpenAI 兼容'} · ${aiSettings.model}`
+                  ? `AI 引擎运行中：${aiSettings.provider === 'gemini' ? 'Google Gemini' : aiSettings.provider === 'ollama' ? 'oMLX 本地' : 'OpenAI 兼容'} · ${aiSettings.model}`
                   : 'AI 策展与乐评当前未启用 · 点击前往配置'
               }
               onClick={() => navigate('settings', 'advanced')}
@@ -473,7 +473,7 @@ function App() {
                 {aiSettings?.enabled ? (
                   <>
                     <span className="rail-status-primary">
-                      {aiSettings.provider === 'gemini' ? 'Gemini' : aiSettings.provider === 'ollama' ? 'Ollama' : 'OpenAI'}
+                      {aiSettings.provider === 'gemini' ? 'Gemini' : aiSettings.provider === 'ollama' ? 'oMLX' : 'OpenAI'}
                     </span>
                     <span className="rail-status-sep" aria-hidden="true">
                       ·

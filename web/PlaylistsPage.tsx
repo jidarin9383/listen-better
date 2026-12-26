@@ -33,11 +33,11 @@ const formatDate = (value?: string | null) =>
 
 function formatEngineBadge(aiSettings: AiSettings | null, draft?: MonthlyAiDraft | null): string {
   if (draft?.engine === 'ai' && draft.model) {
-    const label = draft.provider === 'gemini' ? 'Google Gemini' : draft.provider === 'ollama' ? 'Ollama' : 'OpenAI 兼容';
+    const label = draft.provider === 'gemini' ? 'Google Gemini' : draft.provider === 'ollama' ? 'oMLX' : 'OpenAI 兼容';
     return `${label} · ${draft.model}`;
   }
   if (aiSettings?.enabled) {
-    const label = aiSettings.provider === 'gemini' ? 'Google Gemini' : aiSettings.provider === 'ollama' ? 'Ollama' : 'OpenAI 兼容';
+    const label = aiSettings.provider === 'gemini' ? 'Google Gemini' : aiSettings.provider === 'ollama' ? 'oMLX' : 'OpenAI 兼容';
     return `${label} · ${aiSettings.model}`;
   }
   return '本地口碑规则（未启用 AI）';

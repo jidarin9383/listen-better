@@ -11,7 +11,7 @@ interface Props {
 }
 
 const GEMINI_RECOMMENDED_MODELS = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-4-argon'];
-const OLLAMA_RECOMMENDED_MODELS = ['qwen4', 'qwen4:35b-a3b', 'qwen3.6:35b-a3b-mxfp8'];
+const OLLAMA_RECOMMENDED_MODELS = ['qwen4', 'qwen4:35b-a3b'];
 const OPENAI_RECOMMENDED_MODELS = ['gpt-4o-mini', 'gpt-4.1-mini', 'deepseek-chat'];
 
 type ProviderDraft = { baseUrl: string; model: string };
@@ -28,7 +28,7 @@ const PROVIDER_META: Record<
   }
 > = {
   ollama: {
-    title: 'oMLX / Ollama 本地',
+    title: 'oMLX 本地',
     subtitle: '本机或局域网私有运行',
     defaultUrl: 'http://127.0.0.1:8000/v1',
     defaultModel: 'qwen4',
@@ -418,7 +418,7 @@ export function AiPanel({ request, onSaved }: Props) {
         {isOllama && (
           <div className="ai-host-preset-row">
             <span className="ai-host-preset-label">服务节点预设</span>
-            <div className="segmented-tabs" role="group" aria-label="Ollama 服务地址预设">
+            <div className="segmented-tabs" role="group" aria-label="oMLX 服务地址预设">
               <button
                 type="button"
                 className={`seg-tab ${ollamaHostMode === 'local' ? 'is-active' : ''}`}
