@@ -21,7 +21,7 @@ import {
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { ToastProvider, toastManager } from '@/components/ui/toast';
-import type { AlbumFitSummary, PersonalOverview } from '../shared/personal';
+import type { AlbumFitSummary, DismissReason, DismissResult, PersonalOverview, RecommendationItem } from '../shared/personal';
 import type {
   AiSettings,
   Album,
@@ -179,9 +179,18 @@ function App() {
 
   useEffect(() => () => clearBackgroundRefreshTimer(), [clearBackgroundRefreshTimer]);
 
+  // Counts dismissals, so that an answer requested before one cannot bring the albums back.
+  const dismissalsRef = useRef(0);
+  const [leavingIds, setLeavingIds] = useState<ReadonlySet<string>>(new Set());
+
   const loadPersonal = useCallback(async () => {
-    const p = await api<PersonalOverview>('/personal/overview');
-    setPersonal(p);
+    for (;;) {
+      const startedAt = dismissalsRef.current;
+      const p = await api<PersonalOverview>('/personal/overview');
+      if (startedAt !== dismissalsRef.current) continue;
+      setPersonal(p);
+      return;
+    }
   }, []);
 
   const lastLoadAtRef = useRef(0);
@@ -275,6 +284,7 @@ function App() {
   const load = useCallback(async () => {
     lastLoadAtRef.current = Date.now();
     setLoading(true);
+    const startedAt = dismissalsRef.current;
     try {
       const [a, s, r, p, c, ss, ext, pers, aiRes, draftRes, health] = await Promise.all([
         api<Album[]>('/albums'),
@@ -290,7 +300,8 @@ function App() {
         api<{ status: string; patrol?: PatrolHealthSummary }>('/health').catch(() => null)
       ]);
       lastLoadAtRef.current = Date.now();
-      setAlbums(a);
+      const isCurrent = startedAt === dismissalsRef.current;
+      if (isCurrent) setAlbums(a);
       setSettings(s);
       setRuns(r);
       setPlaylists(p);
@@ -298,7 +309,7 @@ function App() {
       setSourceStatuses(ss);
       setExtensionState(ext);
       setPatrolHealth(health?.patrol ?? null);
-      setPersonal(pers);
+      if (isCurrent) setPersonal(pers);
       setAiSettings(aiRes.settings);
       setMonthlyDraft(draftRes.draft);
     } catch (e) {
@@ -393,13 +404,72 @@ function App() {
       const updated = await api<Album>(`/albums/${encodeURIComponent(album.id)}/status`, {
         listeningStatus,
         ...(opts?.reaction ? { reaction: opts.reaction } : {}),
-        ...(opts?.reasonTags ? { reasonTags: opts.reasonTags } : {}),
         ...(opts?.recommendationSetId ? { recommendationSetId: opts.recommendationSetId } : {}),
         ...(opts?.slotType ? { slotType: opts.slotType } : {})
       });
       updateAlbumInState(updated);
       void loadPersonal();
     });
+  };
+
+  /** Puts new albums into the gaps, so that the ones still on the page stay where they are. */
+  const keepPlaces = (shown: RecommendationItem[], next: RecommendationItem[]) => {
+    const nextById = new Map(next.map((item) => [item.album.id, item]));
+    const added = next.filter(({ album }) => !shown.some((item) => item.album.id === album.id));
+    return [...shown.flatMap((item) => nextById.get(item.album.id) ?? added.shift() ?? []), ...added];
+  };
+
+  const applyDismissal = (res: DismissResult) => {
+    const changed = new Map(res.albums.map((a) => [a.id, a]));
+    setAlbums((current) => current.map((a) => changed.get(a.id) ?? a));
+    setPersonal((current) => current && {
+      ...current,
+      upNext: keepPlaces(current.upNext ?? [], res.upNext),
+      recommendations: res.recommendation
+        ? [res.recommendation, ...current.recommendations.filter((set) => set.id !== res.recommendation!.id)]
+        : current.recommendations
+    });
+  };
+
+  const undoToastIdRef = useRef<string | null>(null);
+
+  const handleUndoDismiss = async (undoToken: string) => {
+    if (undoToastIdRef.current) toastManager.close(undoToastIdRef.current);
+    dismissalsRef.current++;
+    try {
+      applyDismissal(await api<DismissResult>('/recommendations/dismiss/undo', { undoToken }));
+    } catch (e) {
+      reportError((e as Error).message);
+    } finally {
+      dismissalsRef.current++;
+    }
+  };
+
+  const handleDismiss = async (targets: Album[], reason: DismissReason) => {
+    const ids = targets.map((a) => a.id);
+    if (!ids.length) return;
+    dismissalsRef.current++;
+    setLeavingIds((current) => new Set([...current, ...ids]));
+    reportError('');
+    try {
+      const res = await api<DismissResult>('/recommendations/dismiss', { albumIds: ids, reason });
+      applyDismissal(res);
+      // Only the latest action can be taken back, so an older offer to do so must go.
+      if (undoToastIdRef.current) toastManager.close(undoToastIdRef.current);
+      undoToastIdRef.current = res.undoToken
+        ? toastManager.add({
+            title: reason === 'new_page' ? `换掉了 ${res.albums.length} 张，不会再出现` : `不再显示《${targets[0]!.title}》`,
+            type: 'success',
+            timeout: 8000,
+            actionProps: { children: '撤销', onClick: () => void handleUndoDismiss(res.undoToken!) }
+          })
+        : null;
+    } catch (e) {
+      reportError((e as Error).message);
+    } finally {
+      dismissalsRef.current++;
+      setLeavingIds((current) => new Set([...current].filter((id) => !ids.includes(id))));
+    }
   };
 
   const handleToggleExclude = (album: Album) => {
@@ -441,13 +511,18 @@ function App() {
     });
   };
 
-  const selectedCount = albums.filter((a) => !a.excluded && a.decision?.status === 'selected').length;
+  const attributions = personal?.neteaseSync?.attributions;
+  const playedIds = useMemo(
+    () => new Set((attributions ?? []).flatMap((a) => a.candidateId && a.evidence !== 'exposure' ? [a.candidateId] : [])),
+    [attributions]
+  );
+  const newCount = albums.filter((a) => isNewAlbum(a, playedIds) && a.decision?.status === 'selected').length;
   const blockedSources = sourceStatuses.filter((s) => s.status === 'blocked');
   const blockedChallenges = extensionState?.reports.filter((r) => r.state === 'challenge') ?? [];
 
   const mainNav = [
     { id: 'foryou', label: '为你推荐', icon: Sparkles, count: undefined },
-    { id: 'albums', label: '全部新专', icon: Library, count: selectedCount || undefined },
+    { id: 'albums', label: '全部新专', icon: Library, count: newCount || undefined },
     { id: 'playlists', label: '月度歌单', icon: ListMusic, count: playlists.length || undefined }
   ] as const;
 
@@ -664,6 +739,8 @@ function App() {
                   onAlbumUpdated={updateAlbumInState}
                   onStatus={handleStatus}
                   onToggleExclude={handleToggleExclude}
+                  onDismiss={handleDismiss}
+                  leavingIds={leavingIds}
                   onPersonalUpdated={loadPersonal}
                   go={navigate}
                 />
@@ -679,6 +756,9 @@ function App() {
                   onAlbumUpdated={updateAlbumInState}
                   onStatus={handleStatus}
                   onToggleExclude={handleToggleExclude}
+                  onDismiss={handleDismiss}
+                  leavingIds={leavingIds}
+                  playedIds={playedIds}
                   onBatchExclude={handleBatchExclude}
                 />
               )}
@@ -876,6 +956,12 @@ function Auth({
   );
 }
 
+const isHiddenAlbum = (a: Album) =>
+  a.excluded || a.listeningStatus === 'disliked' || a.listeningStatus === 'skipped';
+
+const isNewAlbum = (a: Album, playedIds: ReadonlySet<string>) =>
+  !isHiddenAlbum(a) && (a.listeningStatus ?? 'unheard') === 'unheard' && !playedIds.has(a.id);
+
 function AlbumsPage({
   albums,
   fitScores,
@@ -885,6 +971,9 @@ function AlbumsPage({
   onAlbumUpdated,
   onStatus,
   onToggleExclude,
+  onDismiss,
+  leavingIds,
+  playedIds,
   onBatchExclude
 }: {
   albums: Album[];
@@ -895,10 +984,16 @@ function AlbumsPage({
   onAlbumUpdated: (a: Album) => void;
   onStatus: (a: Album, s: ListeningStatus, opts?: StatusUpdateOptions) => void;
   onToggleExclude: (a: Album) => void;
+  onDismiss: (albums: Album[], reason: DismissReason) => Promise<void>;
+  leavingIds: ReadonlySet<string>;
+  /** Albums NetEase reports as really played. */
+  playedIds: ReadonlySet<string>;
   onBatchExclude: (ids: string[]) => Promise<void>;
 }) {
   const PAGE_SIZE = 36;
-  const [filter, setFilter] = useState<'selected' | 'pending' | 'saved_liked' | 'disagreement' | 'hidden'>('selected');
+  const [filter, setFilter] = useState<'selected' | 'pending' | 'saved' | 'heard' | 'disagreement' | 'hidden'>('selected');
+  // Albums answered in this view stay put until the view changes, so a click never makes one vanish.
+  const [answeredHere, setAnsweredHere] = useState<ReadonlySet<string>>(new Set());
   const [sourceFilter, setSourceFilter] = useState('all');
   const [genreFilter, setGenreFilter] = useState('all');
   const [sortBy, setSortBy] = useState<'releaseDate' | 'fit' | 'topScore' | 'sourceCount'>('releaseDate');
@@ -911,6 +1006,7 @@ function AlbumsPage({
   useEffect(() => {
     setVisibleLimit(PAGE_SIZE);
     setBatchConfirm(false);
+    setAnsweredHere(new Set());
   }, [filter, sourceFilter, genreFilter, sortBy, query]);
 
   const availableSources = useMemo(() => {
@@ -937,7 +1033,18 @@ function AlbumsPage({
       .map(([g]) => g);
   }, [albums]);
 
-  const isHidden = (a: Album) => a.excluded || a.listeningStatus === 'disliked' || a.listeningStatus === 'skipped';
+  const isNew = (a: Album) => isNewAlbum(a, playedIds);
+  const isHeard = (a: Album) =>
+    a.listeningStatus === 'liked' || a.listeningStatus === 'listened' ||
+    ((a.listeningStatus ?? 'unheard') === 'unheard' && playedIds.has(a.id));
+
+  const answer = useCallback(
+    (album: Album, status: ListeningStatus, opts?: StatusUpdateOptions) => {
+      setAnsweredHere((current) => new Set([...current, album.id]));
+      onStatus(album, status, opts);
+    },
+    [onStatus]
+  );
 
   const normalizedMaxScore = (a: Album): number => {
     const scores = a.sources
@@ -966,22 +1073,27 @@ function AlbumsPage({
   };
 
   const pendingMatchingCount = albums.filter(
-    (a) => !isHidden(a) && a.decision?.status === 'pending' && matchesBaseFilters(a)
+    (a) => isNew(a) && a.decision?.status === 'pending' && matchesBaseFilters(a)
   ).length;
-  const totalPendingCount = albums.filter((a) => !isHidden(a) && a.decision?.status === 'pending').length;
+  const totalPendingCount = albums.filter((a) => isNew(a) && a.decision?.status === 'pending').length;
+  const newCount = albums.filter((a) => isNew(a) && a.decision?.status === 'selected').length;
 
   const filtered = albums.filter((a) => {
-    if (!matchesBaseFilters(a)) return false;
-    if (filter === 'hidden') return isHidden(a);
-    if (isHidden(a)) return false;
-    if (filter === 'pending') return a.decision?.status === 'pending';
-    if (filter === 'saved_liked') return a.listeningStatus === 'saved' || a.listeningStatus === 'liked';
+    if (!matchesBaseFilters(a) || leavingIds.has(a.id)) return false;
+    if (filter === 'hidden') return isHiddenAlbum(a);
+    const stays = answeredHere.has(a.id) && !a.excluded && a.listeningStatus !== 'skipped';
+    if (isHiddenAlbum(a) && !stays) return false;
+    if (filter === 'saved') return a.listeningStatus === 'saved' || stays;
+    if (filter === 'heard') return isHeard(a) || stays;
     if (filter === 'disagreement') return a.decision?.status === 'disagreement';
-    return a.decision?.status === 'selected';
+    return a.decision?.status === filter && (isNew(a) || stays);
   });
 
+  // Albums looked at on an earlier day without an answer follow the ones not seen yet.
+  const splitsSeen = filter === 'selected' || filter === 'pending';
   const visible = useMemo(() => {
     return [...filtered].sort((a, b) => {
+      if (splitsSeen && a.seenBefore !== b.seenBefore) return a.seenBefore ? 1 : -1;
       if (sortBy === 'fit') {
         const diff = (fitScores?.[b.id]?.score ?? 0) - (fitScores?.[a.id]?.score ?? 0);
         if (diff !== 0) return diff;
@@ -998,23 +1110,24 @@ function AlbumsPage({
       if (dateA !== dateB) return dateB.localeCompare(dateA);
       return `${a.artist} ${a.title}`.localeCompare(`${b.artist} ${b.title}`);
     });
-  }, [filtered, sortBy, fitScores]);
+  }, [filtered, sortBy, fitScores, splitsSeen]);
+  const firstSeenId = splitsSeen ? visible.find((a) => a.seenBefore)?.id : undefined;
 
   const paginated = useMemo(() => visible.slice(0, visibleLimit), [visible, visibleLimit]);
   const paginatedMap = useMemo(() => new Map(paginated.map((a) => [a.id, a])), [paginated]);
   const paginatedIds = useMemo(() => paginated.map((a) => a.id), [paginated]);
 
   const toggleQuickStatus = useCallback(
-    (id: string, target: 'liked' | 'saved' | 'listened' | 'disliked') => {
+    (id: string, target: 'liked' | 'saved' | 'listened') => {
       const alb = paginatedMap.get(id);
       if (!alb) return;
       const cur = alb.listeningStatus ?? 'unheard';
       const next: ListeningStatus = cur === target ? 'unheard' : target;
-      onStatus(alb, next, {
-        ...(next === 'liked' ? { reaction: 'liked' as const } : next === 'disliked' ? { reaction: 'disliked' as const } : {})
+      answer(alb, next, {
+        ...(next === 'liked' ? { reaction: 'liked' as const } : {})
       });
     },
-    [paginatedMap, onStatus]
+    [paginatedMap, answer]
   );
 
   const handleInspectById = useCallback(
@@ -1034,7 +1147,10 @@ function AlbumsPage({
     onLike: (id) => toggleQuickStatus(id, 'liked'),
     onSave: (id) => toggleQuickStatus(id, 'saved'),
     onListened: (id) => toggleQuickStatus(id, 'listened'),
-    onDislike: (id) => toggleQuickStatus(id, 'disliked'),
+    onDismiss: (id) => {
+      const album = paginatedMap.get(id);
+      if (album) dismissOne(album);
+    },
     onInspect: handleInspectById,
     onEscape: () => {
       if (inspectedId) {
@@ -1049,14 +1165,24 @@ function AlbumsPage({
     if (inspectedId) setFocusedId(inspectedId);
   }, [inspectedId, setFocusedId]);
 
+  function dismissOne(album: Album) {
+    const idx = visible.findIndex((a) => a.id === album.id);
+    setInspectedId((cur) => (cur === album.id ? (visible[idx + 1] ?? visible[idx - 1])?.id ?? null : cur));
+    void onDismiss([album], 'not_interested');
+  }
+
+  const unanswered = paginated.filter(isNew);
+  // Passing on the last of the admitted albums would leave an empty page, so go on to the pool.
+  const continuesInPool = filter === 'selected' && visible.length <= paginated.length && pendingMatchingCount > 0;
   const inspectedIdx = inspectedId ? visible.findIndex((a) => a.id === inspectedId) : -1;
   const inspectedAlbum = inspectedIdx >= 0 ? visible[inspectedIdx] : undefined;
 
-  const hiddenCount = albums.filter(isHidden).length;
+  const hiddenCount = albums.filter(isHiddenAlbum).length;
   const tabs = [
-    ['selected', '入选新专'],
+    ['selected', newCount > 0 ? `没听过 (${newCount})` : '没听过'],
     ['pending', totalPendingCount > 0 ? `发现池 (${totalPendingCount})` : '发现池'],
-    ['saved_liked', '想听与喜欢'],
+    ['saved', '想听'],
+    ['heard', '听过与喜欢'],
     ['disagreement', '评分分歧']
   ] as const;
 
@@ -1070,7 +1196,7 @@ function AlbumsPage({
         </div>
         {paginated.length > 0 && (
           <span className="kb-hint-bar" aria-hidden="true">
-            快捷键：J / K 切换 · L 喜欢 · S 想听 · E 已听 · Enter 详情
+            快捷键：J / K 切换 · P 试听 · L 喜欢 · S 想听 · E 已听 · N 不感兴趣 · Enter 详情
           </span>
         )}
       </div>
@@ -1237,46 +1363,70 @@ function AlbumsPage({
         <>
           <div className="clean-card-grid">
             {paginated.map((album) => (
-              <AlbumCard
-                key={album.id}
-                album={album}
-                fitScore={fitScores?.[album.id]?.score}
-                fitTier={fitScores?.[album.id]?.tier}
-                aiEnabled={aiEnabled}
-                busyKey={busy}
-                isFocused={focusedId === album.id}
-                isInspected={isWide && inspectedId === album.id}
-                onInspect={isWide ? (a) => setInspectedId((cur) => (cur === a.id ? null : a.id)) : undefined}
-                request={request}
-                onAlbumUpdated={onAlbumUpdated}
-                onStatus={onStatus}
-                onToggleExclude={onToggleExclude}
-              />
+              <React.Fragment key={album.id}>
+                {album.id === firstSeenId && (
+                  <h2 className="clean-grid-divider">之前看过、还没表态（{visible.filter((a) => a.seenBefore).length} 张）</h2>
+                )}
+                <AlbumCard
+                  album={album}
+                  fitScore={fitScores?.[album.id]?.score}
+                  fitTier={fitScores?.[album.id]?.tier}
+                  aiEnabled={aiEnabled}
+                  busyKey={busy}
+                  isFocused={focusedId === album.id}
+                  isInspected={isWide && inspectedId === album.id}
+                  onInspect={isWide ? (a) => setInspectedId((cur) => (cur === a.id ? null : a.id)) : undefined}
+                  request={request}
+                  onAlbumUpdated={onAlbumUpdated}
+                  onStatus={answer}
+                  onToggleExclude={onToggleExclude}
+                  onDismiss={dismissOne}
+                />
+              </React.Fragment>
             ))}
           </div>
 
-          {visible.length > paginated.length && (
-            <div className="load-more-bar">
+          <div className="load-more-bar">
+            {(filter === 'selected' || filter === 'pending') && unanswered.length > 0 && (
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => setVisibleLimit((n) => n + PAGE_SIZE)}
+                className="btn btn-primary btn-sm"
+                title="上面没表态的专辑不再出现"
+                onClick={() => {
+                  setInspectedId(null);
+                  setAnsweredHere(new Set());
+                  setVisibleLimit(PAGE_SIZE);
+                  void onDismiss(unanswered, 'new_page');
+                  if (continuesInPool) setFilter('pending');
+                  window.scrollTo({ top: 0 });
+                }}
               >
-                加载更多（剩余 {visible.length - paginated.length} 张）
+                {continuesInPool ? '都不感兴趣，接着看发现池' : '都不感兴趣，换一批'}（{unanswered.length} 张）
               </button>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => setVisibleLimit(visible.length)}
-              >
-                全部展开（{visible.length}）
-              </button>
-            </div>
-          )}
+            )}
+            {visible.length > paginated.length && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setVisibleLimit((n) => n + PAGE_SIZE)}
+                >
+                  加载更多（剩余 {visible.length - paginated.length} 张）
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setVisibleLimit(visible.length)}
+                >
+                  全部展开（{visible.length}）
+                </button>
+              </>
+            )}
+          </div>
         </>
       ) : (
         <Empty
-          title={query || hasExtraFilters ? '当前筛选下没有匹配的专辑' : '当前分类暂无专辑'}
+          title={query || hasExtraFilters ? '当前筛选下没有匹配的专辑' : filter === 'selected' ? '暂时没有新入选的专辑' : '当前分类暂无专辑'}
           action={
             <div className="od-cluster" style={{ '--od-gap': '8px' } as React.CSSProperties}>
               {filter !== 'pending' && pendingMatchingCount > 0 && (
@@ -1300,14 +1450,14 @@ function AlbumsPage({
                     setSortBy('releaseDate');
                   }}
                 >
-                  返回入选新专
+                  返回没听过的新专
                 </button>
               )}
             </div>
           }
         >
           {filter === 'selected' && pendingMatchingCount > 0
-            ? '单站评分或编辑推荐专辑正保存在「发现池」，待跨站补全后自动入选。'
+            ? '「发现池」里还有未听过的新专，仅评价较少。'
             : query || hasExtraFilters
               ? '试试放宽来源、流派筛选或更换搜索词。'
               : '打开 Chrome 浏览音乐榜单或等待每日自动巡检后，专辑会自动出现在这里。'}
@@ -1325,8 +1475,9 @@ function AlbumsPage({
           busyKey={busy}
           request={request}
           onAlbumUpdated={onAlbumUpdated}
-          onStatus={onStatus}
+          onStatus={answer}
           onToggleExclude={onToggleExclude}
+          onDismiss={dismissOne}
           onPrev={() => inspectedIdx > 0 && setInspectedId(visible[inspectedIdx - 1]!.id)}
           onNext={() => {
             if (inspectedIdx < visible.length - 1) {

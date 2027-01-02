@@ -4,6 +4,7 @@ import type { FeedbackQueueState, FeedbackReaction, FeedbackReasonTag } from '..
 import type { Album, ListeningStatus } from '../../shared/types.js';
 import type { Store } from '../store.js';
 import { normalizeIdentity } from '../sources/parsers.js';
+import { PASSED_PAGE_CONTEXT } from './learning.js';
 import { recordTastePrediction } from './taste-eval.js';
 
 function mapStatus(
@@ -45,13 +46,15 @@ export function recordAlbumFeedback(
   extra: FeedbackExtra = {}
 ): void {
   const now = new Date().toISOString();
-  const mapped = mapStatus(status, explicitReaction);
+  // Passing over a page is too vague to move scores; only the preference model reads it, as a faint hint.
+  const passedPage = context === PASSED_PAGE_CONTEXT;
+  const mapped = { ...mapStatus(status, explicitReaction), ...(passedPage ? { weight: 0 } : {}) };
   const artistNorm = normalizeIdentity(album.artist);
   const titleNorm = normalizeIdentity(album.title);
   const descriptors = getEffectiveAlbumDescriptors(album).slice(0, 20);
   const reasonTags = [...new Set(extra.reasonTags ?? [])];
   try {
-    recordTastePrediction(store, album, mapped.queueState, mapped.reaction);
+    if (!passedPage) recordTastePrediction(store, album, mapped.queueState, mapped.reaction);
   } catch (error) {
     // Measuring accuracy must never block the feedback itself.
     console.warn('Taste prediction could not be recorded:', error instanceof Error ? error.message : 'unknown error');

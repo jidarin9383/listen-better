@@ -110,7 +110,7 @@ export function TasteAccuracyPanel({ model }: { model: TasteModelSummary }) {
         {switched
           ? '新模型已经稳定更准，现在由它排序；如果不再领先，会自动换回旧算法。'
           : waiting
-            ? `两边各满 ${requiredPerSide} 条就开始比较：喜欢或想听 ${welcome}/${requiredPerSide}，不合口味、一般或跳过 ${unwelcome}/${requiredPerSide}。`
+            ? `两边各满 ${requiredPerSide} 条就开始比较：喜欢或想听 ${welcome}/${requiredPerSide}，不感兴趣或一般 ${unwelcome}/${requiredPerSide}。`
             : '反馈已经够比较了，新模型还没有稳定领先，所以继续用旧算法排序。'}
       </p>
     </div>

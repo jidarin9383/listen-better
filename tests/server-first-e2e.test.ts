@@ -186,7 +186,8 @@ it('collects, selects, recommends and drafts a monthly playlist without pairing 
     const generated = await request<RecommendationSet>('/api/recommendations/generate', {});
     const recommendations = await request<RecommendationSet[]>('/api/recommendations');
     const saved = recommendations.find(({ id }) => id === generated.id);
-    expect(saved?.items).toHaveLength(selections.length);
+    // Praised albums that lack sources only fill the slots the admitted ones leave open.
+    expect(saved?.items.filter(({ discovery }) => !discovery)).toHaveLength(selections.length);
     for (const { title, sources, labels } of selections) {
       const item = saved?.items.find(({ album }) => album.title === title);
       expect(item?.qualifyingSources.toSorted(), title).toEqual(sources);

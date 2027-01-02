@@ -5,7 +5,7 @@ import { GENRE_STYLES, resolveGenreTokens, resolveSonicPoleIds } from '../../sha
 import type { Album } from '../../shared/types.js';
 import type { Store } from '../store.js';
 import { normalizeIdentity } from '../sources/parsers.js';
-import { listAvoidanceOverrides } from './learning.js';
+import { listAvoidanceOverrides, PASSED_PAGE_CONTEXT } from './learning.js';
 import { readNeteaseListenedAlbumIds } from './netease-sync.js';
 import { readTasteCalibration } from './profile.js';
 import { primaryArtist, readSimilarArtists, type SimilarArtist } from './similar-artists.js';
@@ -43,6 +43,7 @@ interface SignalRow {
   weight: number;
   action_at: string | null;
   observed_at: string;
+  context: string | null;
   reason_tags_json: string | null;
 }
 
@@ -198,7 +199,7 @@ function collectObservations(store: Store, albums: Album[], space: FeatureSpace,
 
   const rows = db.prepare(`
     SELECT source, artist, artist_norm, title_norm, candidate_id, queue_state, reaction, weight,
-           action_at, observed_at, reason_tags_json
+           action_at, observed_at, context, reason_tags_json
     FROM preference_signals ORDER BY rowid ASC
   `).all() as unknown as SignalRow[];
   const albumIdByIdentity = new Map(albums.map((album) => [`${normalizeIdentity(album.artist)}:${normalizeIdentity(album.title)}`, album.id]));
@@ -248,6 +249,8 @@ function collectObservations(store: Store, albums: Album[], space: FeatureSpace,
       add(key, `你对${title}无感`, features, EVIDENCE.neutral, true, at);
     } else if (row.queue_state === 'saved') {
       if (add(key, `你想听${title}`, features, EVIDENCE.saved, true, at)) samples.saved++;
+    } else if (row.queue_state === 'skipped' && row.context === PASSED_PAGE_CONTEXT) {
+      if (add(key, `你换掉了${title}`, features, EVIDENCE.ignored, false, at)) samples.ignored++;
     } else if (row.queue_state === 'skipped') {
       if (add(key, `你跳过了${title}`, features, EVIDENCE.skipped, true, at)) samples.saved++;
     } else if (row.queue_state === 'listened' && !played.has(id)) {

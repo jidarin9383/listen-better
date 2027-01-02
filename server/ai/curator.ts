@@ -8,6 +8,7 @@ import { countIndependentClusters } from '../policy.js';
 import { normalizeIdentity } from '../sources/parsers.js';
 import { computeTasteData, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
 import {
+  collectOffers,
   compareScoredCandidates,
   formatQualifyingSources,
   generateRecommendations,
@@ -16,10 +17,10 @@ import {
   listRecommendationSets,
   rankRecommendations,
   rankWithDeliveryPriority,
-  readPriorWeekDeliveredAlbumIds,
+  readRepeatedAlbumIds,
   recordRecommendationImpressions,
+  refillRecommendationSet,
   resolveSlotDistribution,
-  scoreEligibleCandidates,
   type RecommendationOptions,
   type ScoredCandidate
 } from '../recommendations/ranker.js';
@@ -83,9 +84,9 @@ export async function getOrCreateTastePersona(
     const st = taste.candidateStates.get(a.id);
     return (
       st?.reaction === 'disliked' ||
-      st?.queueState === 'skipped' ||
       a.listeningStatus === 'disliked' ||
-      a.listeningStatus === 'skipped'
+      // Passing over a whole page (weight 0) says little about a single album.
+      ((st?.queueState ?? a.listeningStatus) === 'skipped' && st?.weight !== 0)
     );
   });
 
@@ -204,7 +205,7 @@ export async function generateRecommendationsSmart(
   }
 
   const { prefLimit, exploreLimit } = resolveSlotDistribution(taste.learning, options);
-  const eligible = scoreEligibleCandidates(store, taste, now);
+  const { eligible, discovery } = collectOffers(store, taste, now);
 
   if (!eligible.length) {
     return generateRecommendations(store, { ...options, now });
@@ -213,8 +214,12 @@ export async function generateRecommendationsSmart(
   try {
     const persona = await getOrCreateTastePersona(store, taste, client);
     const reviewsMap = readAiReviewsMap(store);
-    const undelivered = eligible.filter(({ album }) => !options.deprioritizedIds?.has(album.id));
-    const candidateWindow = selectAiCandidateWindow(undelivered.length ? undelivered : eligible);
+    const isNew = ({ album }: ScoredCandidate) => !options.deprioritizedIds?.has(album.id);
+    const undelivered = eligible.filter(isNew);
+    const newDiscoveries = exploreLimit > 0 ? discovery.filter(isNew) : [];
+    const candidateWindow = selectAiCandidateWindow(
+      undelivered.length ? undelivered : newDiscoveries.length ? newDiscoveries : eligible
+    );
 
     const candidatePackets = candidateWindow.map((c) => {
       const review = reviewsMap.get(c.album.id);
@@ -266,8 +271,8 @@ export async function generateRecommendationsSmart(
     const byId = new Map(candidateWindow.map((c) => [c.album.id, c]));
     // Feedback and avoidance settings may have changed while awaiting the model.
     const latestTaste = computeTasteData(store, now);
-    const latestEligible = scoreEligibleCandidates(store, latestTaste, now);
-    const latestEligibleIds = new Set(latestEligible.map(({ album }) => album.id));
+    const latestOffers = collectOffers(store, latestTaste, now);
+    const latestEligibleIds = new Set([...latestOffers.eligible, ...latestOffers.discovery].map(({ album }) => album.id));
     const primaryArtistKey = (album: Album) => splitArtistNorms(album.artist)[0] ?? normalizeIdentity(album.artist);
     const usedIds = new Set<string>();
     const usedArtists = new Set<string>();
@@ -301,6 +306,7 @@ export async function generateRecommendationsSmart(
       const item: RecommendationItem = {
         rank: 0,
         album: cand.album,
+        ...(cand.discovery ? { discovery: true } : {}),
         slotType: dec.slotType,
         matchIndex: calibratedMatch,
         confidence: dec.confidence,
@@ -336,12 +342,13 @@ export async function generateRecommendationsSmart(
     exploreItems.sort(byMatchDesc);
 
     let chosen = [...prefItems, ...exploreItems].map((item, idx) => ({ ...item, rank: idx + 1 }));
-    if (undelivered.length && undelivered.length < eligible.length && chosen.length < prefLimit + exploreLimit) {
+    const hasOthers = undelivered.length < eligible.length || newDiscoveries.length > 0;
+    if (undelivered.length && hasOthers && chosen.length < prefLimit + exploreLimit) {
       const freshCapacity = rankRecommendations(store, taste, now, options, {
         eligible: undelivered, retained: [], fillVacancies: false
       }).items.length;
       if (freshCapacity < prefLimit + exploreLimit) {
-        chosen = rankWithDeliveryPriority(store, latestTaste, now, options, latestEligible, chosen).items;
+        chosen = rankWithDeliveryPriority(store, latestTaste, now, options, latestOffers, chosen).items;
       }
     }
     const notes: string[] = [];
@@ -401,7 +408,7 @@ export async function maintainWeeklyRecommendations(
   const latest = listRecommendationSets(store, 1)[0];
   const sameWeek = latest && getIsoWeekKey(new Date(latest.createdAt), timezone) === getIsoWeekKey(now, timezone);
   if (!latest || !sameWeek || options.forceRegenerate) {
-    const deprioritizedIds = readPriorWeekDeliveredAlbumIds(store, getIsoWeekStart(now, timezone));
+    const deprioritizedIds = readRepeatedAlbumIds(store, getIsoWeekStart(now, timezone));
     const generation = generateRecommendationsSmart(store, { ...options, now, deprioritizedIds }, client);
     weeklyGenerations.set(store, generation);
     try {
@@ -411,50 +418,5 @@ export async function maintainWeeklyRecommendations(
     }
   }
 
-  const taste = computeTasteData(store, now);
-  const refillOptions = {
-    ...options,
-    preferenceSlots: options.preferenceSlots ?? latest.preferenceSlots,
-    explorationSlots: options.explorationSlots ?? latest.explorationSlots
-  };
-  const { prefLimit, exploreLimit } = resolveSlotDistribution(taste.learning, refillOptions);
-  const eligible = scoreEligibleCandidates(store, taste, now);
-  const eligibleMap = new Map(eligible.map((candidate) => [candidate.album.id, candidate]));
-  const retained = latest.items.filter(({ album }) => eligibleMap.has(album.id));
-  const retainedIds = new Set(retained.map(({ album }) => album.id));
-  const removedCount = latest.items.length - retained.length;
-  const capacity = prefLimit + exploreLimit;
-  const hadNoCandidates = latest.items.length === 0 && latest.eligibleCount === 0;
-  const refillCount = hadNoCandidates ? capacity : removedCount;
-  const maxItems = Math.min(capacity, retained.length + refillCount);
-  let items = retained;
-  if (retained.length < maxItems && eligible.length > retained.length) {
-    const deprioritizedIds = readPriorWeekDeliveredAlbumIds(store, new Date(now.getTime() + 1).toISOString());
-    const ranked = rankWithDeliveryPriority(
-      store, taste, now, { ...refillOptions, deprioritizedIds }, eligible, retained, true
-    );
-    items = ranked.items.slice(0, maxItems);
-  }
-  const updated = {
-    ...latest,
-    profileRevision: taste.profile.revision,
-    eligibleCount: eligible.length,
-    items: items.map((item, index) => ({
-      ...item,
-      rank: index + 1,
-      breakdown: { ...item.breakdown, exposurePenalty: 0 }
-    }))
-  };
-  store.database
-    .prepare('UPDATE recommendation_sets SET payload_json = ?, profile_revision = ? WHERE id = ?')
-    .run(JSON.stringify(updated), updated.profileRevision, updated.id);
-  const addedItems = updated.items.filter((i) => !retainedIds.has(i.album.id));
-  if (addedItems.length > 0) {
-    recordRecommendationImpressions(store, {
-      ...updated,
-      createdAt: now.toISOString(),
-      items: addedItems
-    });
-  }
-  return updated;
+  return refillRecommendationSet(store, latest, { ...options, now }).set;
 }

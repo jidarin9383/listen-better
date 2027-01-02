@@ -7,10 +7,13 @@ import { evaluateHardAvoidance, normalizeTasteTerm, resolveGenreTokens, resolveS
 import { listAvoidanceOverrides } from '../personal/learning.js';
 import { readNeteaseListenedAlbumIds } from '../personal/netease-sync.js';
 import type { Store } from '../store.js';
+import type { Decision } from '../../shared/types.js';
 import { countIndependentClusters, decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
 import { getSourceKind } from '../sources/registry.js';
 import { normalizeIdentity } from '../sources/parsers.js';
 import { computeAlbumFitScore, computeAlbumQualityScore, computeTasteData, readTasteCalibration, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
+import { hasAlbumReviewEvidence } from '../../shared/review-evidence.js';
+import { readSeenBeforeToday } from './seen.js';
 
 export function formatQualifyingSources(album: Album, sources: SourceName[]): string {
   return sources
@@ -62,6 +65,8 @@ export interface ScoredCandidate {
   matchedDescriptors: string[];
   penalizedFeatures: string[];
   isSaved: boolean;
+  /** Praised, but by too few sources to be admitted yet. */
+  discovery?: boolean;
   /** Model uncertainty; a rating for an uncertain album teaches the most. */
   uncertainty?: number;
   modelReasons?: string[];
@@ -103,6 +108,15 @@ export function readPriorWeekDeliveredAlbumIds(store: Store, currentWeekStartIso
     WHERE kind IN ('scheduled_pick', 'instant_pick', 'manual_pick') AND delivered_at < ?
   `).all(currentWeekStartIso) as { album_id: string }[];
   return new Set(rows.map(({ album_id }) => album_id));
+}
+
+/** Albums the user has already been offered: sent by Telegram, or left unanswered in two separate weeks. */
+export function readRepeatedAlbumIds(store: Store, beforeIso: string): Set<string> {
+  const unanswered = store.database.prepare(`
+    SELECT album_id FROM recommendation_impressions WHERE shown_at < ?
+    GROUP BY album_id HAVING COUNT(DISTINCT strftime('%Y-%W', shown_at)) >= 2
+  `).all(beforeIso) as { album_id: string }[];
+  return new Set([...readPriorWeekDeliveredAlbumIds(store, beforeIso), ...unanswered.map(({ album_id }) => album_id)]);
 }
 
 export function compareScoredCandidates(a: ScoredCandidate, b: ScoredCandidate): number {
@@ -163,10 +177,59 @@ export function filterHardAvoidedCandidates(
   return { allowed, excluded };
 }
 
-export function scoreEligibleCandidates(
+/** Admitted albums the user has not heard, answered or dismissed. */
+export function scoreEligibleCandidates(store: Store, taste: ComputedTasteData, now = new Date()): ScoredCandidate[] {
+  return scoreCandidates(store, taste, now, (_album, decision) =>
+    decision.status === 'selected' ? decision.qualifyingSources : null);
+}
+
+/** Unheard albums with good but still scarce reviews. They fill the picks once the admitted ones run out. */
+export function scoreDiscoveryCandidates(store: Store, taste: ComputedTasteData, now = new Date()): ScoredCandidate[] {
+  // One release can be listed twice, for example under its Chinese name and in pinyin.
+  const releaseKey = (album: Album) => `${primaryArtistKey(album)}:${album.releaseDate}`;
+  const known = new Set(store.albums()
+    .filter((album) => album.decision?.status === 'selected' || (album.listeningStatus ?? 'unheard') !== 'unheard')
+    .map(releaseKey));
+  const byRelease = new Map<string, ScoredCandidate>();
+  for (const candidate of scoreCandidates(store, taste, now, praisedSources)) {
+    const key = releaseKey(candidate.album);
+    const twin = byRelease.get(key);
+    if (known.has(key) || (twin && twin.qualifyingSources.length >= candidate.qualifyingSources.length)) continue;
+    byRelease.set(key, { ...candidate, discovery: true });
+  }
+  return [...byRelease.values()];
+}
+
+const primaryArtistKey = (album: Album) => splitArtistNorms(album.artist)[0] ?? normalizeIdentity(album.artist);
+
+const REISSUE_TITLE = /\b(?:anniversary|remaster(?:ed)?|reissue|expanded|deluxe)\b|周年|重制|豪华版/i;
+
+/** RYM users rate lower than critics do: 3.5 of 5 there is already a good album. */
+const praiseFloor = (source: SourceName) => source === 'rym' ? 70 : 75;
+
+function praisedSources(album: Album, decision: Decision): SourceName[] | null {
+  if (decision.status !== 'pending' || decision.negativeSources?.length || !album.releaseDate) return null;
+  if (normalizeIdentity(album.artist).startsWith('variousartists') || REISSUE_TITLE.test(album.title)) return null;
+  const praised = new Set<SourceName>();
+  for (const s of album.sources) {
+    if (s.score !== null && s.scale > 0) {
+      if ((s.score / s.scale) * 100 < praiseFloor(s.source)) return null;
+      praised.add(s.source);
+    } else if (s.source === 'bandcamp_daily' && !s.url?.includes('/album-of-the-day/')) {
+      // Its other columns are articles, whose headlines can be mistaken for an album.
+      continue;
+    } else if (s.editorialPick || s.bestNewMusic || s.source === 'listenbrainz') {
+      praised.add(s.source);
+    }
+  }
+  return praised.size ? [...praised] : null;
+}
+
+function scoreCandidates(
   store: Store,
   taste: ComputedTasteData,
-  now = new Date()
+  now: Date,
+  admit: (album: Album, decision: Decision) => SourceName[] | null
 ): ScoredCandidate[] {
   const nowMs = now.getTime();
   const { candidateStates, learning } = taste;
@@ -184,8 +247,8 @@ export function scoreEligibleCandidates(
     );
     if (!freshSources.length) continue;
     const candidateAlbum = { ...album, sources: freshSources };
-    const decision = decide(candidateAlbum, settings, today, nowMs);
-    if (decision.status !== 'selected') continue;
+    const qualifyingSources = admit(candidateAlbum, decide(candidateAlbum, settings, today, nowMs));
+    if (!qualifyingSources) continue;
 
     // Exclude already-listened, liked, skipped or disliked albums from weekly recommendations
     const state =
@@ -204,7 +267,7 @@ export function scoreEligibleCandidates(
     const isSaved = state ? state.queueState === 'saved' : album.listeningStatus === 'saved';
 
     const fit = computeAlbumFitScore(candidateAlbum, taste, {
-      qualifyingSources: decision.qualifyingSources,
+      qualifyingSources,
       isSaved
     });
     const hasBnm = freshSources.some((s) => s.bestNewMusic);
@@ -213,13 +276,13 @@ export function scoreEligibleCandidates(
         s.score >= 85 && (s.votes ?? s.criticVotes ?? 0) >= 8
     );
     const hasRadar = freshSources.some((s) => s.source === 'listenbrainz');
-    const baseRef = (isSaved ? 8 : 0) + (hasBnm ? 4 : 0) + (countIndependentClusters(decision.qualifyingSources) >= 3 ? 3 : 0)
+    const baseRef = (isSaved ? 8 : 0) + (hasBnm ? 4 : 0) + (countIndependentClusters(qualifyingSources) >= 3 ? 3 : 0)
       + (hasCriticConsensus || hasRadar ? 3 : 0);
     const referenceBoost = Math.min(15, Math.round(baseRef * weights.wQuality));
 
     eligible.push({
       album,
-      qualifyingSources: decision.qualifyingSources,
+      qualifyingSources,
       artistAffinity: fit.artistAffinity,
       genreOverlap: fit.genreOverlap,
       descriptorAffinity: fit.descriptorAffinity,
@@ -304,9 +367,7 @@ export function generateRecommendations(
 ): RecommendationSet {
   const now = options.now ?? new Date();
   const taste = computeTasteData(store, now);
-  const set = options.deprioritizedIds?.size
-    ? rankWithDeliveryPriority(store, taste, now, options, scoreEligibleCandidates(store, taste, now))
-    : rankRecommendations(store, taste, now, options);
+  const set = rankWithDeliveryPriority(store, taste, now, options, collectOffers(store, taste, now));
   store.database
     .prepare('INSERT INTO recommendation_sets(id, created_at, profile_revision, payload_json) VALUES (?, ?, ?, ?)')
     .run(set.id, set.createdAt, set.profileRevision, JSON.stringify(set));
@@ -314,21 +375,132 @@ export function generateRecommendations(
   return set;
 }
 
+export interface Offers {
+  eligible: ScoredCandidate[];
+  discovery: ScoredCandidate[];
+}
+
+/**
+ * Everything that may still be recommended. Saved albums already have their own list, and albums
+ * looked at on an earlier day without an answer had their turn; they stay in the library.
+ */
+export function collectOffers(store: Store, taste: ComputedTasteData, now: Date): Offers {
+  const seen = readSeenBeforeToday(store, now);
+  const open = ({ album, isSaved }: ScoredCandidate) => !isSaved && !seen.has(album.id);
+  return {
+    eligible: scoreEligibleCandidates(store, taste, now).filter(open),
+    discovery: scoreDiscoveryCandidates(store, taste, now).filter(open)
+  };
+}
+
+/** Replaces the picks the user looked at on an earlier day, so that every new day starts with new albums. */
+export function replaceSeenPicks(store: Store, now = new Date()): void {
+  const latest = listRecommendationSets(store, 1)[0];
+  if (!latest) return;
+  const seen = readSeenBeforeToday(store, now);
+  if (latest.items.some(({ album }) => seen.has(album.id))) refillRecommendationSet(store, latest, { now });
+}
+
+/** What the user is about to see: the current page and about two more after it. */
+export function listUpcomingAlbums(store: Store, now = new Date()): Album[] {
+  const taste = computeTasteData(store, now);
+  const current = listRecommendationSets(store, 1)[0];
+  const next = listUpNext(store, taste, current, now, collectOffers(store, taste, now), 38);
+  return [...(current?.items ?? []), ...next].map(({ album }) => album);
+}
+
+/** Fills the slots with albums that are new to the user first, and with repeats only when nothing else is left. */
 export function rankWithDeliveryPriority(
   store: Store,
   taste: ComputedTasteData,
   now: Date,
   options: RecommendationOptions,
-  eligible: ScoredCandidate[],
+  { eligible, discovery }: Offers,
   retained: RecommendationItem[] = [],
   fillVacancies = false
 ): RecommendationSet {
-  const fresh = eligible.filter(({ album }) => !options.deprioritizedIds?.has(album.id));
-  const ranked = rankRecommendations(store, taste, now, options, { eligible: fresh, retained, fillVacancies });
+  const isNew = ({ album }: ScoredCandidate) => !options.deprioritizedIds?.has(album.id);
+  const ranked = rankRecommendations(store, taste, now, options, { eligible: eligible.filter(isNew), retained, fillVacancies });
   const target = ranked.preferenceSlots + ranked.explorationSlots;
-  return ranked.items.length >= target || fresh.length === eligible.length
-    ? { ...ranked, eligibleCount: eligible.length }
-    : rankRecommendations(store, taste, now, options, { eligible, retained: ranked.items, fillVacancies });
+  const fill = (candidates: ScoredCandidate[], anySlot: boolean) => {
+    if (ranked.items.length >= target || !candidates.length) return;
+    ranked.items = rankRecommendations(store, taste, now, options, {
+      eligible: candidates, retained: ranked.items, fillVacancies: anySlot
+    }).items;
+  };
+  // Albums with few reviews are a gamble, so a caller that wants no exploration gets none.
+  const gambles = ranked.explorationSlots > 0 ? discovery : [];
+  fill(gambles.filter(isNew), true);
+  fill(eligible.filter((c) => !isNew(c)), fillVacancies);
+  fill(gambles.filter((c) => !isNew(c)), true);
+  return { ...ranked, eligibleCount: eligible.length };
+}
+
+/** Replaces picks that were answered or dismissed, each in its own place, and keeps the rest as they are. */
+export function refillRecommendationSet(
+  store: Store,
+  latest: RecommendationSet,
+  options: RecommendationOptions = {}
+): { set: RecommendationSet; taste: ComputedTasteData; offers: Offers } {
+  const now = options.now ?? new Date();
+  const taste = computeTasteData(store, now);
+  const slots = {
+    ...options,
+    preferenceSlots: options.preferenceSlots ?? latest.preferenceSlots,
+    explorationSlots: options.explorationSlots ?? latest.explorationSlots
+  };
+  const { prefLimit, exploreLimit } = resolveSlotDistribution(taste.learning, slots);
+  const capacity = prefLimit + exploreLimit;
+  const offers = collectOffers(store, taste, now);
+  const offeredIds = new Set([...offers.eligible, ...offers.discovery].map(({ album }) => album.id));
+  const retained = latest.items.filter(({ album }) => offeredIds.has(album.id));
+  // The AI may leave slots empty on purpose; only replace what it had chosen.
+  const openSlots = latest.engine === 'ai' && (latest.items.length > 0 || latest.eligibleCount > 0)
+    ? latest.items.length - retained.length
+    : capacity - retained.length;
+  const wanted = Math.max(0, Math.min(capacity - retained.length, openSlots));
+  const added = wanted && offeredIds.size > retained.length
+    ? rankWithDeliveryPriority(store, taste, now, {
+        ...slots, deprioritizedIds: new Set([
+          ...readRepeatedAlbumIds(store, new Date(now.getTime() + 1).toISOString()), ...options.deprioritizedIds ?? []
+        ])
+      }, offers, retained, true).items.slice(retained.length, retained.length + wanted)
+    : [];
+
+  const retainedIds = new Set(retained.map(({ album }) => album.id));
+  const queue = [...added];
+  const items = latest.items.flatMap((item) => retainedIds.has(item.album.id) ? [item] : queue.splice(0, 1));
+  const updated: RecommendationSet = {
+    ...latest,
+    profileRevision: taste.profile.revision,
+    eligibleCount: offers.eligible.length,
+    items: [...items, ...queue].map((item, index) => ({
+      ...item, rank: index + 1, breakdown: { ...item.breakdown, exposurePenalty: 0 }
+    }))
+  };
+  store.database
+    .prepare('UPDATE recommendation_sets SET payload_json = ?, profile_revision = ? WHERE id = ?')
+    .run(JSON.stringify(updated), updated.profileRevision, updated.id);
+  const addedIds = new Set(added.map(({ album }) => album.id));
+  recordRecommendationImpressions(store, {
+    ...updated, createdAt: now.toISOString(), items: updated.items.filter(({ album }) => addedIds.has(album.id))
+  });
+  return { set: updated, taste, offers };
+}
+
+/** The unheard albums that follow the current picks, never repeating an album or artist shown above them. */
+export function listUpNext(
+  store: Store, taste: ComputedTasteData, current: RecommendationSet | undefined,
+  now = new Date(), offers = collectOffers(store, taste, now), limit = 6
+): RecommendationItem[] {
+  const repeated = readRepeatedAlbumIds(store, new Date(now.getTime() + 1).toISOString());
+  const isNew = ({ album }: ScoredCandidate) => !repeated.has(album.id);
+  const shown = current?.items ?? [];
+  let items = shown;
+  for (const eligible of [offers.eligible.filter(isNew), offers.discovery.filter(isNew)]) {
+    items = rankRecommendations(store, taste, now, {}, { eligible, retained: items, fillVacancies: true, capacity: shown.length + limit }).items;
+  }
+  return items.slice(shown.length);
 }
 
 export function rankRecommendations(
@@ -336,28 +508,28 @@ export function rankRecommendations(
   taste: ComputedTasteData,
   now: Date,
   options: RecommendationOptions = {},
-  selection?: { eligible: ScoredCandidate[]; retained: RecommendationItem[]; fillVacancies: boolean }
+  selection?: { eligible: ScoredCandidate[]; retained: RecommendationItem[]; fillVacancies: boolean; capacity?: number }
 ): RecommendationSet {
   const { profile, learning } = taste;
   const { prefLimit, exploreLimit } = resolveSlotDistribution(learning, options);
   const eligible = selection?.eligible ?? scoreEligibleCandidates(store, taste, now);
   const retained = selection?.retained ?? [];
-  const prefTarget = Math.min(
-    Math.max(0, prefLimit - retained.filter((item) => item.slotType === 'preference').length),
-    Math.max(0, prefLimit + exploreLimit - retained.length)
-  );
+  const capacity = selection?.capacity ?? prefLimit + exploreLimit;
+  const open = Math.max(0, capacity - retained.length);
+  const prefTarget = selection?.capacity === undefined
+    ? Math.min(Math.max(0, prefLimit - retained.filter((item) => item.slotType === 'preference').length), open)
+    : open;
   const exploreTarget = Math.max(0, exploreLimit - retained.filter((item) => item.slotType === 'exploration').length);
 
   const notes: string[] = [];
   const prefItems: RecommendationItem[] = [];
   const exploreItems: RecommendationItem[] = [];
-  const primaryArtistKey = (album: Album) => splitArtistNorms(album.artist)[0] ?? normalizeIdentity(album.artist);
   const usedIds = new Set(retained.map(({ album }) => album.id));
   const usedArtists = new Set(retained.map(({ album }) => primaryArtistKey(album)));
   const usedGenres = new Set(retained.flatMap(({ album }) => album.genres.map(normalizeIdentity)));
 
   // Preference slots: keep heavily penalized candidates out of preference slots.
-  const prefSorted = eligible.filter((c) => c.negativePenalty < 25).sort(compareScoredCandidates);
+  const prefSorted = eligible.filter((c) => !c.discovery && c.negativePenalty < 25).sort(compareScoredCandidates);
 
   for (const c of prefSorted) {
     if (prefItems.length >= prefTarget) break;
@@ -440,7 +612,10 @@ export function rankRecommendations(
           (countIndependentClusters(c.qualifyingSources) >= 2 ? 6 : 0) +
           (c.album.sources.some((s) => s.bestNewMusic) ? 5 : 0)
       );
-      const exploreNet = explorationBonus + c.qualityScore + learningValue(c) - Math.round(c.negativePenalty * 0.6);
+      // An album nobody has described yet is hard to judge, so it waits for the others.
+      const exploreNet = c.discovery
+        ? c.fitScore + c.qualityScore + (c.album.genres.length ? 8 : 0) + (hasAlbumReviewEvidence(c.album) ? 12 : 0)
+        : explorationBonus + c.qualityScore + learningValue(c) - Math.round(c.negativePenalty * 0.6);
       return { candidate: c, novelGenres, explorationBonus, exploreNet };
     })
     .sort(
@@ -453,7 +628,7 @@ export function rankRecommendations(
     );
 
   for (const e of exploreScored) {
-    if (retained.length + prefItems.length + exploreItems.length >= prefLimit + exploreLimit) break;
+    if (retained.length + prefItems.length + exploreItems.length >= capacity) break;
     if (!selection?.fillVacancies && exploreItems.length >= exploreTarget) break;
     const c = e.candidate;
     const pk = primaryArtistKey(c.album);
@@ -464,16 +639,24 @@ export function rankRecommendations(
     const confidence: RecommendationItem['confidence'] =
       profile.coldStart || !c.album.genres.length ? 'low' : 'medium';
     const matchIndex = c.fitScore;
-    const reasons: string[] = [
-      e.novelGenres.length ? `拓展尝试 ${e.novelGenres.slice(0, 3).join(' / ')}` : '新专探索之选'
-    ];
-    reasons.push(...formatConsensusReasons(c.qualifyingSources));
+    const reasons: string[] = [];
     const scoreLine = formatQualifyingSources(c.album, c.qualifyingSources);
-    if (scoreLine) reasons.push(scoreLine);
+    const explores = e.novelGenres.length ? `拓展尝试 ${e.novelGenres.slice(0, 3).join(' / ')}` : '新专探索之选';
+    if (c.discovery && c.qualifyingSources.every((source) => source === 'listenbrainz')) {
+      reasons.push('常听艺人的新作，暂无评分');
+    } else if (c.discovery) {
+      reasons.push(c.matchedGenres.length ? `契合你偏爱的 ${c.matchedGenres.slice(0, 3).join(' / ')}` : explores);
+      reasons.push(`评价较少：${scoreLine}`);
+    } else {
+      reasons.push(explores);
+      reasons.push(...formatConsensusReasons(c.qualifyingSources));
+      if (scoreLine) reasons.push(scoreLine);
+    }
 
     exploreItems.push({
       rank: 0,
       album: c.album,
+      ...(c.discovery ? { discovery: true } : {}),
       slotType: 'exploration',
       matchIndex,
       confidence,

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { togglePreview } from './preview';
 
 export function useIsWideDesktop(minWidth = 1120): boolean {
   const [wide, setWide] = useState(() =>
@@ -24,7 +25,7 @@ interface KeyboardNavOptions {
   onLike: (id: string) => void;
   onSave: (id: string) => void;
   onListened: (id: string) => void;
-  onDislike: (id: string) => void;
+  onDismiss: (id: string) => void;
   onInspect: (id: string) => void;
   onEscape?: () => boolean | void;
 }
@@ -41,7 +42,7 @@ export function useAlbumKeyboardNav({
   onLike,
   onSave,
   onListened,
-  onDislike,
+  onDismiss,
   onInspect,
   onEscape
 }: KeyboardNavOptions): { focusedId: string | null; setFocusedId: (id: string | null) => void } {
@@ -108,9 +109,12 @@ export function useAlbumKeyboardNav({
       } else if (key === 'e' || key === 'E') {
         e.preventDefault();
         onListened(targetId);
-      } else if (key === 'x' || key === 'X') {
+      } else if (key === 'p' || key === 'P') {
         e.preventDefault();
-        onDislike(targetId);
+        togglePreview(targetId);
+      } else if (key === 'n' || key === 'N') {
+        e.preventDefault();
+        onDismiss(targetId);
       } else if ((key === 'o' || key === 'O' || (key === 'Enter' && focusedId && e.target === document.body))) {
         e.preventDefault();
         onInspect(targetId);
@@ -119,7 +123,7 @@ export function useAlbumKeyboardNav({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [albumIds, focusedId, focusCard, onLike, onSave, onListened, onDislike, onInspect, onEscape]);
+  }, [albumIds, focusedId, focusCard, onLike, onSave, onListened, onDismiss, onInspect, onEscape]);
 
   return { focusedId, setFocusedId };
 }

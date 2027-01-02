@@ -21,7 +21,7 @@ import { buildListenLinks, readListenLinksCacheMap } from '../links.js';
 import { recordAlbumFeedback } from '../personal/feedback.js';
 import { getNeteaseSyncStatus, readNeteaseListenedAlbumIds } from '../personal/netease-sync.js';
 import { computeTasteData } from '../personal/profile.js';
-import { generateRecommendations, listRecommendationSets, scoreEligibleCandidates } from '../recommendations/ranker.js';
+import { generateRecommendations, listRecommendationSets, scoreDiscoveryCandidates, scoreEligibleCandidates } from '../recommendations/ranker.js';
 import type { Runner } from '../runner.js';
 import type { Store } from '../store.js';
 import {
@@ -918,7 +918,8 @@ export class TelegramService {
     const limit = Math.max(1, Math.min(10, options.maxAlbums ?? settings.scheduledPush.maxAlbums));
     const latestSet = listRecommendationSets(this.deps.store, 1)[0] ?? generateRecommendations(this.deps.store, { now });
 
-    const eligibleCandidates = scoreEligibleCandidates(this.deps.store, computeTasteData(this.deps.store, now), now);
+    const taste = computeTasteData(this.deps.store, now);
+    const eligibleCandidates = scoreEligibleCandidates(this.deps.store, taste, now);
     const eligibleIds = new Set(eligibleCandidates.map((candidate) => candidate.album.id));
     const albumsMap = new Map(eligibleCandidates.map(({ album }) => [album.id, album]));
     const covers = this.deps.store.covers();
@@ -968,6 +969,14 @@ export class TelegramService {
         const slotType = reasons.length ? 'preference' : 'exploration';
         if (!reasons.length) reasons.push(`高分来源：${candidate.qualifyingSources.map((s) => getSharedSourceLabel(s, 'short')).join('、')}`);
         addCandidate(candidate.album, slotType, reasons);
+      }
+    }
+
+    if (candidates.length < limit && latestSet.items.some((item) => item.discovery)) {
+      const discoveries = new Map(scoreDiscoveryCandidates(this.deps.store, taste, now).map(({ album }) => [album.id, album]));
+      for (const item of latestSet.items) {
+        const live = item.discovery ? discoveries.get(item.album.id) : undefined;
+        if (live) addCandidate(live, item.slotType, item.reasons, latestSet.id);
       }
     }
 

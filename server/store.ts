@@ -128,6 +128,34 @@ export class Store {
    });
  }
 
+ /** Sets one listening status on several albums at once; returns the albums that changed. */
+ setUserAlbumsStatus(
+   statuses: ReadonlyMap<string, NonNullable<Album['listeningStatus']>>,
+   canChange: (album: Album) => boolean,
+   mutateExtra?: (album: Album) => void
+ ): { album: Album; previous: NonNullable<Album['listeningStatus']> }[] {
+   return this.transaction(() => {
+     const albums = this.albums();
+     const versions = this.userStateVersions();
+     const changed: { album: Album; previous: NonNullable<Album['listeningStatus']> }[] = [];
+     for (const album of albums) {
+       const next = statuses.get(album.id);
+       const previous = album.listeningStatus ?? 'unheard';
+       if (next === undefined || next === previous || !canChange(album)) continue;
+       album.listeningStatus = next;
+       this.markUserStateWrite(versions, album.id, ['listeningStatus']);
+       changed.push({ album, previous });
+     }
+     if (changed.length) {
+       this.saveAlbums(albums);
+       this.setValue(USER_STATE_VERSIONS_KEY, JSON.stringify(versions));
+       this.setValue('latest-preview', '');
+     }
+     for (const { album } of changed) mutateExtra?.(album);
+     return changed;
+   });
+ }
+
  setUserAlbumsExcluded(albumIds: string[], excluded: boolean): { updatedCount: number; albums: Album[] } {
    return this.transaction(() => {
      const albums = this.albums();

@@ -10,9 +10,10 @@ import { autoCorroborateAlbums } from './personal/corroborate.js';
 import { enrichArtistGenres } from './personal/enrichment.js';
 import { getNeteaseSyncStatus, syncNeteaseTaste } from './personal/netease-sync.js';
 import { todayInTimezone } from './policy.js';
-import { listRecommendationSets } from './recommendations/ranker.js';
+import { listRecommendationSets, listUpcomingAlbums } from './recommendations/ranker.js';
 import type { Runner } from './runner.js';
 import type { TelegramService } from './telegram/service.js';
+import type { Album } from '../shared/types.js';
 
 export interface AutomationDeps {
   store: Store;
@@ -23,6 +24,8 @@ export interface AutomationDeps {
   telegram?: TelegramService;
   /** Looks up a small batch of public similar-artist data; omitted where the network is off limits. */
   refreshSimilarArtists?: (isStopped: () => boolean) => Promise<unknown>;
+  /** Looks up excerpts of the albums the user sees next. */
+  preparePreviews?: (albums: Album[]) => void;
 }
 
 /**
@@ -166,6 +169,7 @@ export class AutomationCoordinator {
     if (aiCfg.enabled && aiCfg.autoReviewSelected) {
       reviewQueue.enqueueSelected(store, aiClient);
     }
+    this.prepareUpcoming();
 
     if (this.stopped) return;
     const appEnv = (process.env.LISTEN_BETTER_ENV ?? '').trim().toLowerCase();
@@ -197,6 +201,15 @@ export class AutomationCoordinator {
     await this.refreshArtists();
   }
 
+  /** Has the short note and the excerpt of each album ready before the user gets to it. */
+  private prepareUpcoming(): void {
+    const { store, aiClient, reviewQueue, preparePreviews } = this.deps;
+    const upcoming = listUpcomingAlbums(store);
+    preparePreviews?.(upcoming);
+    const aiCfg = getAiSettings(store);
+    if (aiCfg.enabled && aiCfg.autoReviewSelected) reviewQueue.enqueueUpcoming(store, aiClient, upcoming);
+  }
+
   private async refreshArtists(): Promise<void> {
     if (this.stopped) return;
     try {
@@ -226,6 +239,9 @@ export class AutomationCoordinator {
     } catch {
       // Non-fatal
     }
+    if (this.stopped) return;
+    // A dismissal moves the page on, so the albums after it are due.
+    this.prepareUpcoming();
     await this.refreshArtists();
   }
 

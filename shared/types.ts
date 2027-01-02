@@ -102,6 +102,10 @@ export interface Album {
   capturedLinks?: CapturedStreamingLinks;
   listenLinks?: ListenLinks;
   aiReview?: AlbumAiReview | null;
+  /** The user had it on screen on an earlier day; set only in answers to the web page. */
+  seenBefore?: boolean;
+  /** Neither catalog has an excerpt of it; set only in answers to the web page. */
+  noPreview?: boolean;
 }
 export interface ExtraSourceConfig {
   enabled: boolean;

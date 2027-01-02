@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Album, AlbumAiReview, ConnectionStatus, CoreSourceName, ExtensionCaptureResult, Overview, RunMode, Settings, SourceName, SourceStatus } from '../shared/types.js';
-import type { CorroborationRunResult, PersonalOverview, RecommendationSet, TasteCalibrationResponse } from '../shared/personal.js';
+import type { CorroborationRunResult, DismissResult, PersonalOverview, RecommendationItem, RecommendationSet, TasteCalibrationResponse } from '../shared/personal.js';
 import { AuthService, AUTH_COOKIE_NAME, AUTH_COOKIE_OPTIONS } from './auth.js';
 import { AutomationCoordinator } from './automation.js';
 import { Store } from './store.js';
@@ -46,7 +46,10 @@ import { buildCorroborationQueue, buildTasteProfile, computeAllAlbumFitScores, c
 import { buildCalibrationAnchors, defaultTasteCalibration, resetTasteCalibration, saveTasteCalibration } from './personal/calibration.js';
 import { enrichArtistGenres, listArtistMetadataSummary, saveManualArtistGenres } from './personal/enrichment.js';
 import { autoCorroborateAlbums } from './personal/corroborate.js';
-import { listRecommendationSets } from './recommendations/ranker.js';
+import { dismissAlbums, undoDismissal, type Dismissal } from './recommendations/dismiss.js';
+import { listRecommendationSets, listUpNext, replaceSeenPicks } from './recommendations/ranker.js';
+import { markAlbumsSeen, readSeenBeforeToday } from './recommendations/seen.js';
+import { PreviewFinder } from './previews.js';
 import { TelegramService } from './telegram/service.js';
 
 const EXTENSION_BODY_LIMIT=8*1024*1024;
@@ -74,6 +77,7 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  const store=new Store(options.dataDir),auth=new AuthService(store),extension=new ExtensionService(store),sources=options.sources??new SourceService(options.dataDir);
  const aiClient=options.ai??new DefaultLlmClient();
  const reviewQueue=new ReviewQueue();
+ const previews=new PreviewFinder(store);
  const cli=resolve('node_modules/.bin/ncm-cli');
  const netease=options.netease??new NeteaseClient(options.dataDir,existsSync(cli)?{executable:cli}:{});
  const runner=new Runner(store,sources,netease,aiClient);
@@ -152,6 +156,7 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  });
  const automation=options.scheduler===false?null:new AutomationCoordinator({
   store,aiClient,reviewQueue,runner,netease,telegram,
+  preparePreviews:albums=>previews.prepare(albums),
   refreshSimilarArtists:(isStopped)=>refreshSimilarArtists(store,{fetchImpl:options.patrolFetch,skipDns:options.skipPatrolDns,isStopped})
  });
  const patrol=new PatrolService(store,extension,{
@@ -278,7 +283,12 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   const covers=store.covers();
   const linksMap=readListenLinksCacheMap(store);
   const reviewsMap=readAiReviewsMap(store);
-  return store.albums().map(a=>presentAlbum(a,covers,linksMap,reviewsMap));
+  const seen=readSeenBeforeToday(store),silent=previews.missingIds();
+  return store.albums().map(a=>({
+   ...presentAlbum(a,covers,linksMap,reviewsMap),
+   ...(seen.has(a.id)?{seenBefore:true}:{}),
+   ...(silent.has(a.id)?{noPreview:true}:{})
+  }));
  };
  // RYM/AOTY status comes from the extension's latest report; the server never fetches them.
  const statuses=():SourceStatus[]=>{
@@ -370,6 +380,33 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   reply.header('Cache-Control','private, max-age=86400');
   return reply.redirect(resolved,302);
  });
+ const findPreview=async(id:string,reply:FastifyReply)=>{
+  const album=store.albums().find(a=>a.id===id);
+  if(!album){reply.code(404);return null;}
+  try{
+   const preview=await previews.find(album);
+   if(!preview)reply.code(404);
+   return preview;
+  }catch{
+   reply.code(502);
+   return null;
+  }
+ };
+ app.get<{Params:{id:string}}>('/api/albums/:id/preview',async(req,reply)=>{
+  const preview=await findPreview(req.params.id,reply);
+  return preview?{track:preview.track}:{error:reply.statusCode===404?'没有找到这张专辑的试听':'暂时连不上试听来源'};
+ });
+ // A plain address for the audio element, so that playing starts right inside the user's click.
+ app.get<{Params:{id:string}}>('/api/albums/:id/preview/audio',async(req,reply)=>{
+  const preview=await findPreview(req.params.id,reply);
+  return preview?reply.redirect(preview.url,302):{error:'没有试听'};
+ });
+ app.post('/api/albums/seen',async(req,reply)=>{
+  const parsed=z.object({albumIds:z.array(z.string().min(1).max(100)).min(1).max(500)}).safeParse(req.body);
+  if(!parsed.success)return reply.code(400).send({error:'参数无效'});
+  markAlbumsSeen(store,parsed.data.albumIds);
+  return {ok:true};
+ });
  app.get('/api/captures',async()=>store.captures());
  app.post<{Params:{id:string}}>('/api/captures/:id/merge',async(req,reply)=>{
   const parsed=z.object({url:z.string().url().max(500)}).safeParse(req.body);
@@ -423,15 +460,15 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   automation?.scheduleAfterTasteChange(false);
   return presentAlbum(album,store.covers(),readListenLinksCacheMap(store),readAiReviewsMap(store));
  });
- const presentRecommendationSet=(set:RecommendationSet):RecommendationSet=>{
+ const presentRecommendationSet=(set:RecommendationSet):RecommendationSet=>({...set,items:presentRecommendationItems(set.items)});
+ const presentRecommendationItems=(items:RecommendationItem[]):RecommendationItem[]=>{
   const covers=store.covers();
   const linksMap=readListenLinksCacheMap(store);
   const reviewsMap=readAiReviewsMap(store);
   const liveAlbums=new Map(store.albums().map(a=>[a.id,a]));
   const playlists=store.playlists();
-  return {
-   ...set,
-   items:set.items.map(item=>{
+  const silent=previews.missingIds();
+  return items.map(item=>{
     const live=liveAlbums.get(item.album.id);
     const playlistMonth=playlists.find(p=>p.albumIds.includes(item.album.id))?.month;
     const merged:Album=live
@@ -445,9 +482,8 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
        sources:live.sources.length?live.sources:item.album.sources
       }
      :playlistMonth?{...item.album,admittedMonth:item.album.admittedMonth??playlistMonth}:item.album;
-    return {...item,album:presentAlbum(merged,covers,linksMap,reviewsMap)};
-   })
-  };
+    return {...item,album:{...presentAlbum(merged,covers,linksMap,reviewsMap),...(silent.has(item.album.id)?{noPreview:true}:{})}};
+   });
  };
  const getPersonalOverview=():PersonalOverview=>{
   const covers=store.covers();
@@ -455,11 +491,13 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   const reviewsMap=readAiReviewsMap(store);
   const taste=computeTasteData(store);
   const profile=taste.profile;
+  const sets=listRecommendationSets(store);
   return {
    calibration:readTasteCalibration(store),
    profile,
    batches:listImportBatches(store),
-   recommendations:listRecommendationSets(store).map(presentRecommendationSet),
+   recommendations:sets.map(presentRecommendationSet),
+   upNext:presentRecommendationItems(listUpNext(store,taste,sets[0])),
    artistMetadata:listArtistMetadataSummary(store),
    corroborationQueue:buildCorroborationQueue(store).map(c=>({...c,album:presentAlbum(c.album,covers,linksMap,reviewsMap)})),
    persona:readLatestPersona(store,profile.revision),
@@ -510,7 +548,12 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
    return {config,anchors:buildCalibrationAnchors(store,null,store.covers()),overview:getPersonalOverview()};
   });
  });
- app.get('/api/personal/overview',async():Promise<PersonalOverview>=>getPersonalOverview());
+ app.get('/api/personal/overview',async():Promise<PersonalOverview>=>{
+  replaceSeenPicks(store);
+  const overview=getPersonalOverview();
+  if(automation)previews.prepare([...(overview.recommendations[0]?.items??[]),...(overview.upNext??[])].map(({album})=>album));
+  return overview;
+ });
  app.get('/api/personal/netease/sync-status',async()=>getNeteaseSyncStatus(store));
  app.post('/api/personal/netease/sync',async(_req,reply)=>{
   return sourceAction(reply,async()=>{
@@ -602,6 +645,23 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   if(!parsed.success)return reply.code(400).send({error:'推荐数量参数无效'});
   const generated=await maintainWeeklyRecommendations(store,{...parsed.data,forceRegenerate:true},aiClient);
   return presentRecommendationSet(generated);
+ });
+ const presentDismissal=({changed,set,upNext,undoToken}:Dismissal):DismissResult=>{
+  if(changed.length)automation?.scheduleAfterTasteChange(false);
+  const covers=store.covers(),linksMap=readListenLinksCacheMap(store),reviewsMap=readAiReviewsMap(store);
+  return {recommendation:set&&presentRecommendationSet(set),upNext:presentRecommendationItems(upNext),albums:changed.map(a=>presentAlbum(a,covers,linksMap,reviewsMap)),...(undoToken?{undoToken}:{})};
+ };
+ app.post('/api/recommendations/dismiss',async(req,reply)=>{
+  const parsed=z.object({albumIds:z.array(z.string().min(1).max(100)).min(1).max(500),reason:z.enum(['not_interested','new_page'])}).safeParse(req.body);
+  if(!parsed.success)return reply.code(400).send({error:'要换掉的专辑参数无效'});
+  return presentDismissal(dismissAlbums(store,parsed.data.albumIds,parsed.data.reason));
+ });
+ app.post('/api/recommendations/dismiss/undo',async(req,reply)=>{
+  const parsed=z.object({undoToken:z.string().min(1).max(100)}).safeParse(req.body);
+  if(!parsed.success)return reply.code(400).send({error:'撤销参数无效'});
+  const undone=undoDismissal(store,parsed.data.undoToken);
+  if(!undone)return reply.code(409).send({error:'只能撤销最近一次操作；更早的可以在「已隐藏」里恢复'});
+  return presentDismissal(undone);
  });
  app.get('/api/ai',async()=>({settings:getAiSettings(store)}));
  const aiSettingsSchema=z.object({
@@ -1157,6 +1217,6 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
  app.get('/api/sources',async()=>statuses());
  app.post<{Params:{source:string}}>('/api/sources/:source/check',async(req,reply)=>{const name=source(req.params.source);if(!name)return reply.code(400).send({error:'来源无效'});return sourceAction(reply,async()=>{const result=await sources.check(name,store.settings());store.saveSourceStatuses(statuses().map(s=>s.source===name?result:s));return result;});});
  const webDir=resolve('dist/web');if(existsSync(resolve(webDir,'index.html')))await app.register(staticFiles,{root:webDir,prefix:'/'});
- app.addHook('onClose',async()=>{patrol.stop();await telegram.stop();await automation?.stop();await reviewQueue.stop();await runner.wait();await sources.close();await netease.close();store.close();});
+ app.addHook('onClose',async()=>{patrol.stop();await telegram.stop();await automation?.stop();await reviewQueue.stop();previews.stop();await runner.wait();await sources.close();await netease.close();store.close();});
  return app;
 }

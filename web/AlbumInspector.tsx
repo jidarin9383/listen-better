@@ -1,14 +1,17 @@
-import { useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, EyeOff, FastForward, RotateCcw, Sparkles, X } from 'lucide-react';
+import { useEffect } from 'react';
+import { ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Sheet, SheetClose, SheetHeader, SheetPanel, SheetPopup, SheetTitle } from '@/components/ui/sheet';
 import { formatSourceScore } from '../shared/format';
-import type { AlbumFitSummary, FeedbackReasonTag } from '../shared/personal';
+import type { AlbumFitSummary } from '../shared/personal';
 import { sanitizeReviewSnippets } from '../shared/review-evidence';
 import type { Album, ListeningStatus } from '../shared/types';
 import { AlbumAiReviewBlock, CrossSourceSpec, ListenPlatformBar, SourceReviewLinks } from './AlbumActions';
 import type { StatusUpdateOptions } from './AlbumCard';
+import { AlbumCover } from './AlbumCover';
+import { AlbumFeedback } from './AlbumFeedback';
+import { AlbumNotes } from './AlbumNotes';
 
 interface Props {
   album: Album;
@@ -25,24 +28,11 @@ interface Props {
   onAlbumUpdated: (album: Album) => void;
   onStatus: (album: Album, status: ListeningStatus, opts?: StatusUpdateOptions) => void;
   onToggleExclude: (album: Album) => void;
+  onDismiss: (album: Album) => void;
   onPrev: () => void;
   onNext: () => void;
   onClose: () => void;
 }
-
-const FEEDBACK_BUTTONS = [
-  { id: 'liked' as const, label: '喜欢', reaction: 'liked' as const },
-  { id: 'saved' as const, label: '想听' },
-  { id: 'listened' as const, label: '已听' },
-  { id: 'disliked' as const, label: '不合口味', reaction: 'disliked' as const }
-];
-
-const REASON_TAGS: { id: FeedbackReasonTag; label: string }[] = [
-  { id: 'wrong_genre', label: '风格不对口' },
-  { id: 'too_harsh', label: '太吵太暗' },
-  { id: 'too_bland', label: '太闷无感' },
-  { id: 'dislike_artist', label: '不喜此艺人' }
-];
 
 export function AlbumInspector({
   album,
@@ -59,18 +49,11 @@ export function AlbumInspector({
   onAlbumUpdated,
   onStatus,
   onToggleExclude,
+  onDismiss,
   onPrev,
   onNext,
   onClose
 }: Props) {
-  const [selectedReasons, setSelectedReasons] = useState<FeedbackReasonTag[]>([]);
-  const [showReasonPicker, setShowReasonPicker] = useState(false);
-
-  useEffect(() => {
-    setSelectedReasons([]);
-    setShowReasonPicker(album.listeningStatus === 'disliked');
-  }, [album.id]);
-
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
@@ -86,46 +69,9 @@ export function AlbumInspector({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [index, total, onPrev, onNext]);
 
-  const currentStatus = album.listeningStatus ?? 'unheard';
-  const coverSrc = album.coverUrl || `/api/albums/${encodeURIComponent(album.id)}/cover`;
-  const hasAiShort = Boolean(album.aiReview?.evidenceLevel === 'full' && album.aiReview?.shortReview);
-  const editorialSummary = !hasAiShort ? album.sources.find((s) => s.editorialSummary)?.editorialSummary : undefined;
-  const quoteText = reason || editorialSummary;
-  const rawSnippets = album.sources.flatMap((s) =>
+  const snippets = album.sources.flatMap((s) =>
     sanitizeReviewSnippets(s.reviewSnippets, s.source).map((r) => ({ source: s.source, ...r }))
   );
-  const snippets =
-    !hasAiShort && quoteText
-      ? rawSnippets.filter((r) => r.text.trim() !== quoteText.trim())
-      : rawSnippets;
-
-  const handleFeedbackClick = (fb: (typeof FEEDBACK_BUTTONS)[number]) => {
-    const nextStatus: ListeningStatus = currentStatus === fb.id ? 'unheard' : fb.id;
-    if (nextStatus === 'disliked') {
-      setShowReasonPicker(true);
-      setSelectedReasons([]);
-      onStatus(album, 'disliked', { reaction: 'disliked', recommendationSetId, slotType });
-      return;
-    }
-    setShowReasonPicker(false);
-    setSelectedReasons([]);
-    onStatus(album, nextStatus, {
-      ...(nextStatus === 'liked' ? { reaction: 'liked' as const } : {}),
-      recommendationSetId,
-      slotType
-    });
-  };
-
-  const toggleReasonTag = (tag: FeedbackReasonTag) => {
-    const next = selectedReasons.includes(tag) ? selectedReasons.filter((t) => t !== tag) : [...selectedReasons, tag];
-    setSelectedReasons(next);
-    onStatus(album, 'disliked', {
-      reaction: 'disliked',
-      reasonTags: next,
-      recommendationSetId,
-      slotType
-    });
-  };
 
   return (
     <Sheet open onOpenChange={(open) => { if (!open) onClose(); }}>
@@ -172,15 +118,7 @@ export function AlbumInspector({
         <SheetPanel className="p-5 sm:p-6">
           <div className="flex flex-col gap-4">
             <div className="flex items-start gap-4">
-              <div className="sleeve-box" style={{ width: '104px', height: '104px', flexShrink: 0 }}>
-                <img
-                  loading="lazy"
-                  referrerPolicy="no-referrer"
-                  className="cover-img-fill"
-                  src={coverSrc}
-                  alt={`${album.artist}《${album.title}》封面`}
-                />
-              </div>
+              <AlbumCover album={album} />
 
               <div className="clean-card-meta flex-1 min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -193,7 +131,6 @@ export function AlbumInspector({
                   )}
                   {slotType === 'exploration' && <span className="badge badge-split">探索</span>}
                   {album.admittedMonth && <span className="badge badge-pass mono-num">歌单 {album.admittedMonth}</span>}
-                  {album.decision?.status === 'disagreement' && !album.excluded && <span className="badge badge-watch">评分分歧</span>}
                 </div>
                 <SheetTitle className="serif-title text-[1.45rem] font-medium leading-tight text-foreground">
                   {album.title}
@@ -221,104 +158,23 @@ export function AlbumInspector({
               </div>
             )}
 
-            {hasAiShort ? (
-              <div className="flex flex-col gap-1.5">
-                {reason && (
-                  <div className="match-eyebrow">
-                    <Sparkles size={11} style={{ flexShrink: 0, color: 'var(--accent)' }} />
-                    <span>{reason}</span>
-                  </div>
-                )}
-                <AlbumAiReviewBlock album={album} aiEnabled={aiEnabled} mode="short" />
-              </div>
-            ) : (
-              quoteText && <p className="clean-ai-quote">{quoteText}</p>
-            )}
+            <AlbumNotes album={album} reason={reason} full />
 
             <div className="clean-card-links-row">
               <SourceReviewLinks album={album} compact />
               <ListenPlatformBar album={album} compact={false} />
             </div>
 
-            <div className="flex flex-col gap-2 border-y border-border py-2.5">
-              <div className="listen-pills" role="group" aria-label="收听反馈">
-                {album.excluded || currentStatus === 'skipped' ? (
-                  <button
-                    type="button"
-                    className="listen-pill"
-                    disabled={busyKey === `exclude-${album.id}` || busyKey === `status-${album.id}`}
-                    onClick={() => {
-                      if (album.excluded) onToggleExclude(album);
-                      else onStatus(album, 'unheard', { recommendationSetId, slotType });
-                    }}
-                  >
-                    <span className="inline-flex items-center gap-1">
-                      <RotateCcw size={11} />
-                      <span>{album.excluded ? '恢复显示' : '恢复（曾跳过）'}</span>
-                    </span>
-                  </button>
-                ) : (
-                  FEEDBACK_BUTTONS.map((fb) => {
-                    const active = currentStatus === fb.id;
-                    return (
-                      <button
-                        key={fb.id}
-                        type="button"
-                        className={`listen-pill ${active ? 'is-active' : ''} ${fb.id === 'disliked' ? 'is-negative-pill' : ''}`.trim()}
-                        disabled={busyKey === `status-${album.id}`}
-                        onClick={() => handleFeedbackClick(fb)}
-                      >
-                        {fb.label}
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-
-              {showReasonPicker && currentStatus === 'disliked' && !album.excluded && (
-                <div className="dislike-reason-bar">
-                  <div className="flex flex-1 flex-wrap gap-1.5">
-                    {REASON_TAGS.map((rt) => {
-                      const active = selectedReasons.includes(rt.id);
-                      return (
-                        <button
-                          key={rt.id}
-                          type="button"
-                          className={`reason-chip-btn ${active ? 'is-active' : ''}`}
-                          disabled={busyKey === `status-${album.id}`}
-                          onClick={() => toggleReasonTag(rt.id)}
-                        >
-                          {rt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div className="album-feedback-actions">
-                    <button
-                      type="button"
-                      className="listen-pill"
-                      onClick={() => {
-                        setShowReasonPicker(false);
-                        onStatus(album, 'skipped', { recommendationSetId, slotType });
-                      }}
-                    >
-                      <FastForward size={11} />
-                      <span>仅跳过</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="listen-pill"
-                      onClick={() => {
-                        setShowReasonPicker(false);
-                        onToggleExclude(album);
-                      }}
-                    >
-                      <EyeOff size={11} />
-                      <span>永久隐藏</span>
-                    </button>
-                  </div>
-                </div>
-              )}
+            <div className="border-y border-border py-2.5">
+              <AlbumFeedback
+                album={album}
+                busyKey={busyKey}
+                recommendationSetId={recommendationSetId}
+                slotType={slotType}
+                onStatus={onStatus}
+                onToggleExclude={onToggleExclude}
+                onDismiss={onDismiss}
+              />
             </div>
 
             <CrossSourceSpec album={album} />

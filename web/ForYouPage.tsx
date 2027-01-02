@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, ChevronDown, ChevronUp, ExternalLink, RefreshCw, Sparkles } from 'lucide-react';
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from '@/components/ui/select';
-import type { PersonalOverview } from '../shared/personal';
+import type { DismissReason, PersonalOverview } from '../shared/personal';
 import type { Album, ConnectionStatus, ListeningStatus, PatrolHealthSummary, Playlist, WeeklyCheckupState } from '../shared/types';
 import { AlbumCard, type StatusUpdateOptions } from './AlbumCard';
 import { AlbumInspector } from './AlbumInspector';
+import { pickReason } from './AlbumNotes';
 import { useAlbumKeyboardNav, useIsWideDesktop } from './useAlbumKeyboardNav';
 
 export type NavPage = 'foryou' | 'albums' | 'playlists' | 'settings';
@@ -23,8 +24,19 @@ interface Props {
   onAlbumUpdated: (album: Album) => void;
   onStatus: (album: Album, status: ListeningStatus, opts?: StatusUpdateOptions) => void;
   onToggleExclude: (album: Album) => void;
+  onDismiss: (albums: Album[], reason: DismissReason) => Promise<void>;
+  leavingIds: ReadonlySet<string>;
   onPersonalUpdated: () => Promise<void>;
   go: (page: NavPage, tab?: SettingsTab) => void;
+}
+
+function LeavingSlot() {
+  return (
+    <div className="clean-album-card is-leaving-slot" role="status">
+      <RefreshCw size={14} className="spin" aria-hidden="true" />
+      <span>正在换一张新的…</span>
+    </div>
+  );
 }
 
 export function ForYouPage({
@@ -40,6 +52,8 @@ export function ForYouPage({
   onAlbumUpdated,
   onStatus,
   onToggleExclude,
+  onDismiss,
+  leavingIds,
   onPersonalUpdated,
   go
 }: Props) {
@@ -49,9 +63,10 @@ export function ForYouPage({
   const [inspectedId, setInspectedId] = useState<string | null>(null);
   const isWide = useIsWideDesktop(1120);
   const autoGenAttemptedRef = useRef(false);
+  const picksRef = useRef<HTMLElement>(null);
 
   const selectedAlbums = albums.filter((a) => !a.excluded && a.decision?.status === 'selected');
-  const activeSelected = selectedAlbums.filter((a) => !['disliked', 'skipped'].includes(a.listeningStatus ?? 'unheard'));
+  const activeSelected = selectedAlbums.filter((a) => (a.listeningStatus ?? 'unheard') === 'unheard');
   const latestSet = personal?.recommendations[0];
   const profile = personal?.profile;
   const persona = personal?.persona ?? latestSet?.persona ?? null;
@@ -71,6 +86,11 @@ export function ForYouPage({
   const activePlaylist = playlists.find((p) => p.month === currentMonth) ?? playlists[0] ?? null;
 
   const liveById = useMemo(() => new Map(albums.map((a) => [a.id, a])), [albums]);
+  // The picks arrive more often than the whole library, so they know better whether there is an excerpt.
+  const withLiveState = useCallback((album: Album): Album => {
+    const live = liveById.get(album.id);
+    return live ? { ...live, noPreview: album.noPreview } : album;
+  }, [liveById]);
   const normalizedMaxScore = (a: Album): number => {
     const scores = a.sources
       .filter((s) => s.status === 'ok' && s.score !== null && s.scale > 0)
@@ -83,18 +103,17 @@ export function ForYouPage({
       latestSet
         ? latestSet.items
             .map((item) => {
-              const album = liveById.get(item.album.id) ?? item.album;
+              const album = withLiveState(item.album);
               const liveFit = fitScores?.[album.id]?.score;
               const fitScore = typeof liveFit === 'number' ? liveFit : item.matchIndex;
               return {
                 album,
                 slotType: item.slotType,
+                discovery: item.discovery,
                 rank: item.rank,
                 fitScore,
                 fitTier: fitScores?.[album.id]?.tier,
-                sparseEvidence: fitScores?.[album.id]?.sparseEvidence,
-                evidenceConfidence: fitScores?.[album.id]?.evidenceConfidence,
-                reason: item.reasons.find((r) => !/^(?:AOTY|RYM|Pitchfork|公开口碑)/.test(r)) ?? item.reasons[0]
+                reason: pickReason(item.reasons)
               };
             })
             .filter((x) => !x.album.excluded)
@@ -104,11 +123,10 @@ export function ForYouPage({
             .map((album, idx) => ({
               album,
               slotType: 'preference' as const,
+              discovery: false,
               rank: idx + 1,
               fitScore: fitScores?.[album.id]?.score,
               fitTier: fitScores?.[album.id]?.tier,
-              sparseEvidence: fitScores?.[album.id]?.sparseEvidence,
-              evidenceConfidence: fitScores?.[album.id]?.evidenceConfidence,
               reason: undefined
             }));
 
@@ -137,20 +155,19 @@ export function ForYouPage({
       }
       return (b.fitScore ?? 0) - (a.fitScore ?? 0) || a.rank - b.rank;
     });
-  }, [latestSet, liveById, fitScores, activeSelected, sortBy]);
+  }, [latestSet, withLiveState, fitScores, activeSelected, sortBy]);
 
   const weeklyIds = useMemo(() => new Set(weeklyItems.map((x) => x.album.id)), [weeklyItems]);
-  const moreAlbums = useMemo(
+  const moreItems = useMemo(
     () =>
-      [...activeSelected]
-        .filter((a) => !weeklyIds.has(a.id))
-        .sort(
-          (a, b) =>
-            (fitScores?.[b.id]?.score ?? 0) - (fitScores?.[a.id]?.score ?? 0) ||
-            (b.releaseDate || '').localeCompare(a.releaseDate || '')
-        )
-        .slice(0, 6),
-    [activeSelected, weeklyIds, fitScores]
+      (personal?.upNext ?? [])
+        .map((item) => ({
+          album: withLiveState(item.album),
+          discovery: item.discovery,
+          reason: pickReason(item.reasons)
+        }))
+        .filter(({ album }) => !album.excluded && !weeklyIds.has(album.id)),
+    [personal?.upNext, withLiveState, weeklyIds]
   );
 
   const allEntries = useMemo(
@@ -162,33 +179,54 @@ export function ForYouPage({
         reason: x.reason,
         fitScore: x.fitScore
       })),
-      ...moreAlbums.map((album) => ({
+      ...moreItems.map(({ album, reason }) => ({
         album,
         slotType: undefined,
         recommendationSetId: undefined,
-        reason: undefined,
+        reason,
         fitScore: fitScores?.[album.id]?.score
       }))
     ],
-    [weeklyItems, moreAlbums, latestSet?.id, fitScores]
+    [weeklyItems, moreItems, latestSet?.id, fitScores]
   );
   const entryMap = useMemo(() => new Map(allEntries.map((e) => [e.album.id, e])), [allEntries]);
   const allAlbumIds = useMemo(() => allEntries.map((e) => e.album.id), [allEntries]);
 
   const toggleQuickStatus = useCallback(
-    (id: string, target: 'liked' | 'saved' | 'listened' | 'disliked') => {
+    (id: string, target: 'liked' | 'saved' | 'listened') => {
       const entry = entryMap.get(id);
       if (!entry) return;
       const cur = entry.album.listeningStatus ?? 'unheard';
       const next: ListeningStatus = cur === target ? 'unheard' : target;
       onStatus(entry.album, next, {
-        ...(next === 'liked' ? { reaction: 'liked' as const } : next === 'disliked' ? { reaction: 'disliked' as const } : {}),
+        ...(next === 'liked' ? { reaction: 'liked' as const } : {}),
         recommendationSetId: entry.recommendationSetId,
         slotType: entry.slotType
       });
     },
     [entryMap, onStatus]
   );
+
+  const dismissOne = useCallback(
+    (album: Album) => {
+      const idx = allEntries.findIndex((e) => e.album.id === album.id);
+      // Keep the detail panel open on the next album instead of closing it.
+      setInspectedId((cur) => (cur === album.id ? (allEntries[idx + 1] ?? allEntries[idx - 1])?.album.id ?? null : cur));
+      void onDismiss([album], 'not_interested');
+    },
+    [allEntries, onDismiss]
+  );
+
+  const showNewPage = async () => {
+    setRefreshing(true);
+    setInspectedId(null);
+    try {
+      await onDismiss(allEntries.map((e) => e.album), 'new_page');
+      picksRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   const handleInspectById = useCallback(
     (id: string) => {
@@ -207,7 +245,10 @@ export function ForYouPage({
     onLike: (id) => toggleQuickStatus(id, 'liked'),
     onSave: (id) => toggleQuickStatus(id, 'saved'),
     onListened: (id) => toggleQuickStatus(id, 'listened'),
-    onDislike: (id) => toggleQuickStatus(id, 'disliked'),
+    onDismiss: (id) => {
+      const album = entryMap.get(id)?.album;
+      if (album && !leavingIds.has(id)) dismissOne(album);
+    },
     onInspect: handleInspectById,
     onEscape: () => {
       if (inspectedId) {
@@ -464,21 +505,21 @@ export function ForYouPage({
       </section>
 
       {/* Weekly Picks */}
-      <section aria-labelledby="weekly-picks-heading" style={{ marginBottom: 'var(--sp-10)' }}>
+      <section ref={picksRef} aria-labelledby="weekly-picks-heading" style={{ marginBottom: 'var(--sp-10)', scrollMarginTop: '16px' }}>
         <div className="section-bar">
           <div className="od-cluster" style={{ '--od-gap': '12px' } as React.CSSProperties}>
             <h2 id="weekly-picks-heading" className="cjk-heading" style={{ fontSize: 'var(--text-h2)' }}>
-              本周精选
+              今天的推荐
             </h2>
             {weeklyItems.length > 0 && (
               <span className="clean-genre-chip mono-num">
-                核心 {weeklyPrefCount} · 探索 {weeklyExploreCount}
+                {weeklyPrefCount > 0 ? `核心 ${weeklyPrefCount} · ` : ''}探索 {weeklyExploreCount}
                 {latestSet?.engine === 'ai' ? ' · AI' : ''}
               </span>
             )}
             {weeklyItems.length > 0 && (
               <span className="kb-hint-bar" aria-hidden="true">
-                快捷键：J / K 切换 · L 喜欢 · S 想听 · E 已听 · Enter 详情
+                快捷键：J / K 切换 · P 试听 · L 喜欢 · S 想听 · E 已听 · N 不感兴趣 · Enter 详情
               </span>
             )}
           </div>
@@ -509,20 +550,16 @@ export function ForYouPage({
                 </SelectPopup>
               </Select>
             )}
-            {activeSelected.length > 0 && (
+            {latestSet && allEntries.length > 0 && (
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
                 disabled={refreshing || !!busy}
-                onClick={() => {
-                  setRefreshing(true);
-                  void request('/recommendations/generate', {})
-                    .then(() => onPersonalUpdated())
-                    .finally(() => setRefreshing(false));
-                }}
+                title="这一页没表态的专辑不再出现，全部换成新的"
+                onClick={() => void showNewPage()}
               >
                 <RefreshCw size={13} className={refreshing ? 'spin' : undefined} />
-                <span>{refreshing ? '更新中…' : '换一批'}</span>
+                <span>{refreshing ? '正在换…' : '换一批'}</span>
               </button>
             )}
           </div>
@@ -530,17 +567,18 @@ export function ForYouPage({
 
         {weeklyItems.length > 0 ? (
           <div className="clean-card-grid">
-            {weeklyItems.map(({ album, slotType, reason, fitScore, fitTier, sparseEvidence, evidenceConfidence }) => (
+            {weeklyItems.map(({ album, slotType, discovery, reason, fitScore, fitTier }) => leavingIds.has(album.id) ? (
+              <LeavingSlot key={album.id} />
+            ) : (
               <AlbumCard
                 key={album.id}
                 album={album}
                 slotType={slotType}
+                discovery={discovery}
                 recommendationSetId={latestSet?.id}
                 reason={reason}
                 fitScore={fitScore}
                 fitTier={fitTier}
-                sparseEvidence={sparseEvidence}
-                evidenceConfidence={evidenceConfidence}
                 aiEnabled={personal?.aiEnabled}
                 busyKey={busy}
                 isFocused={focusedId === album.id}
@@ -550,13 +588,14 @@ export function ForYouPage({
                 onAlbumUpdated={onAlbumUpdated}
                 onStatus={onStatus}
                 onToggleExclude={onToggleExclude}
+                onDismiss={dismissOne}
               />
             ))}
           </div>
         ) : !showOnboarding ? (
           <div className="editorial-panel" style={{ textAlign: 'center', padding: 'var(--sp-8)' }}>
             <p className="field-hint" style={{ fontSize: 'var(--text-sm)', marginBottom: '12px' }}>
-              暂无新的待听高分新专，浏览或等待服务端每日自动巡检或手动浏览收录后会自动更新。
+              没听过的新专都看完了。每天巡检到新专辑后，会自动补到这里；看过没表态的，还在「全部新专」里。
             </p>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => go('albums')}>
               <span>查看全部新专</span>
@@ -566,27 +605,29 @@ export function ForYouPage({
         ) : null}
       </section>
 
-      {moreAlbums.length > 0 && (
+      {moreItems.length > 0 && (
         <section aria-labelledby="more-albums-heading">
           <div className="section-bar">
             <h2 id="more-albums-heading" className="cjk-heading" style={{ fontSize: 'var(--text-h2)' }}>
-              更多入选新专
+              更多没听过的新专
             </h2>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => go('albums')}>
-              <span>查看全部（{selectedAlbums.length}）</span>
+              <span>查看全部</span>
               <ArrowRight size={14} />
             </button>
           </div>
 
           <div className="clean-card-grid">
-            {moreAlbums.map((album) => (
+            {moreItems.map(({ album, discovery, reason }) => leavingIds.has(album.id) ? (
+              <LeavingSlot key={album.id} />
+            ) : (
               <AlbumCard
                 key={album.id}
                 album={album}
+                discovery={discovery}
+                reason={reason}
                 fitScore={fitScores?.[album.id]?.score}
                 fitTier={fitScores?.[album.id]?.tier}
-                sparseEvidence={fitScores?.[album.id]?.sparseEvidence}
-                evidenceConfidence={fitScores?.[album.id]?.evidenceConfidence}
                 aiEnabled={personal?.aiEnabled}
                 busyKey={busy}
                 isFocused={focusedId === album.id}
@@ -596,9 +637,19 @@ export function ForYouPage({
                 onAlbumUpdated={onAlbumUpdated}
                 onStatus={onStatus}
                 onToggleExclude={onToggleExclude}
+                onDismiss={dismissOne}
               />
             ))}
           </div>
+
+          {latestSet && (
+            <div className="load-more-bar">
+              <button type="button" className="btn btn-primary" disabled={refreshing || !!busy} onClick={() => void showNewPage()}>
+                <RefreshCw size={14} className={refreshing ? 'spin' : undefined} />
+                <span>{refreshing ? '正在换…' : '都不感兴趣，换一批'}</span>
+              </button>
+            </div>
+          )}
         </section>
       )}
 
@@ -618,6 +669,7 @@ export function ForYouPage({
           onAlbumUpdated={onAlbumUpdated}
           onStatus={onStatus}
           onToggleExclude={onToggleExclude}
+          onDismiss={dismissOne}
           onPrev={() => inspectedIdx > 0 && setInspectedId(allEntries[inspectedIdx - 1]!.album.id)}
           onNext={() => inspectedIdx < allEntries.length - 1 && setInspectedId(allEntries[inspectedIdx + 1]!.album.id)}
           onClose={() => setInspectedId(null)}

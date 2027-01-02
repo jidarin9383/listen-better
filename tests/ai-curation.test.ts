@@ -1737,6 +1737,44 @@ it('excludes failed source descriptors even when they also exist in the album ag
   }
 });
 
+it('writes the notes for the next albums first and leaves answered albums alone', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-review-upcoming-'));
+  const store = new Store(dir);
+  const queue = new ReviewQueue();
+  const evidence = { detailCaptured: true, descriptors: ['sparse'] };
+  const [first, next, heard] = ['First', 'Next', 'Heard'].map((name) => makeAlbum(`${name} Artist`, `${name} Album`, ['Ambient'], evidence)) as [Album, Album, Album];
+  const written: string[] = [];
+  const client: LlmClient = {
+    completeJson: async ({ user, schema }) => {
+      const { album } = JSON.parse(user);
+      written.push(album.title);
+      return schema.parse({
+        shortReview: '安静稀疏的氛围音乐，声音留得很空。',
+        longReview: '【声音质地】原页描述词指出了专辑的疏朗质感，这构成了输入对声音的具体描述，也是本条提炼的依据。'
+      });
+    },
+    checkConnection: async () => { throw new Error('Unexpected connection check'); }
+  };
+  try {
+    saveAiSettings(store, { ...DEFAULT_AI_SETTINGS, enabled: true });
+    store.saveAlbums([first, next, heard]);
+    await generateAlbumAiReview(store, heard, client);
+    // The note was written for older evidence, but the album has been listened to since.
+    store.database.prepare("UPDATE album_reviews_ai SET evidence_hash = 'old'").run();
+    store.saveAlbums([first, next, { ...heard, listeningStatus: 'listened' }]);
+    written.length = 0;
+    queue.enqueueSelected(store, client);
+    queue.enqueueUpcoming(store, client, [next]);
+    await vi.waitFor(() => expect(readAiReviewsMap(store).size).toBe(3));
+    await queue.stop();
+    expect(written).toEqual([first.title, next.title]);
+  } finally {
+    await queue.stop();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it('warns and processes the next queued review after generation fails', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'relay-review-queue-failure-'));
   const store = new Store(dir);

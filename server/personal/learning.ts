@@ -12,6 +12,9 @@ import { normalizeIdentity } from '../sources/parsers.js';
 
 export const LEARNING_RESET_KEY = 'learning-reset-at';
 
+/** Context of albums passed over together by asking for a new page. */
+export const PASSED_PAGE_CONTEXT = 'passed-page';
+
 export const DEFAULT_TASTE_WEIGHTS: TasteModelWeights = {
   wArtist: 1.0,
   wGenre: 1.0,
@@ -126,7 +129,7 @@ export function computeTasteModel(store: Store, now = new Date()): TasteLearning
               reason_tags_json, source_tags_json, recommendation_set_id, slot_type,
               candidate_id, queue_state, reaction, weight, action_at, observed_at
        FROM preference_signals
-       WHERE source IN ('in-app', 'legacy-migration')
+       WHERE source IN ('in-app', 'legacy-migration') AND context IS NOT '${PASSED_PAGE_CONTEXT}'
        ORDER BY rowid ASC`
     )
     .all() as unknown as LabeledSignalRow[];

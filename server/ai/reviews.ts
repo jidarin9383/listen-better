@@ -362,6 +362,13 @@ export async function generateAlbumAiReview(
   return review;
 }
 
+function needsReview(album: Album, review: AlbumAiReview | undefined): boolean {
+  if (!review) return true;
+  // Once an album is answered its note has done its job.
+  if (!['unheard', 'saved'].includes(album.listeningStatus ?? 'unheard')) return false;
+  return review.evidenceHash !== computeAlbumEvidenceHash(album) || review.sonicExtractHash !== computeSonicExtractionHash(album);
+}
+
 export interface ReviewEnqueueResult {
   queuedCount: number;
   totalSelected: number;
@@ -393,24 +400,27 @@ export class ReviewQueue {
       .sort((a, b) => (b.releaseDate || '').localeCompare(a.releaseDate || ''))
       .slice(0, 8);
 
-    const eligible = [...eligibleSelected, ...eligibleEditorialPending];
-    let queuedCount = 0;
-    for (const album of eligible) {
-      const cached = existingReviews.get(album.id);
-      const hash = computeAlbumEvidenceHash(album);
-      if (cached && cached.evidenceHash === hash && cached.sonicExtractHash === computeSonicExtractionHash(album)) continue;
-      if (!this.pendingIds.includes(album.id)) {
-        this.pendingIds.push(album.id);
-        queuedCount++;
-      }
-    }
+    const missing = [...eligibleSelected, ...eligibleEditorialPending]
+      .filter((album) => needsReview(album, existingReviews.get(album.id)) && !this.pendingIds.includes(album.id));
+    this.pendingIds.push(...missing.map(({ id }) => id));
     this.kick(store, client);
     return {
-      queuedCount,
+      queuedCount: missing.length,
       totalSelected: selected.length,
       eligibleCount: eligibleSelected.length,
       skippedNoEvidenceCount: selected.length - eligibleSelected.length
     };
+  }
+
+  /** Puts the albums the user sees next ahead of everything else, in the order they will appear. */
+  enqueueUpcoming(store: Store, client: LlmClient, albums: Album[]): void {
+    if (this.closed) return;
+    const existingReviews = readAiReviewsMap(store);
+    const ids = albums
+      .filter((album) => hasAlbumReviewEvidence(album) && needsReview(album, existingReviews.get(album.id)))
+      .map(({ id }) => id);
+    this.pendingIds = [...ids, ...this.pendingIds.filter((id) => !ids.includes(id))];
+    this.kick(store, client);
   }
 
   private kick(store: Store, client: LlmClient): void {

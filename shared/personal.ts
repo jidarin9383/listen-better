@@ -206,6 +206,8 @@ export interface AlbumFitSummary {
 
 export interface RecommendationItem {
   rank: number;
+  /** Praised, but by too few sources to be admitted yet. */
+  discovery?: boolean;
   album: Album;
   slotType: 'preference' | 'exploration';
   matchIndex: number;
@@ -288,12 +290,26 @@ export interface TasteCalibrationResponse {
   anchors: CalibrationAnchorAlbum[];
 }
 
+/** One album the user does not care for, or a whole page they want replaced. */
+export type DismissReason = 'not_interested' | 'new_page';
+
+export interface DismissResult {
+  recommendation: RecommendationSet | null;
+  upNext: RecommendationItem[];
+  /** Every album whose listening status changed. */
+  albums: Album[];
+  /** Present when the action can still be taken back. */
+  undoToken?: string;
+}
+
 export interface PersonalOverview {
   calibration?: TasteCalibrationConfig | null;
   neteaseSync?: NeteaseSyncStatus | null;
   profile: TasteProfile;
   batches: ImportBatchSummary[];
   recommendations: RecommendationSet[];
+  /** Unheard albums that come after the current picks. */
+  upNext?: RecommendationItem[];
   artistMetadata: ArtistGenreSummary[];
   corroborationQueue: CorroborationItem[];
   persona?: TastePersona | null;
