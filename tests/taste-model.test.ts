@@ -255,6 +255,42 @@ describe('similar artists', () => {
     expect(await refreshSimilarArtists(store, { ...options(fail), now: new Date(later.getTime() + 25 * 3_600_000) })).toMatchObject({ looked: 1 });
   });
 
+  it('asks MusicBrainz again while it is busy, and gives up after six tries', async () => {
+    store.saveAlbums([makeAlbum('Portishead', 'Third', [])]);
+    let busy = 5;
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => !String(input).includes('musicbrainz.org')
+      ? json([{ name: 'Massive Attack', score: 9 }])
+      : busy-- > 0 ? json({}, 503) : json({ artists: [{ id: MBID, name: 'Portishead', score: 100 }] }));
+    expect(await refreshSimilarArtists(store, options(fetchImpl))).toEqual({ looked: 1, resolved: 1, failed: 0 });
+    expect(fetchImpl).toHaveBeenCalledTimes(7);
+
+    store.saveAlbums([makeAlbum('Tricky', 'Maxinquaye', [])]);
+    const down = vi.fn<typeof fetch>(async () => json({}, 503));
+    expect(await refreshSimilarArtists(store, options(down))).toEqual({ looked: 1, resolved: 0, failed: 1 });
+    expect(down).toHaveBeenCalledTimes(6);
+  });
+
+  it('does not repeat other errors or wait out a long Retry-After', async () => {
+    for (const [artist, response] of [
+      ['Portishead', () => json({}, 400)],
+      ['Tricky', () => new Response(null, { status: 503, headers: { 'retry-after': '3600' } })]
+    ] as const) {
+      store.saveAlbums([makeAlbum(artist, 'Album', [])]);
+      const fetchImpl = vi.fn<typeof fetch>(async () => response());
+      expect(await refreshSimilarArtists(store, options(fetchImpl))).toMatchObject({ looked: 1, failed: 1 });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('stops retrying on shutdown and leaves the artist due', async () => {
+    store.saveAlbums([makeAlbum('Portishead', 'Third', [])]);
+    let stopped = false;
+    const fetchImpl = vi.fn<typeof fetch>(async () => { stopped = true; return json({}, 503); });
+    expect(await refreshSimilarArtists(store, { ...options(fetchImpl), isStopped: () => stopped })).toMatchObject({ resolved: 0, failed: 0 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(store.database.prepare('SELECT count(*) AS n FROM artist_similarity').get()).toEqual({ n: 0 });
+  });
+
   it('stops between lookups on shutdown', async () => {
     store.saveAlbums([makeAlbum('Portishead', 'Third', [])]);
     const fetchImpl = vi.fn<typeof fetch>();

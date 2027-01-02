@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { Store } from '../store.js';
 import { normalizeIdentity } from '../sources/parsers.js';
 import { fetchSafePublicJson } from '../sources/server-fetch.js';
@@ -9,6 +10,11 @@ const ALGORITHM = 'session_based_days_7500_session_300_contribution_5_threshold_
 const SIMILAR_URL = 'https://labs.api.listenbrainz.org/similar-artists/json';
 const MAX_SIMILAR = 60;
 const DAY_MS = 86_400_000;
+const DEFAULT_DELAY_MS = 1100;
+/** MusicBrainz often answers 503 when it is busy, several times in a row, so one or two tries are not enough. */
+const MAX_ATTEMPTS = 6;
+/** A longer Retry-After is a request to stay away, not to queue up. */
+const MAX_RETRY_AFTER_SECONDS = 30;
 /** How long each lookup result stays valid before it is tried again. */
 const REFRESH_DAYS: Record<string, number> = { ok: 60, empty: 30, not_found: 30, error: 1 };
 const MBID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -63,12 +69,23 @@ export function parseSimilarArtists(payload: unknown): SimilarArtist[] {
     .map(([norm, score]) => ({ norm, strength: Number(Math.sqrt(score / top).toFixed(4)) }));
 }
 
+/** Repeats a MusicBrainz request while the service is busy, waiting longer each time. */
+async function fetchWhenAvailable(url: string, options: SimilarArtistOptions): Promise<Response> {
+  const delayMs = options.delayMs ?? DEFAULT_DELAY_MS;
+  for (let attempt = 1; ; attempt++) {
+    const response = await fetchMusicBrainz(options.fetchImpl ?? fetch, url, delayMs, USER_AGENT);
+    if (response.status !== 503 || attempt >= MAX_ATTEMPTS || options.isStopped?.()) return response;
+    const retryAfter = Number(response.headers.get('retry-after')) || 0;
+    if (retryAfter > MAX_RETRY_AFTER_SECONDS) return response;
+    await response.body?.cancel();
+    await sleep(Math.max(attempt * delayMs, retryAfter * 1000));
+    if (options.isStopped?.()) return response;
+  }
+}
+
 async function findArtistMbid(name: string, norm: string, options: SimilarArtistOptions): Promise<string | null> {
   const query = encodeURIComponent(`artist:"${name.replace(/["\\]/g, ' ')}"`);
-  const response = await fetchMusicBrainz(
-    options.fetchImpl ?? fetch, `https://musicbrainz.org/ws/2/artist?query=${query}&fmt=json&limit=3`,
-    options.delayMs ?? 1100, USER_AGENT
-  );
+  const response = await fetchWhenAvailable(`https://musicbrainz.org/ws/2/artist?query=${query}&fmt=json&limit=3`, options);
   if (!response.ok) throw new Error(`MusicBrainz HTTP ${response.status}`);
   const payload = await response.json() as { artists?: { id?: unknown; name?: unknown; score?: unknown }[] };
   const exact = (payload.artists ?? []).filter((artist) =>
@@ -131,6 +148,8 @@ export async function refreshSimilarArtists(
       save.run(norm, name, mbid, similar.length ? 'ok' : 'empty', JSON.stringify(similar), now.toISOString());
       if (similar.length) summary.resolved++;
     } catch (error) {
+      // An interrupted lookup says nothing about the artist, so leave it due.
+      if (options.isStopped?.()) break;
       summary.failed++;
       save.run(norm, name, mbid, 'error', '[]', now.toISOString());
       if (summary.failed >= 5 && summary.resolved === 0) {
