@@ -434,6 +434,21 @@ export class PatrolService {
     return out;
   }
 
+  /** Review pages whose latest server attempt failed; the browser's daily run opens them instead. */
+  getBrowserRelayUrls(now = new Date()): string[] {
+    const timezone = this.store.settings().schedule.timezone;
+    const today = todayInTimezone(timezone, now);
+    const failedUrls = new Set(this.extension.state().reports
+      .filter(({ channel, state }) => channel === 'server' && state !== 'ok')
+      .map(({ url }) => url));
+    return this.listTargets()
+      .filter((target) => target.enabled && target.transport === 'server' &&
+        DETAIL_BACKFILL_ORDER.includes(target.sourceId) &&
+        !isOnDate(effectiveLastSuccessAt(target), today, timezone))
+      .map(({ url }) => resolveTarget(url, now))
+      .filter((url) => failedUrls.has(url));
+  }
+
   findTargetForUrl(rawUrl: string): PatrolTarget | undefined {
     let incoming: URL;
     try {
@@ -578,6 +593,10 @@ export class PatrolService {
       incoming = new URL(pageUrl);
     } catch {
       return;
+    }
+    // Cloudflare appends its own parameters after the user passes a check.
+    for (const key of [...incoming.searchParams.keys()]) {
+      if (key.startsWith('__cf_')) incoming.searchParams.delete(key);
     }
     const cleanIncoming = `${incoming.origin}${incoming.pathname}${incoming.search}`;
     const idx = targets.findIndex((t) => {

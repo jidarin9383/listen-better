@@ -57,10 +57,23 @@ const formatRymDateRange = (now: Date, days: number): string => {
   return `${start}-${end}`;
 };
 
+/** Year charts are almost empty right after New Year, so January and February still use the previous year. */
+const chartYear=(now:Date):number=>now.getFullYear()-(now.getMonth()<2?1:0);
+
 export const resolveTarget=(template:string,now=new Date())=>template
-  .replaceAll('{year}',String(now.getFullYear()))
+  .replaceAll('{year}',String(chartYear(now)))
   .replaceAll('{recent45d}',formatRymDateRange(now,45))
   .replaceAll('{recent30d}',formatRymDateRange(now,30));
+
+const BROWSER_CHARTS = [
+  { source: 'rym', label: 'RYM 近 45 天 Top 榜', url: 'https://rateyourmusic.com/charts/top/album/{recent45d}/' },
+  { source: 'aoty', label: 'AOTY Must Hear 近期精选', url: 'https://www.albumoftheyear.org/must-hear/' },
+  { source: 'aoty', label: 'AOTY 年度用户高分榜', url: 'https://www.albumoftheyear.org/ratings/user-highest-rated/lp/{year}/' }
+] as const;
+
+/** Charts that refuse server requests and therefore need the user's own browser. */
+export const browserChartTargets = (settings: Settings): string[] =>
+  BROWSER_CHARTS.filter(({ source }) => settings.sources[source]).map(({ url }) => url);
 
 export function buildWeeklyCheckup({
  albums, settings, reports, corroborationItems, directUrlMap, isRecent, now = new Date()
@@ -95,20 +108,9 @@ export function buildWeeklyCheckup({
   }
  }
 
- const chartTargets: WeeklyCheckupItem[] = [];
- if (settings.sources.rym) {
-  chartTargets.push({
-   source: 'rym', kind: 'chart', label: 'RYM 近 45 天 Top 榜',
-   url: resolveTarget('https://rateyourmusic.com/charts/top/album/{recent45d}/', now)
-  });
- }
- if (settings.sources.aoty) {
-  chartTargets.push(
-   { source: 'aoty', kind: 'chart', label: 'AOTY Must Hear 近期精选', url: 'https://www.albumoftheyear.org/must-hear/' },
-   { source: 'aoty', kind: 'chart', label: 'AOTY 年度用户高分榜',
-    url: resolveTarget('https://www.albumoftheyear.org/ratings/user-highest-rated/lp/{year}/', now) }
-  );
- }
+ const chartTargets: WeeklyCheckupItem[] = BROWSER_CHARTS
+  .filter(({ source }) => settings.sources[source])
+  .map(({ source, label, url }) => ({ source, kind: 'chart', label, url: resolveTarget(url, now) }));
 
  const detailCap = Math.min(7, maxPages - chartTargets.length);
  const detailCandidates: { target: WeeklyCheckupItem; score: number; exploratory: boolean }[] = [];
@@ -305,14 +307,14 @@ export class ExtensionService {
   });
  }
  /** Resolved targets handed to the extension; the server is the single source of truth. */
- config(albums?:Album[], options?: { customOrigins?: Set<string>; priorityAlbumIds?: Set<string>; weeklyCheckup?: WeeklyCheckupState }){
+ config(albums?:Album[], options?: { customOrigins?: Set<string>; priorityAlbumIds?: Set<string>; weeklyCheckup?: WeeklyCheckupState; relayTargets?: string[] }){
   const refresh=this.refresh();
   const customOrigins=options?.customOrigins;
   const resolved={
    refresh:{
     enabled:refresh.enabled,
     hour:refresh.hour,
-    targets:refresh.targets.map(t=>resolveTarget(t)).filter(t=>capturableSource(t,customOrigins)!==null)
+    targets:[...new Set([...refresh.targets.map(t=>resolveTarget(t)),...(options?.relayTargets??[])])].filter(t=>capturableSource(t,customOrigins)!==null)
    }
   } as {
    refresh:{enabled:boolean;hour:number;targets:string[]};

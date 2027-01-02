@@ -22,7 +22,7 @@ import { parseCustomCapturedPage } from './sources/custom-parser.js';
 import { getSourceDefinition } from './sources/registry.js';
 import { PatrolService } from './patrol.js';
 import { SERVER_FETCH_SOURCES, EXTENSION_ONLY_MESSAGE } from './sources/index.js';
-import { ExtensionService, EXTENSION_PREFIX, MAX_REFRESH_TARGETS, buildWeeklyCheckup, capturableSource, resolveTarget } from './extension.js';
+import { browserChartTargets, ExtensionService, EXTENSION_PREFIX, MAX_REFRESH_TARGETS, buildWeeklyCheckup, capturableSource, resolveTarget } from './extension.js';
 import { isDirectlyLoadableCover, resolvePublicCover } from './covers.js';
 import { buildListenLinks, readListenLinksCacheMap, resolveAlbumListenLinks } from './links.js';
 import { DefaultLlmClient, getAiApiKey, getAiSettings, saveAiSettings, type LlmClient } from './ai/client.js';
@@ -722,8 +722,10 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   const customOrigins=patrol.getCustomExtensionOrigins();
   const invalid=parsed.data.targets.find(t=>capturableSource(resolveTarget(t),customOrigins)===null);
   if(invalid)return reply.code(400).send({error:`不支持的页面：${invalid}。请先在「巡检页面配置」注册自定义域名或使用受支持的内置音乐站点`});
-  extension.saveRefresh(parsed.data);
-  patrol.syncFromExtensionTargets(parsed.data.targets);
+  const {enabled,targets}=parsed.data;
+  const refresh={...parsed.data,targets:enabled&&!targets.length?browserChartTargets(store.settings()):targets};
+  extension.saveRefresh(refresh);
+  patrol.syncFromExtensionTargets(refresh.targets);
   return getAdminExtensionState();
  });
  // Extension side (bearer token, see onRequest hook).
@@ -731,7 +733,7 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   const version=req.headers['x-listen-better-extension']??req.headers['x-album-relay-extension'];
   extension.seen(typeof version==='string'?version:undefined);
   const albums=store.albums();
-  return extension.config(albums,{customOrigins:patrol.getCustomExtensionOrigins(),priorityAlbumIds:priorityAlbumIds(),weeklyCheckup:weeklyCheckup(albums)});
+  return extension.config(albums,{customOrigins:patrol.getCustomExtensionOrigins(),priorityAlbumIds:priorityAlbumIds(),weeklyCheckup:weeklyCheckup(albums),relayTargets:patrol.getBrowserRelayUrls()});
  });
  const extensionPage=z.object({url:z.string().url().max(2000),html:z.string().min(1).max(EXTENSION_BODY_LIMIT)});
  app.post('/api/ext/capture',{bodyLimit:EXTENSION_BODY_LIMIT},async(req,reply)=>{

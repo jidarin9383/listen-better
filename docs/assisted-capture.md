@@ -8,7 +8,7 @@ Listen Better saves ratings from an already-open RYM, AOTY, or Pitchfork page in
 2. Open a supported page in your everyday Chrome. You can use the **Open this year's chart / Latest reviews / Best New** or **Search RYM / AOTY / Pitchfork** links in the capture panel; they open new tabs. Supported pages are RYM album charts and release pages, AOTY user-score charts and album pages, and Pitchfork album review lists or single reviews. Complete any human check yourself.
 3. Once the page has loaded, the extension submits it. The toolbar badge shows `✓` (captured, or already captured within 30 minutes), `!` (verification needed) or `✗` (failed). Chart and Pitchfork review-list captures read at most 60 rows from the open page without following links.
 4. If a captured record differs slightly in release date or edition from an existing album, review it under **Capture history** and click **Confirm merge** (`确认合并`) only after confirming both refer to the same release.
-5. Daily patrol defaults to 10:00 Chrome local time. The extension opens up to six configured chart or review pages and can backfill pending album details. Pages are opened 30–75 seconds apart. A verification screen stops the run and remains open. The extension options provide **立即巡检一次** for all configured targets and **立即补抓详情页** for details only.
+5. Daily patrol is off by default because RYM and AOTY may ask for a human check. Turn on **每天自动更新榜单** in the source settings to open the RYM and AOTY charts once a day after the chosen hour (Chrome local time). Review lists that refused the server that day, such as Bandcamp Daily, are added to the same run. Pages are opened 30–75 seconds apart. A verification screen remains open for you, the rest of that site is skipped, and other sites continue. The extension options provide **立即巡检一次** for all configured targets and **立即补抓详情页** for details only.
 6. Open **为你推荐** to see refreshed recommendations or **全部新专** to browse selected releases. With a connected NetEase account and automatic sync enabled, eligible matches are added to the monthly playlist. **月度歌单 → 立即同步一次** starts a manual sync.
 
 The extension supplies all RYM, AOTY and Pitchfork page evidence. Server-side enrichment uses public catalog metadata and Wikidata to fill dates, formats, covers and source links when available.
@@ -29,7 +29,7 @@ Capture history is stored in SQLite alongside the library. The UI lists the late
 
 ## Current limits
 
-- Passive capture covers pages you open. Daily patrol covers up to six configured pages plus the configured detail batch.
+- Passive capture covers pages you open. Daily patrol covers the enabled browser pages plus review lists that refused the server.
 - Scheduled refresh needs the Mac and Chrome running. A day missed while Chrome was closed runs once after Chrome reopens past the configured hour.
 - Sync uses saved evidence within the seven-day browser capture freshness window.
 - Pitchfork search pages do not contain review scores; open `/reviews/albums/`, `/reviews/best/albums/`, or an individual `/reviews/albums/<slug>/` review page.

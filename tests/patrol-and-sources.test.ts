@@ -678,6 +678,54 @@ it('continues to the next server target after 403, 429 and timeout', async () =>
   });
 });
 
+it('hands a review page that refuses the server to the daily browser run until the server recovers', async () => {
+  const bandcampUrl = 'https://daily.bandcamp.com/album-of-the-day';
+  const day = (date: number, hour = 12) => new Date(Date.UTC(2027, 0, date, hour));
+  const fetchImpl = vi.fn<typeof fetch>(async (url) => new Response(
+    String(url) === bandcampUrl ? '<title>Client Challenge</title><p>Loading</p>' : doubanChart
+  ));
+  vi.useFakeTimers({ now: day(2), toFake: ['Date'] });
+  try {
+    await withPatrol(fetchImpl, async (patrol, _store, extension) => {
+      patrol.migrateToServerFirstTargets();
+      const run = (targetId: string, now: Date) => patrol.runServerPatrol({ targetId, now, detailBackfillLimit: 0 });
+      expect(patrol.getBrowserRelayUrls()).toEqual([]);
+      expect((await run('preset-bandcamp-daily', day(2))).results[0]).toMatchObject({ state: 'challenge' });
+      expect((await run('preset-douban', day(2))).results[0]).toMatchObject({ state: 'ok' });
+      const relayTargets = patrol.getBrowserRelayUrls();
+      expect(relayTargets).toEqual([bandcampUrl]);
+      expect(extension.config([], { relayTargets }).refresh.targets).toEqual([bandcampUrl]);
+
+      patrol.recordCaptureResult(bandcampUrl, 'ok', 'captured');
+      expect(patrol.getBrowserRelayUrls()).toEqual([]);
+      expect(patrol.getHealthSummary().failedToday).toEqual([]);
+      // The daily run may start before the first server attempt of the next day.
+      vi.setSystemTime(day(3, 2));
+      expect(patrol.getBrowserRelayUrls()).toEqual([bandcampUrl]);
+
+      fetchImpl.mockResolvedValueOnce(new Response(`<article class="list-article">
+        <a class="title" href="/album-of-the-day/night-atlas-glass-lake">Night Atlas, &ldquo;Glass Lake&rdquo;</a></article>`));
+      expect((await run('preset-bandcamp-daily', day(3, 3))).results[0]).toMatchObject({ state: 'ok', albums: 1 });
+      vi.setSystemTime(day(4));
+      expect(patrol.getBrowserRelayUrls()).toEqual([]);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('records a capture on its target when Cloudflare leaves its parameters in the address', async () => {
+  await withPatrol(vi.fn<typeof fetch>(), async (patrol) => {
+    const url = 'https://www.albumoftheyear.org/ratings/user-highest-rated/lp/2026/?p=2';
+    patrol.syncFromExtensionTargets([url]);
+    const state = () => patrol.listTargets().find((target) => target.url === url)?.lastState;
+    patrol.recordCaptureResult(url, 'challenge', 'verification needed');
+    expect(state()).toBe('challenge');
+    patrol.recordCaptureResult(`${url}&__cf_chl_tk=token-1`, 'ok', 'captured');
+    expect(state()).toBe('ok');
+  });
+});
+
 function rssTarget(id: string, overrides: Partial<PatrolTarget> = {}): PatrolTarget {
   return {
     id, sourceId: id, label: id, url: `https://feeds.example/${id}`, enabled: true,
