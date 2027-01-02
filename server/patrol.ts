@@ -586,13 +586,14 @@ export class PatrolService {
     return next;
   }
 
-  recordCaptureResult(pageUrl: string, state: 'ok' | 'challenge' | 'error', message: string): void {
+  /** Returns whether the page belongs to a patrol target. */
+  recordCaptureResult(pageUrl: string, state: 'ok' | 'challenge' | 'error', message: string): boolean {
     const targets = this.listTargets();
     let incoming: URL;
     try {
       incoming = new URL(pageUrl);
     } catch {
-      return;
+      return false;
     }
     // Cloudflare appends its own parameters after the user passes a check.
     for (const key of [...incoming.searchParams.keys()]) {
@@ -607,9 +608,10 @@ export class PatrolService {
         return false;
       }
     });
-    if (idx < 0) return;
+    if (idx < 0) return false;
     targets[idx] = captureStatus(targets[idx]!, state, message.slice(0, 180), new Date().toISOString());
     this.store.setValue(PATROL_TARGETS_KEY, JSON.stringify(targets));
+    return true;
   }
 
   runRssPatrol(options?: PatrolRunOptions): Promise<RssPatrolRunResult> {

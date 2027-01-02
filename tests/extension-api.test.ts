@@ -151,6 +151,24 @@ it('fills in the RYM and AOTY charts when the daily refresh is enabled without t
  }finally{await t.done();}
 });
 
+it('updates the chart status when the site adds unknown address parameters',async()=>{
+ const t=await setup();
+ try{
+  const headers={cookie:t.cookie};
+  await t.app.inject({method:'PUT',url:'/api/extension/refresh',headers,payload:{enabled:true,hour:10,targets:[]}});
+  const token=(await t.app.inject({method:'POST',url:'/api/extension/token',headers})).json().token as string;
+  const ext={authorization:`Bearer ${token}`};
+  const recent='https://rateyourmusic.com/charts/top/album/{recent45d}/';
+  const state=async()=>((await t.app.inject({url:'/api/patrol/targets',headers})).json().targets as {url:string;lastState?:string}[])
+   .find(target=>target.url===recent)?.lastState;
+  await t.app.inject({method:'POST',url:'/api/ext/report',headers:ext,payload:{source:'rym',state:'challenge',message:'verification needed',url:resolveTarget(recent)}});
+  expect(await state()).toBe('challenge');
+  const res=await t.app.inject({method:'POST',url:'/api/ext/capture',headers:ext,payload:{url:`${resolveTarget(recent)}?session=1`,html:rymChart}});
+  expect(res.json()).toMatchObject({status:'captured',receipt:{pageUrl:resolveTarget(recent)}});
+  expect(await state()).toBe('ok');
+ }finally{await t.done();}
+});
+
 it('keeps using the previous year charts until March',()=>{
  const chart='https://www.albumoftheyear.org/ratings/user-highest-rated/lp/{year}/';
  const year=(now:string)=>/\/lp\/(\d+)\//.exec(resolveTarget(chart,new Date(now)))?.[1];

@@ -757,7 +757,8 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
     extension.markCaptured(key);
     const msg=`收录 ${receipt.albums.length} 条评分证据，新增 ${receipt.added}、更新 ${receipt.updated}`;
     extension.report({source:name,state:'ok',message:msg,url:receipt.pageUrl,at});
-    patrol.recordCaptureResult(url,'ok',msg);
+    // Sites may add their own address parameters; the receipt holds the cleaned page address.
+    if(!patrol.recordCaptureResult(url,'ok',msg))patrol.recordCaptureResult(receipt.pageUrl,'ok',msg);
     if(automation){
      automation.scheduleAfterCapture();
     }else{

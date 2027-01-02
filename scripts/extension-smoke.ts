@@ -43,6 +43,8 @@ const waitFor=async<T>(fn:()=>Promise<T|undefined|null|false>,label:string,ms=15
 const dataDir=mkdtempSync(join(tmpdir(),'relay-ext-smoke-'));
 const extDir=mkdtempSync(join(tmpdir(),'relay-ext-build-'));
 const profile=mkdtempSync(join(tmpdir(),'relay-ext-profile-'));
+// Like production on 2027-01-02: the first AOTY page passes its automatic check only after about 30 seconds.
+const slowCheck=page('<p>Loading</p><script>setTimeout(()=>{document.cookie="checked=1;path=/";location.reload();},30000)</script>','Just a moment...');
 const clientChallenge=page('<p>Loading</p><script>setTimeout(()=>{document.cookie="passed=1";location.reload();},3000)</script>','Client Challenge');
 const app=await createApp({dataDir,scheduler:false,skipPatrolDns:true,patrolFetch:async()=>new Response(clientChallenge)});
 await app.listen({host:'127.0.0.1',port:0});
@@ -69,7 +71,8 @@ const pages = new Map([
 const fixtureHits:string[]=[];
 const fixtures=createServer({key:readFileSync(keyPath),cert:readFileSync(certPath)},(req,res)=>{
  const url=`https://${req.headers.host}${req.url}`;fixtureHits.push(url);
- const body = url===bandcampUrl&&!req.headers.cookie?.includes('passed=1') ? clientChallenge : pages.get(url);
+ const body = url===bandcampUrl&&!req.headers.cookie?.includes('passed=1') ? clientChallenge
+  : url===dailyCharts[1]&&!req.headers.cookie?.includes('checked=1') ? slowCheck : pages.get(url);
  res.writeHead(body?200:404,{'content-type':'text/html'});res.end(body??'not found');
 });
 await new Promise<void>(r=>fixtures.listen(0,'127.0.0.1',r));
@@ -105,7 +108,7 @@ try{
  await waitFor(async()=>{const r=await worker.evaluate(()=>chrome.storage.local.get('recent'));return (r.recent as {state:string}[]|undefined)?.[0]?.state==='skipped';},'revisit skipped');
  assert((await admin('/api/captures')).length===1,'a revisit within 30 minutes is not imported twice');
  await tab.goto(challengeUrl);
- await waitFor(async()=>(await admin('/api/extension')).reports.some((r:{state:string})=>r.state==='challenge'),'challenge reported',60000);
+ await waitFor(async()=>(await admin('/api/extension')).reports.some((r:{state:string})=>r.state==='challenge'),'challenge reported',90000);
  assert(true,'a verification page is reported, not submitted');
  await tab.close();
 
@@ -126,7 +129,7 @@ try{
  const options = await context.newPage();
  await options.goto(new URL('options.html', worker.url()).href);
  await options.locator('#backfill').click();
- type Patrol = { status: string; phase: string; queue: string[]; results: { state: string }[] };
+ type Patrol = { status: string; phase: string; queue: string[]; results: { state: string; reason?: string }[] };
  const backfill = await waitFor(async () => {
    const entry = (await worker.evaluate(() => chrome.storage.local.get('run'))).run as Patrol | undefined;
    return entry?.phase === 'backfill' && entry.status === 'done' ? entry : null;
@@ -153,7 +156,7 @@ try{
  });
  assert(!daily.manual&&daily.queue.join()===[...dailyCharts,bandcampUrl].join(),'the daily alarm queues the charts and the refused Bandcamp page');
  const dailyRun=await waitFor(async()=>{const r=(await worker.evaluate(()=>chrome.storage.local.get('run'))).run as Patrol|undefined;return r&&['challenge','done'].includes(r.status)?r:null;},'daily run finished',360000).catch(async e=>{await dump();throw e;});
- assert(dailyRun.status==='done'&&dailyRun.results.length===4&&dailyRun.results.every(r=>r.state==='ok'||r.state==='skipped'),'every daily page is captured without a click');
+ assert(dailyRun.status==='done'&&dailyRun.results.length===4&&dailyRun.results.every(r=>r.state==='ok'||r.reason==='recent'),'every daily page is captured without a click, even after a slow automatic check');
  assert((await admin('/api/captures')).some((c:{source:string})=>c.source==='bandcamp_daily'),'Bandcamp is captured after its automatic check passes');
  const state=await admin('/api/extension');
  assert(state.pendingDetailCount === 0, 'captured details are no longer pending');

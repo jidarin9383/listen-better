@@ -39,6 +39,8 @@
 
   const QUIET_MS = 1200;
   const MAX_WAIT_MS = 8000;
+  // Automatic checks can take over 30 seconds in a background tab.
+  const AUTO_CHECK_WAIT_MS = 45000;
   const INTERSTITIAL_SELECTOR =
     '#challenge-form, #challenge-running, #cf-challenge-running, #challenge-stage, .cf-browser-verification, #challenge-error-text, #challenge-body-text, #cf-wrapper';
   const SITE_CONTENT_SELECTOR =
@@ -80,7 +82,7 @@
 
   settle().then(async () => {
     // Give an automatic (non-interactive) check time to pass; passing reloads the page and ends this script.
-    for (let waited = 0; challenged() && waited < 20000; waited += 2000) await new Promise((r) => setTimeout(r, 2000));
+    for (let waited = 0; challenged() && waited < AUTO_CHECK_WAIT_MS; waited += 2000) await new Promise((r) => setTimeout(r, 2000));
     if (challenged()) {
       // Cloudflare reloads the page after the user passes, which re-runs this script.
       chrome.runtime.sendMessage({ type: 'challenge', url: location.href });
