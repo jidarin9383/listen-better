@@ -9,6 +9,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createApp } from '../server/app.js';
+import { resolveTarget } from '../server/extension.js';
 import { aotyChart, rymChart } from '../tests/fixtures/charts.js';
 
 const now = new Date();
@@ -33,6 +34,8 @@ const aotyDetail = `
  <div class="musicLinks"><a href="https://open.spotify.com/album/1234567890abcd">Spotify</a></div>
  <div id="critic-reviews"><div class="albumReviewRow"><div class="albumReviewPublication">NME</div>
  <div class="albumReviewText">Richly arranged dream pop milestone.</div></div></div>`;
+const bandcampUrl='https://daily.bandcamp.com/album-of-the-day';
+const dailyCharts=['https://rateyourmusic.com/charts/top/album/{recent45d}/','https://www.albumoftheyear.org/must-hear/','https://www.albumoftheyear.org/ratings/user-highest-rated/lp/{year}/'].map(url=>resolveTarget(url));
 const page=(body:string,title='Chart')=>`<!doctype html><html><head><title>${title}</title></head><body>${body}</body></html>`;
 const assert=(ok:unknown,message:string)=>{if(!ok)throw new Error(`FAILED: ${message}`);console.log(`ok - ${message}`);};
 const waitFor=async<T>(fn:()=>Promise<T|undefined|null|false>,label:string,ms=150000):Promise<T>=>{const end=Date.now()+ms;for(;;){const v=await fn();if(v)return v;if(Date.now()>end)throw new Error(`Timed out: ${label}`);await new Promise(r=>setTimeout(r,500));}};
@@ -40,7 +43,10 @@ const waitFor=async<T>(fn:()=>Promise<T|undefined|null|false>,label:string,ms=15
 const dataDir=mkdtempSync(join(tmpdir(),'relay-ext-smoke-'));
 const extDir=mkdtempSync(join(tmpdir(),'relay-ext-build-'));
 const profile=mkdtempSync(join(tmpdir(),'relay-ext-profile-'));
-const app=await createApp({dataDir,scheduler:false});
+// Like production on 2027-01-02: the first AOTY page passes its automatic check only after about 30 seconds.
+const slowCheck=page('<p>Loading</p><script>setTimeout(()=>{document.cookie="checked=1;path=/";location.reload();},30000)</script>','Just a moment...');
+const clientChallenge=page('<p>Loading</p><script>setTimeout(()=>{document.cookie="passed=1";location.reload();},3000)</script>','Client Challenge');
+const app=await createApp({dataDir,scheduler:false,skipPatrolDns:true,patrolFetch:async()=>new Response(clientChallenge)});
 await app.listen({host:'127.0.0.1',port:0});
 const port=(app.server.address() as {port:number}).port;
 const server=`http://127.0.0.1:${port}`;
@@ -53,6 +59,9 @@ writeFileSync(join(extDir,'manifest.json'),JSON.stringify(manifest));
 execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=fixture','-keyout',join(profile,'..',`${profile.split('/').pop()}-key.pem`),'-out',join(profile,'..',`${profile.split('/').pop()}-cert.pem`)],{stdio:'ignore'});
 const keyPath=join(profile,'..',`${profile.split('/').pop()}-key.pem`),certPath=join(profile,'..',`${profile.split('/').pop()}-cert.pem`);
 const pages = new Map([
+   ...dailyCharts.map((url): [string, string] => [url, page(url.includes('rateyourmusic')
+     ? rymChart.replace('30 October 2026', rymDate) : aotyChart.replace('October 30, 2026', aotyDate))]),
+   [bandcampUrl, page('<article class="list-article"><a class="title" href="/album-of-the-day/night-atlas-glass-lake">Night Atlas, &ldquo;Glass Lake&rdquo;</a></article>', 'Album of the Day')],
    [rymUrl, page(rymChart.replace('30 October 2026', rymDate))],
    [aotyUrl, page(aotyChart.replace('October 30, 2026', aotyDate))],
    [rymDetailUrl, page(rymDetail, 'Moon')],
@@ -62,12 +71,13 @@ const pages = new Map([
 const fixtureHits:string[]=[];
 const fixtures=createServer({key:readFileSync(keyPath),cert:readFileSync(certPath)},(req,res)=>{
  const url=`https://${req.headers.host}${req.url}`;fixtureHits.push(url);
- const body = pages.get(url);
+ const body = url===bandcampUrl&&!req.headers.cookie?.includes('passed=1') ? clientChallenge
+  : url===dailyCharts[1]&&!req.headers.cookie?.includes('checked=1') ? slowCheck : pages.get(url);
  res.writeHead(body?200:404,{'content-type':'text/html'});res.end(body??'not found');
 });
 await new Promise<void>(r=>fixtures.listen(0,'127.0.0.1',r));
 const fixturePort=(fixtures.address() as {port:number}).port;
-const resolverRules=['rateyourmusic.com','www.albumoftheyear.org','pitchfork.com'].map(h=>`MAP ${h} 127.0.0.1:${fixturePort}`).concat('MAP * ~NOTFOUND','EXCLUDE 127.0.0.1').join(',');
+const resolverRules=['rateyourmusic.com','www.albumoftheyear.org','pitchfork.com','daily.bandcamp.com'].map(h=>`MAP ${h} 127.0.0.1:${fixturePort}`).concat('MAP * ~NOTFOUND','EXCLUDE 127.0.0.1').join(',');
 let context: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;
 try{
  context=await chromium.launchPersistentContext(profile,{channel:'chromium',executablePath:process.env.SMOKE_CHROMIUM||undefined,headless:true,ignoreHTTPSErrors:true,args:['--no-proxy-server',`--host-resolver-rules=${resolverRules}`,'--ignore-certificate-errors',`--disable-extensions-except=${extDir}`,`--load-extension=${extDir}`]});
@@ -98,7 +108,7 @@ try{
  await waitFor(async()=>{const r=await worker.evaluate(()=>chrome.storage.local.get('recent'));return (r.recent as {state:string}[]|undefined)?.[0]?.state==='skipped';},'revisit skipped');
  assert((await admin('/api/captures')).length===1,'a revisit within 30 minutes is not imported twice');
  await tab.goto(challengeUrl);
- await waitFor(async()=>(await admin('/api/extension')).reports.some((r:{state:string})=>r.state==='challenge'),'challenge reported',60000);
+ await waitFor(async()=>(await admin('/api/extension')).reports.some((r:{state:string})=>r.state==='challenge'),'challenge reported',90000);
  assert(true,'a verification page is reported, not submitted');
  await tab.close();
 
@@ -108,7 +118,7 @@ try{
  assert(!(started as {error?:string}).error,'manual refresh run starts');
  const run=await waitFor(async()=>{const r=(await worker.evaluate(()=>chrome.storage.local.get('run'))).run as {status:string;results:{state:string}[]}|undefined;return r&&['challenge','done'].includes(r.status)?r:null;},'run finished',240000);
  assert((await admin('/api/captures')).some((c:{source:string})=>c.source==='aoty'),'refresh captured the AOTY chart in a background tab');
- assert(run.status==='challenge'&&run.results.map(r=>r.state).join(',')==='ok,challenge','refresh stops at the challenge instead of continuing');
+ assert(run.status==='done'&&run.results.map(r=>r.state).join(',')==='ok,challenge,skipped','refresh leaves the challenged site and continues with the next one');
  assert(context.pages().some(p=>p.url().startsWith(challengeUrl)),'challenge tab is left open for the user');
  assert(!context.pages().some(p=>p.url().startsWith(aotyUrl)),'completed refresh tabs are closed');
  // C: exercise the options-page command, with chart targets configured but omitted from this run.
@@ -119,10 +129,10 @@ try{
  const options = await context.newPage();
  await options.goto(new URL('options.html', worker.url()).href);
  await options.locator('#backfill').click();
- type Patrol = { status: string; queue: string[]; results: { state: string }[] };
+ type Patrol = { status: string; phase: string; queue: string[]; results: { state: string; reason?: string }[] };
  const backfill = await waitFor(async () => {
    const entry = (await worker.evaluate(() => chrome.storage.local.get('run'))).run as Patrol | undefined;
-   return entry?.status === 'done' ? entry : null;
+   return entry?.phase === 'backfill' && entry.status === 'done' ? entry : null;
  }, 'detail-only run finished', 240000);
  assert(backfill.queue.length === 2 && backfill.queue.includes(rymDetailUrl) && backfill.queue.includes(aotyDetailUrl)
    && backfill.results.map(result => result.state).join(',') === 'ok,ok', 'backfill captured only the two configured detail targets');
@@ -132,10 +142,26 @@ try{
      (source: { reviewSnippets?: unknown[] }) => source.reviewSnippets?.length
    ), 'detail evidence, descriptor, review and streaming link are saved');
  assert(!context.pages().some(p => [rymDetailUrl, aotyDetailUrl].includes(p.url())), 'completed detail tabs are closed');
+ // D: the daily run starts from the alarm alone and includes a page that refused the server.
+ const patrol=await admin('/api/patrol/run',{method:'POST',body:JSON.stringify({targetId:'preset-bandcamp-daily'})});
+ assert(patrol.results?.[0]?.state==='challenge','the Bandcamp client challenge is reported as a verification page');
+ await admin('/api/extension/refresh',{method:'PUT',body:JSON.stringify({enabled:true,hour:0,targets:[]})});
+ const daily=await worker.evaluate(async()=>{
+  const ext=globalThis as unknown as {tick:()=>Promise<void>;step:()=>Promise<void>};
+  await chrome.storage.local.remove(['lastRunDate','run','recent']);
+  await ext.tick();
+  const {run}=await chrome.storage.local.get('run');
+  await ext.step(); // Skip the random start delay.
+  return run as {manual:boolean;queue:string[]};
+ });
+ assert(!daily.manual&&daily.queue.join()===[...dailyCharts,bandcampUrl].join(),'the daily alarm queues the charts and the refused Bandcamp page');
+ const dailyRun=await waitFor(async()=>{const r=(await worker.evaluate(()=>chrome.storage.local.get('run'))).run as Patrol|undefined;return r&&['challenge','done'].includes(r.status)?r:null;},'daily run finished',360000).catch(async e=>{await dump();throw e;});
+ assert(dailyRun.status==='done'&&dailyRun.results.length===4&&dailyRun.results.every(r=>r.state==='ok'||r.reason==='recent'),'every daily page is captured without a click, even after a slow automatic check');
+ assert((await admin('/api/captures')).some((c:{source:string})=>c.source==='bandcamp_daily'),'Bandcamp is captured after its automatic check passes');
  const state=await admin('/api/extension');
  assert(state.pendingDetailCount === 0, 'captured details are no longer pending');
  assert(state.lastSeen&&state.version===manifest.version,'server sees the extension heartbeat and version');
- assert(fixtureHits.length>0&&fixtureHits.every(u=>/^https:\/\/(rateyourmusic\.com|www\.albumoftheyear\.org|pitchfork\.com)\//.test(u)),`all source traffic stayed on the local fixture server (${fixtureHits.length} requests)`);
+ assert(fixtureHits.length>0&&fixtureHits.every(u=>/^https:\/\/(rateyourmusic\.com|www\.albumoftheyear\.org|pitchfork\.com|daily\.bandcamp\.com)\//.test(u)),`all source traffic stayed on the local fixture server (${fixtureHits.length} requests)`);
  console.log('\nAll extension smoke checks passed.');
 }finally{
  await context?.close();await app.close();fixtures.close();

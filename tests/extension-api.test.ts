@@ -124,9 +124,58 @@ it('validates scheduled refresh targets on the server',async()=>{
   expect(res.statusCode).toBe(200);
   const token=(await t.app.inject({method:'POST',url:'/api/extension/token',headers:{cookie:t.cookie}})).json().token as string;
   const config=(await t.app.inject({url:'/api/ext/config',headers:{authorization:`Bearer ${token}`}})).json();
-  expect(config).toMatchObject({weeklyCheckup:{maxPages:10},refresh:{enabled:true,hour:9,targets:[`https://rateyourmusic.com/charts/top/album/${new Date().getFullYear()}/2/`,'https://pitchfork.com/reviews/best/albums/']}});
+  expect(config).toMatchObject({weeklyCheckup:{maxPages:10},refresh:{enabled:true,hour:9,targets:[resolveTarget('https://rateyourmusic.com/charts/top/album/{year}/2/'),'https://pitchfork.com/reviews/best/albums/']}});
  }finally{await t.done();}
 });
+it('fills in the RYM and AOTY charts when the daily refresh is enabled without targets',async()=>{
+ const t=await setup();
+ try{
+  const headers={cookie:t.cookie};
+  const save=async(payload:object)=>(await t.app.inject({method:'PUT',url:'/api/extension/refresh',headers,payload})).json().refresh;
+  expect(await save({enabled:false,hour:10,targets:[]})).toMatchObject({enabled:false,targets:[]});
+  const enabled=await save({enabled:true,hour:10,targets:[]});
+  expect(enabled.targets).toEqual([
+   'https://rateyourmusic.com/charts/top/album/{recent45d}/',
+   'https://www.albumoftheyear.org/must-hear/',
+   'https://www.albumoftheyear.org/ratings/user-highest-rated/lp/{year}/'
+  ]);
+  const {targets}=(await t.app.inject({url:'/api/patrol/targets',headers})).json() as {targets:{url:string;transport:string;enabled:boolean}[]};
+  expect(targets.filter(x=>x.transport==='extension'&&x.enabled).map(x=>x.url)).toEqual(enabled.targets);
+  const token=(await t.app.inject({method:'POST',url:'/api/extension/token',headers})).json().token as string;
+  const config=(await t.app.inject({url:'/api/ext/config',headers:{authorization:`Bearer ${token}`}})).json();
+  expect(config.refresh).toEqual({enabled:true,hour:10,targets:enabled.targets.map((url:string)=>resolveTarget(url))});
+  // Turning it off keeps the chosen pages for the next time.
+  expect(await save({...enabled,enabled:false})).toMatchObject({enabled:false,targets:enabled.targets});
+  // A page the user removed stays removed.
+  expect((await save({enabled:true,hour:10,targets:enabled.targets.slice(1)})).targets).toEqual(enabled.targets.slice(1));
+ }finally{await t.done();}
+});
+
+it('updates the chart status when the site adds unknown address parameters',async()=>{
+ const t=await setup();
+ try{
+  const headers={cookie:t.cookie};
+  await t.app.inject({method:'PUT',url:'/api/extension/refresh',headers,payload:{enabled:true,hour:10,targets:[]}});
+  const token=(await t.app.inject({method:'POST',url:'/api/extension/token',headers})).json().token as string;
+  const ext={authorization:`Bearer ${token}`};
+  const recent='https://rateyourmusic.com/charts/top/album/{recent45d}/';
+  const state=async()=>((await t.app.inject({url:'/api/patrol/targets',headers})).json().targets as {url:string;lastState?:string}[])
+   .find(target=>target.url===recent)?.lastState;
+  await t.app.inject({method:'POST',url:'/api/ext/report',headers:ext,payload:{source:'rym',state:'challenge',message:'verification needed',url:resolveTarget(recent)}});
+  expect(await state()).toBe('challenge');
+  const res=await t.app.inject({method:'POST',url:'/api/ext/capture',headers:ext,payload:{url:`${resolveTarget(recent)}?session=1`,html:rymChart}});
+  expect(res.json()).toMatchObject({status:'captured',receipt:{pageUrl:resolveTarget(recent)}});
+  expect(await state()).toBe('ok');
+ }finally{await t.done();}
+});
+
+it('keeps using the previous year charts until March',()=>{
+ const chart='https://www.albumoftheyear.org/ratings/user-highest-rated/lp/{year}/';
+ const year=(now:string)=>/\/lp\/(\d+)\//.exec(resolveTarget(chart,new Date(now)))?.[1];
+ expect([year('2027-01-02T12:00:00'),year('2027-02-28T12:00:00'),year('2027-03-01T12:00:00'),year('2026-12-31T12:00:00')])
+  .toEqual(['2026','2026','2027','2026']);
+});
+
 it('captures Pitchfork review index pages through /api/ext/capture and updates source status',async()=>{
  const t=await setup();
  try{

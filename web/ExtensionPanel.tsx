@@ -1,7 +1,8 @@
 import { Fragment, useEffect, useState } from 'react';
 import { AlertTriangle, Check, ChevronRight, Copy, KeyRound, LoaderCircle, RefreshCw, Unplug } from 'lucide-react';
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
-import type { ExtensionState } from '../shared/types';
+import { Switch } from '@/components/ui/switch';
+import type { ExtensionRefresh, ExtensionState } from '../shared/types';
 import { getWebSourceLabel } from './sourceMeta';
 
 interface Props {
@@ -60,6 +61,16 @@ export function ExtensionPanel({ request, state, onStateUpdated, notify, reportE
     }
   }
 
+  async function saveRefresh(patch: Partial<Pick<ExtensionRefresh, 'enabled' | 'hour'>>, message: string) {
+    await act('refresh', async () => {
+      // Page targets can change in the source list while this panel is open.
+      const { refresh } = await request<ExtensionState>('/extension');
+      onStateUpdated(await request<ExtensionState>('/extension/refresh', { ...refresh, ...patch }, 'PUT'));
+      notify?.(message);
+    });
+  }
+
+  const refresh = state?.refresh;
   const weekly = state?.weeklyCheckup;
   const reports = state?.reports.filter((report) => report.channel !== 'server') ?? [];
   const challenges = state?.paired ? reports.filter((report) => report.state === 'challenge') : [];
@@ -99,8 +110,56 @@ export function ExtensionPanel({ request, state, onStateUpdated, notify, reportE
           </div>
         </div>
         <p className="field-hint" style={{ margin: 0 }}>
-          在 Chrome 扩展设置页可一键逐页补抓，遇到站点验证时请手动完成。日常访问支持的页面时，扩展也会自动收录。
+          RYM、AOTY 和 Bandcamp 会拦截服务端访问，需要由你的 Chrome 打开收录。日常访问支持的页面时，扩展也会自动收录。
         </p>
+
+        {state?.paired && refresh && (
+          <div className="od-stack" style={{ '--od-gap': '6px', marginTop: 'var(--sp-3)' } as React.CSSProperties}>
+            <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', '--od-gap': '12px' } as React.CSSProperties}>
+              <label className="toggle-wrap select-none">
+                <Switch
+                  checked={refresh.enabled}
+                  disabled={!!busy}
+                  onCheckedChange={(enabled) =>
+                    void saveRefresh({ enabled }, enabled ? '已开启每日自动更新，扩展会在半小时内读取新设置。' : '已关闭每日自动更新。')
+                  }
+                />
+                <span>每天自动更新榜单</span>
+              </label>
+              {refresh.enabled && (
+                <label className="od-row" style={{ '--od-gap': '8px' } as React.CSSProperties}>
+                  <span className="field-hint">每天几点后执行（0–23）</span>
+                  <input
+                    key={refresh.hour}
+                    type="number"
+                    className="input-control mono-num"
+                    style={{ width: '78px', padding: '5px 10px' }}
+                    min={0}
+                    max={23}
+                    defaultValue={refresh.hour}
+                    disabled={!!busy}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') e.currentTarget.blur();
+                    }}
+                    onBlur={(e) => {
+                      const hour = e.currentTarget.valueAsNumber;
+                      if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
+                        e.currentTarget.value = String(refresh.hour);
+                      } else if (hour !== refresh.hour) {
+                        void saveRefresh({ hour }, `已改为每天 ${hour}:00 后执行。`);
+                      }
+                    }}
+                  />
+                </label>
+              )}
+            </div>
+            <p className="field-hint" style={{ margin: 0 }}>
+              {refresh.enabled
+                ? 'Chrome 开着时，扩展会在后台逐页打开榜单，收录后关闭标签。当天错过的会在下次打开 Chrome 后补跑。遇到人机验证会保留标签，等你手动通过。'
+                : '未开启时，RYM 和 AOTY 只在你手动打开页面或点扩展里的补抓时更新。'}
+            </p>
+          </div>
+        )}
 
         {weekly && (
           <div className="od-stack" style={{ marginTop: 'var(--sp-2)' }}>

@@ -434,6 +434,21 @@ export class PatrolService {
     return out;
   }
 
+  /** Review pages whose latest server attempt failed; the browser's daily run opens them instead. */
+  getBrowserRelayUrls(now = new Date()): string[] {
+    const timezone = this.store.settings().schedule.timezone;
+    const today = todayInTimezone(timezone, now);
+    const failedUrls = new Set(this.extension.state().reports
+      .filter(({ channel, state }) => channel === 'server' && state !== 'ok')
+      .map(({ url }) => url));
+    return this.listTargets()
+      .filter((target) => target.enabled && target.transport === 'server' &&
+        DETAIL_BACKFILL_ORDER.includes(target.sourceId) &&
+        !isOnDate(effectiveLastSuccessAt(target), today, timezone))
+      .map(({ url }) => resolveTarget(url, now))
+      .filter((url) => failedUrls.has(url));
+  }
+
   findTargetForUrl(rawUrl: string): PatrolTarget | undefined {
     let incoming: URL;
     try {
@@ -571,13 +586,18 @@ export class PatrolService {
     return next;
   }
 
-  recordCaptureResult(pageUrl: string, state: 'ok' | 'challenge' | 'error', message: string): void {
+  /** Returns whether the page belongs to a patrol target. */
+  recordCaptureResult(pageUrl: string, state: 'ok' | 'challenge' | 'error', message: string): boolean {
     const targets = this.listTargets();
     let incoming: URL;
     try {
       incoming = new URL(pageUrl);
     } catch {
-      return;
+      return false;
+    }
+    // Cloudflare appends its own parameters after the user passes a check.
+    for (const key of [...incoming.searchParams.keys()]) {
+      if (key.startsWith('__cf_')) incoming.searchParams.delete(key);
     }
     const cleanIncoming = `${incoming.origin}${incoming.pathname}${incoming.search}`;
     const idx = targets.findIndex((t) => {
@@ -588,9 +608,10 @@ export class PatrolService {
         return false;
       }
     });
-    if (idx < 0) return;
+    if (idx < 0) return false;
     targets[idx] = captureStatus(targets[idx]!, state, message.slice(0, 180), new Date().toISOString());
     this.store.setValue(PATROL_TARGETS_KEY, JSON.stringify(targets));
+    return true;
   }
 
   runRssPatrol(options?: PatrolRunOptions): Promise<RssPatrolRunResult> {
