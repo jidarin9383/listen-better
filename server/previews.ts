@@ -1,4 +1,6 @@
+import { EnvHttpProxyAgent } from 'undici';
 import { artistMatches, titleMatches } from './covers.js';
+import { publicProxyOptions } from './sources/server-fetch.js';
 import type { Store } from './store.js';
 import type { Album } from '../shared/types.js';
 
@@ -39,13 +41,28 @@ const isAudioAt = (url: string | undefined, domain: string): url is string => {
   }
 };
 
-async function getJson<T>(url: string, fetchImpl: typeof fetch): Promise<T> {
-  const response = await fetchImpl(url, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+async function getJson<T>(url: string, fetchImpl: typeof fetch, dispatcher?: EnvHttpProxyAgent): Promise<T> {
+  const options: RequestInit & { dispatcher?: EnvHttpProxyAgent } = {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), ...(dispatcher ? { dispatcher } : {})
+  };
+  const response = await fetchImpl(url, options);
   if (!response.ok) throw new Error(`${new URL(url).hostname} answered ${response.status}`);
   const body = await response.json() as T & { error?: { message?: string } };
   // Deezer reports errors, such as too many requests, with status 200.
   if (body.error) throw new Error(body.error.message ?? 'Request refused');
   return body;
+}
+
+/** Some networks block Deezer, so it is asked through the configured proxy, if any. Apple is always asked directly. */
+async function getDeezer<T>(path: string, fetchImpl: typeof fetch): Promise<T> {
+  const url = new URL(path, 'https://api.deezer.com');
+  const proxy = publicProxyOptions(url);
+  const dispatcher = proxy && new EnvHttpProxyAgent(proxy);
+  try {
+    return await getJson<T>(url.href, fetchImpl, dispatcher);
+  } finally {
+    await dispatcher?.destroy();
+  }
 }
 
 /** The ways one album may be written: with its translation, "EP" or artist attached, or without. */
@@ -76,12 +93,12 @@ async function askApple(album: Pick<Album, 'artist' | 'title'>, fetchImpl: typeo
 
 async function askDeezer(album: Pick<Album, 'artist' | 'title'>, fetchImpl: typeof fetch): Promise<AlbumPreview | null> {
   const { query, isTitle, isArtist } = spellings(album);
-  const { data: albums = [] } = await getJson<{ data?: DeezerAlbum[] }>(
-    `https://api.deezer.com/search/album?${new URLSearchParams({ q: query, limit: '10' })}`, fetchImpl);
+  const { data: albums = [] } = await getDeezer<{ data?: DeezerAlbum[] }>(
+    `/search/album?${new URLSearchParams({ q: query, limit: '10' })}`, fetchImpl);
   const match = albums.find(({ title, artist }) => isTitle(title) && isArtist(artist?.name));
   if (!match) return null;
-  const { data: tracks = [] } = await getJson<{ data?: DeezerTrack[] }>(
-    `https://api.deezer.com/album/${match.id}/tracks?limit=50`, fetchImpl);
+  const { data: tracks = [] } = await getDeezer<{ data?: DeezerTrack[] }>(
+    `/album/${match.id}/tracks?limit=50`, fetchImpl);
   const playable = tracks.filter(({ preview }) => isAudioAt(preview, 'dzcdn.net'))
     .sort((a, b) => (b.rank ?? 0) - (a.rank ?? 0));
   const track = playable.find(({ title }) => isTitle(title)) ?? playable[0];
@@ -174,7 +191,7 @@ export class PreviewFinder {
       if (row.status === 'missing') return null;
       const known = JSON.parse(row.payload_json) as AlbumPreview;
       if (!known.deezerId || age < DEEZER_URL_MS) return known;
-      const { preview } = await getJson<DeezerTrack>(`https://api.deezer.com/track/${known.deezerId}`, this.fetchImpl);
+      const { preview } = await getDeezer<DeezerTrack>(`/track/${known.deezerId}`, this.fetchImpl);
       if (isAudioAt(preview, 'dzcdn.net')) return this.remember(album.id, { ...known, url: preview });
     }
     return this.remember(album.id, await findAlbumPreview(album, this.fetchImpl));

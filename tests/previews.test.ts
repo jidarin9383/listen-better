@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { EnvHttpProxyAgent } from 'undici';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { findAlbumPreview, PreviewFinder } from '../server/previews.js';
 import { Store } from '../server/store.js';
@@ -55,6 +56,28 @@ describe('finding an excerpt', () => {
       .toEqual({ url: 'https://cdnt-preview.dzcdn.net/b.mp3', track: 'B', deezerId: 2 });
     expect(await findAlbumPreview(album, catalogs({ itunes: [song('Nova', 'Blue', 'Blue', 'https://evil.example/x.m4a')] }).fetchImpl)).toBeNull();
     await expect(findAlbumPreview(album, (async () => new Response('', { status: 403 })) as typeof fetch)).rejects.toThrow('403');
+  });
+
+  it('uses the configured proxy for Deezer only, and none without one', async () => {
+    const deezer = {
+      albums: [{ id: 7, title: 'Blue', artist: { name: 'Nova' } }],
+      tracks: [{ id: 2, title: 'B', preview: 'https://cdnt-preview.dzcdn.net/b.mp3' }]
+    };
+    const proxied = async () => {
+      const { fetchImpl } = catalogs(deezer);
+      expect(await findAlbumPreview({ artist: 'Nova', title: 'Blue' }, fetchImpl)).toMatchObject({ deezerId: 2 });
+      return vi.mocked(fetchImpl).mock.calls.map(([url, options]) =>
+        [new URL(String(url)).hostname, (options as { dispatcher?: unknown }).dispatcher instanceof EnvHttpProxyAgent]);
+    };
+    for (const key of ['http_proxy', 'HTTP_PROXY', 'https_proxy', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY']) vi.stubEnv(key, '');
+    try {
+      vi.stubEnv('HTTPS_PROXY', 'http://127.0.0.1:8080');
+      expect(await proxied()).toEqual([['itunes.apple.com', false], ['api.deezer.com', true], ['api.deezer.com', true]]);
+      vi.stubEnv('HTTPS_PROXY', '');
+      expect(await proxied()).toEqual([['itunes.apple.com', false], ['api.deezer.com', false], ['api.deezer.com', false]]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 
