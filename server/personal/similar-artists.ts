@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Store } from '../store.js';
-import { normalizeIdentity } from '../sources/parsers.js';
+import { isCompilationCredit, normalizeIdentity } from '../sources/parsers.js';
 import { fetchSafePublicJson } from '../sources/server-fetch.js';
 import { fetchMusicBrainz } from './enrichment.js';
 import { splitArtistNorms } from './profile.js';
@@ -113,7 +113,7 @@ export async function refreshSimilarArtists(
     if (album.excluded && !rated) continue;
     const name = primaryArtist(album.artist);
     const norm = normalizeIdentity(name);
-    if (!norm || norm === 'variousartists') continue;
+    if (!norm || isCompilationCredit(norm)) continue;
     const row = cached.get(norm);
     if (row && now.getTime() - Date.parse(row.fetched_at) < (REFRESH_DAYS[row.status] ?? 1) * DAY_MS) continue;
     const priority = rated ? 0 : album.decision?.status === 'selected' ? 1 : album.decision?.status === 'pending' ? 2 : 3;

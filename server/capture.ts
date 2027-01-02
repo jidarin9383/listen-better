@@ -13,6 +13,8 @@ import { normalizeIdentity } from './sources/parsers.js';
 
 const COLLAB_SPLIT_RE = /\s*(?:&|\/|;|\bwith\b|\band\b|\bfeat\.?|\bft\.?)\s*/i;
 const DETAIL_URL_RE = /\/release\/|\/album\/|\/reviews\/albums\/|\/review\/|\/subject\/|\/album-of-the-day\/|\/quietus-reviews\//;
+/** Charts and review indexes match the pattern above too, but list many albums. */
+const LIST_URL_RE = /\/charts\/|\/reviews\/albums\/?(?:[?#]|$)/;
 const EDITORIAL_DATE_TOLERANCE_DAYS = 60;
 
 export function hasCollabSeparator(artist: string): boolean {
@@ -225,9 +227,16 @@ function mergeAlbumRecords(target: Album, incoming: Album): void {
     target.capturedLinks = { ...target.capturedLinks, ...incoming.capturedLinks };
   }
   target.admittedMonth ||= incoming.admittedMonth;
-  target.listeningStatus ||= incoming.listeningStatus;
+  // An answer given on either record counts for the album.
+  if (!target.listeningStatus || target.listeningStatus === 'unheard') target.listeningStatus = incoming.listeningStatus ?? target.listeningStatus;
   target.excluded ||= incoming.excluded;
   target.match ||= incoming.match;
+}
+
+/** One artist's records that point to the same album page are one release, however each list writes the title. */
+function shareAlbumPage(a: Album, b: Album): boolean {
+  return primaryArtistNorm(a.artist) === primaryArtistNorm(b.artist) &&
+    a.sources.some(({ url }) => DETAIL_URL_RE.test(url) && !LIST_URL_RE.test(url) && b.sources.some((other) => other.url === url));
 }
 
 function hasSourceUrlConflict(a: Album, b: Album): boolean {
@@ -251,7 +260,7 @@ export function dedupeCollaborativeAlbums(
       const sameArtist = normalizeIdentity(a.artist) === normalizeIdentity(item.artist);
       const exactTitle = normalizeIdentity(a.title) === normalizeIdentity(item.title);
       const canonTitle = canonicalMatchTitle(a.title) === canonicalMatchTitle(item.title);
-      if (!(sameArtist && (exactTitle || canonTitle)) && !isCollaborativeSameRelease(a, item)) return false;
+      if (!(sameArtist && (exactTitle || canonTitle)) && !isCollaborativeSameRelease(a, item) && !shareAlbumPage(a, item)) return false;
       if (!datesCompatibleForMerge(a, item)) return false;
       if (a.format !== 'Unknown' && item.format !== 'Unknown' && a.format !== item.format) return false;
       return !hasSourceUrlConflict(a, item);

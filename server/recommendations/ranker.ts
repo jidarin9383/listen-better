@@ -10,7 +10,7 @@ import type { Store } from '../store.js';
 import type { Decision } from '../../shared/types.js';
 import { countIndependentClusters, decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
 import { getSourceKind } from '../sources/registry.js';
-import { normalizeIdentity } from '../sources/parsers.js';
+import { isCompilationCredit, normalizeIdentity } from '../sources/parsers.js';
 import { computeAlbumFitScore, computeAlbumQualityScore, computeTasteData, readTasteCalibration, splitArtistNorms, type ComputedTasteData } from '../personal/profile.js';
 import { hasAlbumReviewEvidence } from '../../shared/review-evidence.js';
 import { readSeenBeforeToday } from './seen.js';
@@ -209,7 +209,7 @@ const praiseFloor = (source: SourceName) => source === 'rym' ? 70 : 75;
 
 function praisedSources(album: Album, decision: Decision): SourceName[] | null {
   if (decision.status !== 'pending' || decision.negativeSources?.length || !album.releaseDate) return null;
-  if (normalizeIdentity(album.artist).startsWith('variousartists') || REISSUE_TITLE.test(album.title)) return null;
+  if (isCompilationCredit(normalizeIdentity(album.artist)) || REISSUE_TITLE.test(album.title)) return null;
   const praised = new Set<SourceName>();
   for (const s of album.sources) {
     if (s.score !== null && s.scale > 0) {

@@ -234,6 +234,18 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
    store.setValue('albums-normalized-clean-v1','true');
   });
  }
+ if(store.getValue('albums-same-page-v1')!=='true'){
+  store.transaction(()=>{
+   const settings=store.settings();
+   const today=todayInTimezone(settings.schedule.timezone);
+   const {albums,mergedCount}=dedupeCollaborativeAlbums(store.albums());
+   if(mergedCount){
+    store.saveAlbums(albums.map(a=>({...a,decision:decide(a,settings,today)})));
+    store.setValue('latest-preview','');
+   }
+   store.setValue('albums-same-page-v1','true');
+  });
+ }
  if(store.getValue('editorial-summary-clean-v1')!=='true'){
   store.transaction(()=>{
    const existing=store.albums();

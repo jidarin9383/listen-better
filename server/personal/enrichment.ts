@@ -1,7 +1,7 @@
 import { setTimeout as waitForMusicBrainz } from 'node:timers/promises';
 import type { ArtistGenreCandidate, ArtistGenreSummary, EnrichmentResult } from '../../shared/personal.js';
 import type { Store } from '../store.js';
-import { normalizeIdentity } from '../sources/parsers.js';
+import { isCompilationCredit, normalizeIdentity } from '../sources/parsers.js';
 import { buildTasteProfile, splitArtistNorms } from './profile.js';
 
 const USER_AGENT = 'ListenBetter/0.2.0 (+https://github.com/jidarin9383/listen-better)';
@@ -391,6 +391,7 @@ export async function enrichArtistGenres(
   // Build sorted queue of candidates needing enrichment
   const allCandidates: CandidateArtist[] = [];
   for (const [artistNorm, info] of artistWeights) {
+    if (isCompilationCredit(artistNorm)) continue;
     const tokens = splitArtistNorms(info.name);
     if (alreadyKnownWithGenres.has(artistNorm) || tokens.some((t) => alreadyKnownWithGenres.has(t))) continue;
     const prev = existingMeta.get(artistNorm);

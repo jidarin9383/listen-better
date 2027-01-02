@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../server/app.js';
 import { maintainWeeklyRecommendations } from '../server/ai/curator.js';
+import { dedupeCollaborativeAlbums } from '../server/capture.js';
 import { recordAlbumFeedback } from '../server/personal/feedback.js';
 import { computeTasteData } from '../server/personal/profile.js';
 import { dismissAlbums, undoDismissal } from '../server/recommendations/dismiss.js';
@@ -280,5 +281,58 @@ it('serves dismissing and undoing over the API, only to a signed-in user', async
     expect(later.recommendations[0].items.map(({ album }: { album: Album }) => album.id)).not.toContain(first);
   } finally {
     await app.close();
+  }
+});
+
+describe('one album listed twice', () => {
+  const page = 'https://rateyourmusic.com/release/album/nova-blue/mountain/';
+  const rym = { sources: [observe('rym', 3.9, { url: page })] };
+  const mountain = admitted('a', { artist: 'Nova / Blue', title: 'Mountain', sources: [...rym.sources, observe('aoty', 86)] });
+  const twin = admitted('b', { ...rym, artist: 'Nova', title: 'Mountain By Nova & Blue', format: 'Unknown' });
+
+  it('becomes one when both records point to the same page, and keeps the answer given on either', () => {
+    for (const given of ['skipped', 'liked'] as const) {
+      const { albums, mergedCount } = dedupeCollaborativeAlbums([{ ...mountain, listeningStatus: 'unheard' }, { ...twin, listeningStatus: given }]);
+      expect(mergedCount).toBe(1);
+      expect(albums).toEqual([expect.objectContaining({ id: 'a', title: 'Mountain', listeningStatus: given })]);
+    }
+    expect(dedupeCollaborativeAlbums([{ ...mountain, listeningStatus: 'liked' }, twin]).albums[0]!.listeningStatus).toBe('liked');
+  });
+
+  it('stays two for another artist, another page or another edition', () => {
+    for (const other of [
+      { artist: 'Someone Else' }, { format: 'EP' as const },
+      { sources: [observe('rym', 3.9, { url: 'https://rateyourmusic.com/release/album/nova/other/' })] }
+    ]) expect(dedupeCollaborativeAlbums([mountain, { ...twin, ...other }]).mergedCount).toBe(0);
+    // A list page is shared by many albums.
+    for (const url of ['https://rateyourmusic.com/charts/top/album/2026/', 'https://pitchfork.com/reviews/albums/?page=2']) {
+      const listed = { sources: [observe('rym', 3.9, { url })] };
+      expect(dedupeCollaborativeAlbums([{ ...mountain, ...listed }, { ...twin, ...listed }]).mergedCount).toBe(0);
+    }
+  });
+
+  it('is cleaned up once when the app starts', async () => {
+    save([mountain, twin, admitted('c')]);
+    await (await createApp({ dataDir: dir, scheduler: false })).close();
+    expect(store.albums().map(({ id }) => id).sort()).toEqual(['a', 'c']);
+  });
+});
+
+it('does not take "Various Artists" for an artist the user likes', () => {
+  const compilation = (name: string, artist: string, extra: Partial<Album> = {}) =>
+    admitted(name, { artist, genres: [`Genre ${name}`], ...extra });
+  save([compilation('liked', 'Various Artists'), compilation('liked-zh', '群星'), compilation('next', 'Various Artists'), compilation('next-zh', '群星'),
+    admitted('fan', { genres: ['Genre fan'] }), admitted('fan2', { artist: 'Artist fan', genres: ['Genre fan2'] })]);
+  for (const id of ['liked', 'liked-zh', 'fan']) {
+    store.setUserAlbumState(id, { listeningStatus: 'liked' }, (album) => recordAlbumFeedback(store, album, 'liked'));
+  }
+
+  const taste = computeTasteData(store);
+  expect([...taste.artistScoreMap.keys()]).toEqual(['artistfan']);
+  const reasons = Object.fromEntries(generateRecommendations(store).items.map(({ album, reasons }) => [album.id, reasons.join()]));
+  expect(reasons.fan2).toContain('常听 Artist fan');
+  for (const id of ['next', 'next-zh']) {
+    expect(reasons[id]).toBeTruthy();
+    expect(reasons[id]).not.toMatch(/常听|Various|群星/);
   }
 });

@@ -23,7 +23,7 @@ import type { Album, SourceName } from '../../shared/types.js';
 import type { Store } from '../store.js';
 import { countIndependentClusters, decide, isObservationFresh, isSourceEnabled, todayInTimezone } from '../policy.js';
 import { isCanonicalSourceDetailUrl } from '../links.js';
-import { normalizeIdentity } from '../sources/parsers.js';
+import { isCompilationCredit, normalizeIdentity } from '../sources/parsers.js';
 import { CORE_SOURCE_IDS, getSourceCluster, getSourceDefinition, getSourceKind } from '../sources/registry.js';
 import { canonicalizeGenre } from './enrichment.js';
 import { computeSonicExtractionHash } from '../ai/reviews.js';
@@ -121,7 +121,7 @@ export function splitArtistNorms(artist: string): string[] {
       if (latinOnly) expanded.push(latinOnly);
     }
   }
-  return [...new Set(expanded.map((p) => normalizeIdentity(p)).filter((n) => n.length >= 2))];
+  return [...new Set(expanded.map((p) => normalizeIdentity(p)).filter((n) => n.length >= 2 && !isCompilationCredit(n)))];
 }
 
 export interface CandidateTasteState {
@@ -467,6 +467,10 @@ export function computeAllAlbumFitScores(
   return out;
 }
 
+const addArtistEntry: typeof addEntry = (map, key, ...rest) => {
+  if (!isCompilationCredit(key)) addEntry(map, key, ...rest);
+};
+
 function addEntry(
   map: Map<string, AffinityEntry>,
   key: string,
@@ -618,10 +622,10 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
     trackCountPerArtist.set(row.artist_norm, seen + 1);
     const damp = 1 / (1 + 0.08 * seen);
     const wLong = Math.log1p(row.play_count) * damp;
-    addEntry(artistLong, row.artist_norm, row.artist, wLong, row.play_count, row.recent_count, 0);
+    addArtistEntry(artistLong, row.artist_norm, row.artist, wLong, row.play_count, row.recent_count, 0);
     if (row.recent_count > 0) {
       const wRecent = Math.log1p(row.recent_count) * damp;
-      addEntry(artistRecent, row.artist_norm, row.artist, wRecent, row.play_count, row.recent_count, 0);
+      addArtistEntry(artistRecent, row.artist_norm, row.artist, wRecent, row.play_count, row.recent_count, 0);
     }
   }
 
@@ -683,9 +687,9 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
     const damp = s.weight >= 0 ? 1 / (1 + 0.15 * seen) : 1;
     const w = s.weight * damp;
     if (Math.abs(w) > 0.01) hasMeaningfulPersonalEvidence = true;
-    addEntry(artistLong, s.artist_norm, s.artist, w, 0, 0, 1);
+    addArtistEntry(artistLong, s.artist_norm, s.artist, w, 0, 0, 1);
     if (s.source === 'in-app-favorite') {
-      addEntry(artistRecent, s.artist_norm, s.artist, w, 0, 0, 1);
+      addArtistEntry(artistRecent, s.artist_norm, s.artist, w, 0, 0, 1);
     }
     if (w !== 0) {
       for (const [id, label] of uniqueGenres(genres)) addEntry(directGenreMap, id, label, w * 0.7, 0, 0, 1);
@@ -713,8 +717,8 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
 
       const mult = effectiveWeight < 0 ? reasonMultipliers(st.reasonTags) : { artist: 1, genre: 1, descriptor: 1 };
 
-      addEntry(artistLong, st.artistNorm, artistName, effectiveWeight * mult.artist, 0, 0, 1);
-      addEntry(artistRecent, st.artistNorm, artistName, effectiveWeight * mult.artist, 0, 0, 1);
+      addArtistEntry(artistLong, st.artistNorm, artistName, effectiveWeight * mult.artist, 0, 0, 1);
+      addArtistEntry(artistRecent, st.artistNorm, artistName, effectiveWeight * mult.artist, 0, 0, 1);
 
       const albumGenres = alb?.genres?.length ? alb.genres : st.genres;
       for (const [id, label] of uniqueGenres(albumGenres)) {
@@ -771,8 +775,8 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
       const artist = album?.artist ?? vote.artist;
       const delta = vote.vote === 'like' ? 2 : -2;
       if (vote.scope !== 'sound') {
-        addEntry(artistLong, normalizeIdentity(artist), artist, delta, 0, 0, 1);
-        addEntry(artistRecent, normalizeIdentity(artist), artist, delta, 0, 0, 1);
+        addArtistEntry(artistLong, normalizeIdentity(artist), artist, delta, 0, 0, 1);
+        addArtistEntry(artistRecent, normalizeIdentity(artist), artist, delta, 0, 0, 1);
       }
       if (vote.scope !== 'artist') {
         const evidence = album ? resolveAlbumVocabEvidence(album) : null;

@@ -4,7 +4,7 @@ import { getEffectiveAlbumDescriptors } from '../../shared/review-evidence.js';
 import { GENRE_STYLES, resolveGenreTokens, resolveSonicPoleIds } from '../../shared/taste-vocab.js';
 import type { Album } from '../../shared/types.js';
 import type { Store } from '../store.js';
-import { normalizeIdentity } from '../sources/parsers.js';
+import { isCompilationCredit, normalizeIdentity } from '../sources/parsers.js';
 import { listAvoidanceOverrides, PASSED_PAGE_CONTEXT } from './learning.js';
 import { readNeteaseListenedAlbumIds } from './netease-sync.js';
 import { readTasteCalibration } from './profile.js';
@@ -119,7 +119,7 @@ class FeatureSpace {
 
   artist(name: string) {
     const primary = normalizeIdentity(primaryArtist(name));
-    if (!primary) return EMPTY;
+    if (!primary || isCompilationCredit(primary)) return EMPTY;
     const neighbours = this.similar.get(primary) ?? this.similar.get(normalizeIdentity(name)) ?? [];
     return unitVector([
       ...neighbours.map(({ norm, strength }) => [norm, SIMILAR_ARTIST_WEIGHT * strength] as const),
@@ -207,7 +207,7 @@ function collectObservations(store: Store, albums: Album[], space: FeatureSpace,
   const latest = new Map<string, SignalRow>();
   const library = new Map<string, { name: string; weight: number }>();
   const addLibrary = (norm: string, name: string, weight: number) => {
-    if (!norm) return;
+    if (!norm || isCompilationCredit(norm)) return;
     const entry = library.get(norm) ?? { name, weight: 0 };
     entry.weight += weight;
     library.set(norm, entry);
