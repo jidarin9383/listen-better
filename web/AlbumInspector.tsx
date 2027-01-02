@@ -335,10 +335,19 @@ export function AlbumInspector({
                     )}
                   </div>
                   <span className="mono-num text-xs text-muted-foreground">
-                    艺人 +{fitSummary.artistAffinity} · 流派 +{fitSummary.genreOverlap} · 听感 +{fitSummary.descriptorAffinity} · 口碑 +{fitSummary.qualityScore}
-                    {fitSummary.negativePenalty > 0 ? ` · 避雷 -${fitSummary.negativePenalty}` : ''}
+                    {fitSummary.scoredBy === 'model'
+                      ? `口碑 ${fitSummary.qualityScore}/20`
+                      : `艺人 +${fitSummary.artistAffinity} · 流派 +${fitSummary.genreOverlap} · 听感 +${fitSummary.descriptorAffinity} · 口碑 +${fitSummary.qualityScore}${fitSummary.negativePenalty > 0 ? ` · 避雷 -${fitSummary.negativePenalty}` : ''}`}
                   </span>
                 </div>
+                {typeof fitSummary.modelScore === 'number' && (
+                  <p className="field-hint" style={{ margin: 0 }}>
+                    {fitSummary.scoredBy === 'model' ? '' : `新模型（试运行）预测 ${fitSummary.modelScore}%`}
+                    {fitSummary.modelReasons?.length
+                      ? `${fitSummary.scoredBy === 'model' ? '' : '，'}${fitSummary.modelReasons.join('，也')}`
+                      : fitSummary.scoredBy === 'model' ? '还没有听过或评价过相近的专辑' : ''}
+                  </p>
+                )}
                 {(fitSummary.matchedArtists.length > 0 || fitSummary.matchedGenres.length > 0 || fitSummary.matchedDescriptors.length > 0 || fitSummary.penalizedFeatures.length > 0) && (
                   <div className="od-cluster" style={{ '--od-gap': '6px' } as React.CSSProperties}>
                     {fitSummary.matchedArtists.map((a) => (

@@ -399,6 +399,44 @@ export function runMigrations(db: DatabaseSync, dataDir: string, legacyAlbums: A
     }
   }
 
+  if (!hasMigration('007_taste_model')) {
+    const existingConfig = db.prepare('SELECT COUNT(*) AS count FROM config').get() as { count: number } | undefined;
+    if ((existingConfig?.count ?? 0) > 0) {
+      backupDatabase(db, join(dataDir, 'backups', 'pre-007_taste_model.sqlite'));
+    }
+
+    const now = new Date().toISOString();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS artist_similarity (
+          artist_norm TEXT PRIMARY KEY,
+          artist_name TEXT NOT NULL,
+          mbid TEXT,
+          status TEXT NOT NULL,
+          similar_json TEXT NOT NULL DEFAULT '[]',
+          fetched_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS taste_predictions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          album_id TEXT NOT NULL,
+          outcome TEXT NOT NULL,
+          label INTEGER NOT NULL,
+          legacy_score REAL NOT NULL,
+          model_score REAL NOT NULL,
+          predicted_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_taste_predictions_album ON taste_predictions(album_id, id);
+      `);
+      db.prepare('INSERT INTO schema_migrations(id, applied_at) VALUES (?, ?)').run('007_taste_model', now);
+      db.exec('COMMIT');
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
   db.exec('BEGIN IMMEDIATE');
   try {
     const columns = new Set(

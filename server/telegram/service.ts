@@ -19,12 +19,15 @@ import type { AutomationCoordinator } from '../automation.js';
 import { isDirectlyLoadableCover, resolvePublicCover } from '../covers.js';
 import { buildListenLinks, readListenLinksCacheMap } from '../links.js';
 import { recordAlbumFeedback } from '../personal/feedback.js';
+import { getNeteaseSyncStatus, readNeteaseListenedAlbumIds } from '../personal/netease-sync.js';
 import { computeTasteData } from '../personal/profile.js';
 import { generateRecommendations, listRecommendationSets, scoreEligibleCandidates } from '../recommendations/ranker.js';
 import type { Runner } from '../runner.js';
 import type { Store } from '../store.js';
 import {
   buildAlbumInlineKeyboard,
+  buildRatingAskKeyboard,
+  formatTelegramRatingAsk,
   escapeHtml,
   formatChallengeAlert,
   formatLongReviewMessages,
@@ -541,14 +544,20 @@ export class TelegramService {
       }
 
       if (kind === 'fb') {
-        const statusMap: Record<string, { status: ListeningStatus; label: string; reaction?: 'liked' | 'disliked' }> = {
+        const statusMap: Record<string, { status: ListeningStatus; label: string; reaction?: 'liked' | 'neutral' | 'disliked' }> = {
           like: { status: 'liked', label: '❤️ 已喜欢', reaction: 'liked' },
           listened: { status: 'listened', label: '✅ 已听过' },
+          meh: { status: 'listened', label: '😐 一般', reaction: 'neutral' },
           save: { status: 'saved', label: '🔖 已想听' },
           dislike: { status: 'disliked', label: '👎 不合口味', reaction: 'disliked' },
           skip: { status: 'skipped', label: '⏭️ 已跳过' },
           undo: { status: 'unheard', label: '' }
         };
+        if (action === 'unsure') {
+          await ctx.answerCallbackQuery({ text: '好的，这张不计入口味' });
+          await ctx.editMessageReplyMarkup().catch(() => {});
+          return;
+        }
         const mapped = statusMap[action ?? ''];
         if (!mapped) {
           await ctx.answerCallbackQuery();
@@ -610,7 +619,7 @@ export class TelegramService {
     albumId: string,
     listeningStatus: ListeningStatus,
     { chatId, messageId }: { chatId?: number; messageId?: number },
-    reaction?: 'liked' | 'disliked',
+    reaction?: 'liked' | 'neutral' | 'disliked',
     reasonTags?: FeedbackReasonTag[]
   ): boolean {
     const { store } = this.deps;
@@ -714,6 +723,7 @@ export class TelegramService {
         } else {
           console.info(`[telegram] scheduled push completed: sent=${res.sentCount} skipped=${res.skippedCount}`);
         }
+        await this.askAboutPlayedAlbum();
       } catch (err) {
         const msg = formatTelegramError(err, this.getBotToken(), '定时推送失败');
         this.lastError = msg;
@@ -1056,6 +1066,41 @@ export class TelegramService {
       skippedCount,
       message: sentCount > 0 ? `已推送 ${sentCount} 张推荐专辑到 Telegram` : `推送失败：${this.lastError || '请检查网络与代理设置'}`
     };
+  }
+
+  /** Sends at most one question per call, about the latest NetEase play that has no verdict yet. */
+  async askAboutPlayedAlbum(now = new Date()): Promise<boolean> {
+    const { store } = this.deps;
+    const settings = this.getSettings();
+    const token = this.getBotToken();
+    if (!settings.enabled || !settings.chatId || !token) return false;
+
+    const asked = new Set((store.database
+      .prepare("SELECT DISTINCT album_id FROM telegram_deliveries WHERE chat_id = ? AND kind = 'rating_ask'")
+      .all(settings.chatId) as { album_id: string }[]).map(({ album_id }) => album_id));
+    const played = readNeteaseListenedAlbumIds(store);
+    const unrated = new Map(store.albums()
+      .filter((album) => !album.excluded && played.has(album.id) && !asked.has(album.id) &&
+        ['unheard', 'saved', 'listened'].includes(album.listeningStatus ?? 'unheard'))
+      .map((album) => [album.id, album]));
+    const latest = getNeteaseSyncStatus(store).attributions
+      .filter(({ candidateId }) => candidateId && unrated.has(candidateId))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    const album = latest?.candidateId ? unrated.get(latest.candidateId) : undefined;
+    if (!album) return false;
+
+    try {
+      const api = new Api(token, { apiRoot: settings.apiBaseUrl, fetch: await this.createFetch(settings.proxyUrl) as never });
+      const sent = await api.sendMessage(settings.chatId, formatTelegramRatingAsk(album), {
+        parse_mode: 'HTML', reply_markup: buildRatingAskKeyboard(album)
+      });
+      this.recordDelivery(album.id, settings.chatId, 'rating_ask', sent.message_id, now);
+      return true;
+    } catch (error) {
+      this.lastError = formatTelegramError(error, token, '询问发送失败');
+      console.error(`[telegram] rating question failed for ${album.id}: ${this.lastError}`);
+      return false;
+    }
   }
 
   async notifyAfterCapture(now = new Date()): Promise<void> {

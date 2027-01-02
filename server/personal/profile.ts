@@ -28,6 +28,8 @@ import { CORE_SOURCE_IDS, getSourceCluster, getSourceDefinition, getSourceKind }
 import { canonicalizeGenre } from './enrichment.js';
 import { computeSonicExtractionHash } from '../ai/reviews.js';
 import { computeTasteModel, DEFAULT_TASTE_WEIGHTS, listAvoidanceOverrides } from './learning.js';
+import { readTasteEvaluation } from './taste-eval.js';
+import { getTasteModel, type TasteModel } from './taste-model.js';
 
 export const TASTE_CALIBRATION_KEY = 'taste-calibration-v2';
 
@@ -142,6 +144,9 @@ export interface ComputedTasteData {
   candidateStates: Map<string, CandidateTasteState>;
   weakSonicIdsByAlbum?: Map<string, string[]>;
   learning: TasteLearningSummary;
+  model?: TasteModel;
+  /** The engine whose score ranks albums; the other one only runs alongside. */
+  engine?: 'legacy' | 'model';
 }
 
 export interface AlbumTasteMatch {
@@ -392,7 +397,11 @@ export function computeAlbumFitScore(
   const qualityScore = computeAlbumQualityScore(album, opts?.qualifyingSources);
   const isSaved = opts?.isSaved ?? album.listeningStatus === 'saved';
 
-  const score = taste.profile.coldStart
+  const modelScore = taste.profile.coldStart ? undefined : taste.model?.score(album);
+  const modelRanks = taste.engine === 'model' && modelScore !== undefined;
+  // The ranker keeps heavily penalized albums out of preference slots.
+  const negativePenalty = modelRanks ? (modelScore <= 30 ? 30 : 0) : match.negativePenalty;
+  const score = modelRanks ? modelScore : taste.profile.coldStart
     ? clamp(32 + Math.round(qualityScore * 2.1) + (isSaved ? 8 : 0), 25, 78)
     : clamp(
         Math.round(
@@ -409,15 +418,17 @@ export function computeAlbumFitScore(
       );
 
   const tier: AlbumFitSummary['tier'] =
-    score >= 72 && match.negativePenalty < 15
+    score >= 72 && negativePenalty < 15
       ? 'high'
-      : score >= 48 && match.negativePenalty < 25
+      : score >= 48 && negativePenalty < 25
         ? 'medium'
         : 'low';
 
   return {
     score,
     tier,
+    scoredBy: modelRanks ? 'model' : 'legacy',
+    ...(modelScore === undefined ? {} : { modelScore, modelReasons: taste.model!.reasons(album) }),
     scoringVersion: TASTE_SCORING_VERSION,
     evidenceConfidence: match.evidenceConfidence,
     sparseEvidence: match.sparseEvidence,
@@ -425,7 +436,7 @@ export function computeAlbumFitScore(
     genreOverlap: match.genreOverlap,
     descriptorAffinity: match.descriptorAffinity,
     qualityScore,
-    negativePenalty: match.negativePenalty,
+    negativePenalty,
     sourceTrustMultiplier: match.sourceTrustMultiplier,
     matchedArtists: match.matchedArtists.slice(0, 3),
     matchedGenres: match.matchedGenres.slice(0, 4),
@@ -513,6 +524,8 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
   const today = todayInTimezone(settings.schedule.timezone, now);
   const overrides = listAvoidanceOverrides(store);
   const learning = computeTasteModel(store, now);
+  const model = getTasteModel(store, now, albums);
+  const evaluation = readTasteEvaluation(store);
   const calibration = readTasteCalibration(store);
   const weakSonicIdsByAlbum = new Map<string, string[]>();
   const albumsById = new Map(albums.map((album) => [album.id, album]));
@@ -881,6 +894,7 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
         avoidedDescriptors: [...avoidedDescriptors.values()],
         avoidedArtists: avoidedArtists.slice(0, 10),
         weights: learning.weights,
+        engine: evaluation.engine,
         likedCount,
         dislikedCount,
         savedCount,
@@ -915,14 +929,17 @@ export function computeTasteData(store: Store, now = new Date()): ComputedTasteD
       dislikedCount,
       savedCount,
       coverage,
-      learning
+      learning,
+      model: { evaluation, samples: model.samples }
     },
     artistScoreMap: artistLong,
     genreScoreMap: directGenreMap,
     descriptorScoreMap: descriptorMap,
     candidateStates,
     weakSonicIdsByAlbum,
-    learning
+    learning,
+    model,
+    engine: evaluation.engine
   };
 }
 

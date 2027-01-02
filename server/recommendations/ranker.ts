@@ -62,6 +62,9 @@ export interface ScoredCandidate {
   matchedDescriptors: string[];
   penalizedFeatures: string[];
   isSaved: boolean;
+  /** Model uncertainty; a rating for an uncertain album teaches the most. */
+  uncertainty?: number;
+  modelReasons?: string[];
 }
 
 const DAY_MS = 86_400_000;
@@ -231,7 +234,9 @@ export function scoreEligibleCandidates(
       matchedGenres: fit.matchedGenres,
       matchedDescriptors: fit.matchedDescriptors,
       penalizedFeatures: fit.penalizedFeatures,
-      isSaved
+      isSaved,
+      uncertainty: taste.profile.coldStart ? undefined : taste.model?.uncertainty(candidateAlbum),
+      modelReasons: taste.engine === 'model' ? fit.modelReasons : undefined
     });
   }
   return eligible;
@@ -374,7 +379,10 @@ export function rankRecommendations(
           : 'medium';
 
     const reasons: string[] = [];
-    if (!profile.coldStart) {
+    if (c.modelReasons?.length) {
+      reasons.push(...c.modelReasons);
+      if (c.isSaved) reasons.push('已在你的「想听」清单中');
+    } else if (!profile.coldStart) {
       if (c.matchedArtists.length) reasons.push(`常听 ${c.matchedArtists.join('、')}`);
       if (c.matchedGenres.length) reasons.push(`契合你偏爱的 ${c.matchedGenres.slice(0, 3).join(' / ')}`);
       if (c.matchedDescriptors.length) reasons.push(`贴近你喜欢的 ${c.matchedDescriptors.slice(0, 2).join(' / ')} 听感`);
@@ -415,6 +423,11 @@ export function rankRecommendations(
   const remaining = eligible.filter(
     (c) => !usedIds.has(c.album.id) && !usedArtists.has(primaryArtistKey(c.album)) && c.negativePenalty < 35
   );
+  const uncertainties = remaining.flatMap(({ uncertainty }) => uncertainty ?? []);
+  const lowest = Math.min(...uncertainties);
+  const spread = Math.max(...uncertainties) - lowest;
+  const learningValue = ({ uncertainty }: ScoredCandidate) =>
+    uncertainty === undefined || !(spread > 0.01) ? 0 : Math.round(30 * (uncertainty - lowest) / spread);
   const exploreScored = remaining
     .map((c) => {
       const novelGenres = c.album.genres.filter((g) => {
@@ -427,7 +440,7 @@ export function rankRecommendations(
           (countIndependentClusters(c.qualifyingSources) >= 2 ? 6 : 0) +
           (c.album.sources.some((s) => s.bestNewMusic) ? 5 : 0)
       );
-      const exploreNet = explorationBonus + c.qualityScore - Math.round(c.negativePenalty * 0.6);
+      const exploreNet = explorationBonus + c.qualityScore + learningValue(c) - Math.round(c.negativePenalty * 0.6);
       return { candidate: c, novelGenres, explorationBonus, exploreNet };
     })
     .sort(

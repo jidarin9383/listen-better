@@ -21,6 +21,8 @@ export interface AutomationDeps {
   runner: Runner;
   netease: NeteaseClient;
   telegram?: TelegramService;
+  /** Looks up a small batch of public similar-artist data; omitted where the network is off limits. */
+  refreshSimilarArtists?: (isStopped: () => boolean) => Promise<unknown>;
 }
 
 /**
@@ -192,6 +194,16 @@ export class AutomationCoordinator {
         // Non-fatal
       }
     }
+    await this.refreshArtists();
+  }
+
+  private async refreshArtists(): Promise<void> {
+    if (this.stopped) return;
+    try {
+      await this.deps.refreshSimilarArtists?.(() => this.stopped);
+    } catch (error) {
+      console.warn('Similar-artist refresh failed:', error instanceof Error ? error.message : 'unknown error');
+    }
   }
 
   private async runTastePipeline(shouldEnrich: boolean): Promise<void> {
@@ -214,6 +226,7 @@ export class AutomationCoordinator {
     } catch {
       // Non-fatal
     }
+    await this.refreshArtists();
   }
 
   async stop(): Promise<void> {

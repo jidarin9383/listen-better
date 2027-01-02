@@ -4,13 +4,14 @@ import type { FeedbackQueueState, FeedbackReaction, FeedbackReasonTag } from '..
 import type { Album, ListeningStatus } from '../../shared/types.js';
 import type { Store } from '../store.js';
 import { normalizeIdentity } from '../sources/parsers.js';
+import { recordTastePrediction } from './taste-eval.js';
 
 function mapStatus(
   status: ListeningStatus,
   explicitReaction?: FeedbackReaction
 ): { queueState: FeedbackQueueState; reaction: FeedbackReaction | null; weight: number } {
   if (explicitReaction === 'disliked') return { queueState: 'skipped', reaction: 'disliked', weight: -2.8 };
-  if (explicitReaction === 'neutral' && status === 'disliked') {
+  if (explicitReaction === 'neutral' && (status === 'disliked' || status === 'listened')) {
     return { queueState: 'listened', reaction: 'neutral', weight: -0.4 };
   }
   if (explicitReaction === 'liked' || status === 'liked') return { queueState: 'listened', reaction: 'liked', weight: 2.5 };
@@ -49,6 +50,12 @@ export function recordAlbumFeedback(
   const titleNorm = normalizeIdentity(album.title);
   const descriptors = getEffectiveAlbumDescriptors(album).slice(0, 20);
   const reasonTags = [...new Set(extra.reasonTags ?? [])];
+  try {
+    recordTastePrediction(store, album, mapped.queueState, mapped.reaction);
+  } catch (error) {
+    // Measuring accuracy must never block the feedback itself.
+    console.warn('Taste prediction could not be recorded:', error instanceof Error ? error.message : 'unknown error');
+  }
   const sourceTags = [...new Set((album.sources ?? []).filter((s) => s.status === 'ok').map((s) => s.source))];
 
   store.database.prepare(`

@@ -90,6 +90,23 @@ export function formatTelegramAlbumMessage(
   return compact.length <= maxChars ? compact : truncateSafe(compact, maxChars);
 }
 
+/** Asks for a verdict on an album the user already played but never rated. */
+export function formatTelegramRatingAsk(album: Album): string {
+  return [
+    `🎧 <b>${escapeHtml(album.artist)} — ${escapeHtml(album.title)}</b>`,
+    '你最近在网易云听过这张，好听吗？点一下，后面的推荐会跟着调整。'
+  ].join('\n');
+}
+
+export function buildRatingAskKeyboard(album: Album): InlineKeyboard {
+  return new InlineKeyboard()
+    .text('❤️ 好听', `fb:like:${album.id}`)
+    .text('😐 一般', `fb:meh:${album.id}`)
+    .row()
+    .text('👎 不合口味', `fb:dislike:${album.id}`)
+    .text('🤷 没认真听', `fb:unsure:${album.id}`);
+}
+
 export function buildAlbumInlineKeyboard(
   album: Album,
   options: { feedbackDone?: string; showReasonTags?: boolean } = {}

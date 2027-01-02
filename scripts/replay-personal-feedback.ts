@@ -22,7 +22,9 @@ const snapshots = {
   album_reviews_ai: 'julianday(generated_at)',
   taste_avoidance_overrides: 'julianday(created_at)',
   recommendation_sets: 'julianday(created_at)',
-  recommendation_impressions: 'julianday(shown_at)'
+  recommendation_impressions: 'julianday(shown_at)',
+  artist_similarity: 'julianday(fetched_at)',
+  taste_predictions: 'julianday(predicted_at)'
 };
 
 function copyReplayTables(source: DatabaseSync, target: DatabaseSync): void {

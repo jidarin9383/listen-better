@@ -29,6 +29,22 @@ export interface TasteLearningSummary {
   manualOverrideCount: number;
 }
 
+export interface TasteEvaluation {
+  /** Which engine currently ranks albums. */
+  engine: 'legacy' | 'model';
+  welcome: number;
+  unwelcome: number;
+  requiredPerSide: number;
+  legacyAccuracy: number | null;
+  modelAccuracy: number | null;
+  history: { count: number; legacy: number; model: number }[];
+}
+
+export interface TasteModelSummary {
+  evaluation: TasteEvaluation;
+  samples: { explicit: number; saved: number; played: number; ignored: number; artists: number; calibration: number };
+}
+
 export interface ImportBatchSummary {
   id: string;
   source: ImportSource;
@@ -146,6 +162,7 @@ export interface TasteProfile {
   savedCount: number;
   coverage: MetadataCoverage;
   learning?: TasteLearningSummary;
+  model?: TasteModelSummary;
 }
 
 export interface RecommendationBreakdown {
@@ -166,6 +183,10 @@ export interface RecommendationBreakdown {
 }
 
 export interface AlbumFitSummary {
+  /** Which engine produced `score`. */
+  scoredBy?: 'legacy' | 'model';
+  modelScore?: number;
+  modelReasons?: string[];
   scoringVersion?: string;
   evidenceConfidence?: 'high' | 'medium' | 'low';
   sparseEvidence?: boolean;

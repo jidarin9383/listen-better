@@ -224,6 +224,28 @@ it('preserves an enrichment request through taste debouncing and lock contention
     .toBeLessThan(vi.mocked(maintainWeeklyRecommendations).mock.invocationCallOrder[0]!);
 });
 
+it('refreshes similar artists last, survives a failed lookup, and tells it when to stop', async () => {
+  const refreshSimilarArtists = vi.fn(async (_isStopped: () => boolean): Promise<void> => { throw new Error('offline'); });
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  await automation.stop();
+  automation = new AutomationCoordinator({
+    store, aiClient: { checkConnection: vi.fn(), completeJson: vi.fn() }, reviewQueue, runner, netease, refreshSimilarArtists
+  });
+  automation.scheduleAfterTasteChange(false, 40);
+  await vi.advanceTimersByTimeAsync(40);
+  automation.scheduleAfterTasteChange(false, 40);
+  await vi.advanceTimersByTimeAsync(40);
+  expect(refreshSimilarArtists).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(maintainWeeklyRecommendations).mock.invocationCallOrder[0]!)
+    .toBeLessThan(refreshSimilarArtists.mock.invocationCallOrder[0]!);
+  expect(warn).toHaveBeenCalledWith('Similar-artist refresh failed:', 'offline');
+  const isStopped = refreshSimilarArtists.mock.calls[0]![0];
+  expect(isStopped()).toBe(false);
+  await automation.stop();
+  expect(isStopped()).toBe(true);
+  warn.mockRestore();
+});
+
 it('bootstraps once when a selected album exists and no recommendation set exists', async () => {
   vi.mocked(maintainWeeklyRecommendations).mockImplementation(async (db) => generateRecommendations(db));
   automation.bootstrapIfNeeded();

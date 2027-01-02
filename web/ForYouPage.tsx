@@ -452,9 +452,7 @@ export function ForYouPage({
               <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', paddingTop: '8px', borderTop: '1px solid var(--line-subtle)', fontSize: 'var(--text-xs)' }}>
                 <span className="field-hint">
                   已学习 {learning.sampleCount} 条明确正负反馈
-                  {learning.activeAdaptiveWeights
-                    ? ` · 自适应调权生效中${learning.backtestHitRate !== null ? `（本地回测准确率 ${Math.round(learning.backtestHitRate * 100)}%）` : ''}`
-                    : ` · 满 5 条明确反馈后自动启用权重校准`}
+                  {personal?.profile.model?.evaluation.engine === 'model' ? ' · 新模型排序中' : ' · 新模型试运行中'}
                 </span>
                 <button type="button" className="btn btn-ghost btn-sm" onClick={() => go('settings', 'taste')}>
                   查看学习详情

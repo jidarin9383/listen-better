@@ -40,6 +40,7 @@ import { generateAlbumAiReview, purgeSpeculativeAiReviews, readAiReviewsMap, Rev
 import { maintainWeeklyRecommendations, readLatestPersona } from './ai/curator.js';
 import { importPersonalData, listImportBatches } from './personal/imports.js';
 import { addManualFavorite, recordAlbumFeedback } from './personal/feedback.js';
+import { refreshSimilarArtists } from './personal/similar-artists.js';
 import { addAvoidanceOverride, resetTasteLearning } from './personal/learning.js';
 import { buildCorroborationQueue, buildTasteProfile, computeAllAlbumFitScores, computeTasteData, readCorroborationDirectUrls, readTasteCalibration } from './personal/profile.js';
 import { buildCalibrationAnchors, defaultTasteCalibration, resetTasteCalibration, saveTasteCalibration } from './personal/calibration.js';
@@ -149,7 +150,10 @@ export async function createApp(options:{dataDir:string;scheduler?:boolean;sourc
   getPatrolHealth:()=>patrol.getHealthSummary(),
   fetchImpl:options.telegramFetch,enablePolling:options.scheduler!==false
  });
- const automation=options.scheduler===false?null:new AutomationCoordinator({store,aiClient,reviewQueue,runner,netease,telegram});
+ const automation=options.scheduler===false?null:new AutomationCoordinator({
+  store,aiClient,reviewQueue,runner,netease,telegram,
+  refreshSimilarArtists:(isStopped)=>refreshSimilarArtists(store,{fetchImpl:options.patrolFetch,skipDns:options.skipPatrolDns,isStopped})
+ });
  const patrol=new PatrolService(store,extension,{
   fetchImpl:options.patrolFetch,skipDns:options.skipPatrolDns,llm:aiClient,automation:automation??undefined,
   onDailyHealthSummary:async(summary)=>{

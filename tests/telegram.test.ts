@@ -798,6 +798,53 @@ describe('P0-C: Telegram delivery and patrol health', () => {
     }
   });
 
+  function recordPlays(entries: { album: Album; evidence: string; updatedAt: string }[]): void {
+    store.setValue('netease-sync-state', JSON.stringify({
+      attributions: Object.fromEntries(entries.map(({ album, evidence, updatedAt }) => [album.id, {
+        albumKey: album.id, artist: album.artist, title: album.title, candidateId: album.id, evidence, updatedAt
+      }]))
+    }));
+  }
+
+  it('asks once about the latest played album that has no verdict', async () => {
+    const [older, latest, rated, exposed] = ['Older', 'Latest <Live>', 'Rated', 'Exposed'].map((title) => makeAlbum('Played Artist', title)) as [Album, Album, Album, Album];
+    rated.listeningStatus = 'liked';
+    store.saveAlbums([older, latest, rated, exposed]);
+    recordPlays([
+      { album: older, evidence: 'positive_multi_track', updatedAt: '2026-12-01T00:00:00Z' },
+      { album: latest, evidence: 'positive_cross_day_replay', updatedAt: '2026-12-05T00:00:00Z' },
+      { album: rated, evidence: 'positive_favorite', updatedAt: '2026-12-09T00:00:00Z' },
+      { album: exposed, evidence: 'exposure', updatedAt: '2026-12-10T00:00:00Z' }
+    ]);
+
+    expect(await svc.askAboutPlayedAlbum()).toBe(true);
+    const questions = () => calls.filter(({ method }) => method === 'sendMessage');
+    expect(questions()).toHaveLength(1);
+    expect(questions()[0]!.body.text).toContain('Latest &lt;Live&gt;');
+    expect(questions()[0]!.body.reply_markup).toMatchObject({ inline_keyboard: [
+      [{ callback_data: `fb:like:${latest.id}` }, { callback_data: `fb:meh:${latest.id}` }],
+      [{ callback_data: `fb:dislike:${latest.id}` }, { callback_data: `fb:unsure:${latest.id}` }]
+    ] });
+    expect(await svc.askAboutPlayedAlbum()).toBe(true);
+    expect(questions()[1]!.body.text).toContain('Older');
+    expect(await svc.askAboutPlayedAlbum()).toBe(false);
+    expect(questions()).toHaveLength(2);
+  });
+
+  it('records an indifferent answer and ignores an album the user did not really listen to', async () => {
+    const album = makeAlbum('Played Artist', 'Answer');
+    store.saveAlbums([album]);
+    const signals = () => store.database.prepare('SELECT queue_state, reaction, weight FROM preference_signals').all();
+
+    await clickFeedback(`fb:unsure:${album.id}`);
+    expect(signals()).toEqual([]);
+    expect(calls.some(({ method }) => method === 'editMessageReplyMarkup')).toBe(true);
+
+    await clickFeedback(`fb:meh:${album.id}`, 2);
+    expect(signals()).toEqual([{ queue_state: 'listened', reaction: 'neutral', weight: -0.4 }]);
+    expect(store.albums()[0]?.listeningStatus).toBe('listened');
+  });
+
   it('preserves acknowledged listening status after a concurrent refresh saves its results', async () => {
     const album = makeAlbum('Feedback Artist', 'During Refresh');
     store.saveAlbums([album]);

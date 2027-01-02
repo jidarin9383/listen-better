@@ -10,6 +10,7 @@ import { AiPanel } from './AiPanel';
 import { CapturePanel } from './CapturePanel';
 import { ExtensionPanel } from './ExtensionPanel';
 import { PatrolPanel } from './PatrolPanel';
+import { TasteAccuracyPanel } from './TasteAccuracyPanel';
 import { TasteCalibrationPanel } from './TasteCalibrationPanel';
 import { TelegramPanel } from './TelegramPanel';
 import { getWebSourceLabel, getWebSourceMeta, getWebSourceName } from './sourceMeta';
@@ -550,10 +551,8 @@ export function SettingsPage({
                   <h2 id="taste-learning-title" className="cjk-heading" style={{ fontSize: 'var(--text-h2)' }}>
                     推荐算法学习状态
                   </h2>
-                  <span className={`badge ${profile.learning.activeAdaptiveWeights ? 'badge-pass' : 'badge-watch'}`}>
-                    {profile.learning.activeAdaptiveWeights
-                      ? '自适应权重生效中'
-                      : `先验权重（再积累 ${Math.max(0, 5 - profile.learning.sampleCount)} 条明确反馈开启）`}
+                  <span className={`badge ${profile.model?.evaluation.engine === 'model' ? 'badge-pass' : 'badge-watch'}`}>
+                    {profile.model?.evaluation.engine === 'model' ? '新模型排序中' : '新模型试运行中'}
                   </span>
                 </div>
 
@@ -566,41 +565,21 @@ export function SettingsPage({
                       await request('/personal/learning/reset', {});
                       await onPersonalUpdated();
                       onBackgroundQueued?.(2500);
-                      notify('已重置算法学习权重与避雷覆盖标记。');
+                      notify('已重置旧算法的学习权重与避雷覆盖标记，你的评价都还在。');
                     })
                   }
                 >
                   <RotateCcw size={13} />
-                  <span>重置学习权重</span>
+                  <span>重置旧算法权重</span>
                 </button>
               </div>
 
-              <div className="learning-metrics-grid">
-                <div className="learning-metric-box">
-                  <span className="field-hint">已标注专辑（喜欢 / 不合口味）</span>
-                  <strong className="mono-num">
-                    {profile.learning.likedSamples} / {profile.learning.dislikedSamples}
-                    {profile.learning.skippedSamples > 0 ? ` · 跳过 ${profile.learning.skippedSamples}` : ''}
-                  </strong>
-                </div>
-                <div className="learning-metric-box">
-                  <span className="field-hint">推荐命中参考率</span>
-                  <strong className="mono-num">
-                    {profile.learning.backtestHitRate !== null
-                      ? `${Math.round(profile.learning.backtestHitRate * 100)}%`
-                      : '待更多正负样本'}
-                  </strong>
-                </div>
-                <div className="learning-metric-box">
-                  <span className="field-hint">探索推荐占比</span>
-                  <strong className="mono-num">{Math.round(profile.learning.weights.explorationRatio * 100)}%</strong>
-                </div>
-              </div>
+              {profile.model && <TasteAccuracyPanel model={profile.model} />}
 
               <Collapsible style={{ marginTop: 'var(--sp-3)' }}>
                 <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-secondary-foreground hover:text-foreground">
                   <ChevronRight className="size-3.5 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
-                  <span>查看算法权重详情</span>
+                  <span>查看旧算法的权重</span>
                 </CollapsibleTrigger>
                 <CollapsiblePanel>
                   <div className="od-stack" style={{ '--od-gap': '10px', marginTop: 'var(--sp-3)' } as React.CSSProperties}>
